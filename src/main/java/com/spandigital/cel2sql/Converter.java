@@ -2208,11 +2208,12 @@ class Converter {
         String iterVar = comp.iterVar();
         CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
 
-        str.append("NOT EXISTS (SELECT 1 FROM ");
-        dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
-        str.append(" WHERE NOT (");
-        visit(predicate);
-        str.append("))");
+        dialect.writeComprehensionNotExists(str, () -> {
+            dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+            str.append(" WHERE NOT (");
+            visit(predicate);
+            str.append(')');
+        });
     }
 
     /**
@@ -2224,11 +2225,11 @@ class Converter {
         String iterVar = comp.iterVar();
         CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
 
-        str.append("EXISTS (SELECT 1 FROM ");
-        dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
-        str.append(" WHERE ");
-        visit(predicate);
-        str.append(')');
+        dialect.writeComprehensionExists(str, () -> {
+            dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+            str.append(" WHERE ");
+            visit(predicate);
+        });
     }
 
     /**
