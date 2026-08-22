@@ -160,6 +160,25 @@ public interface Dialect {
         w.append(" AS ").append(iterVar);
     }
 
+    /**
+     * Wraps a comprehension's existential subquery: {@code EXISTS (SELECT 1 FROM <body>)}.
+     * MySQL overrides this with a COUNT comparison because its 8.x optimizer turns a
+     * correlated EXISTS into a semijoin and loses the correlation to a JSON_TABLE source,
+     * silently matching nothing.
+     */
+    default void writeComprehensionExists(StringBuilder w, SqlWriter writeBody) throws ConversionException {
+        w.append("EXISTS (SELECT 1 FROM ");
+        writeBody.write();
+        w.append(')');
+    }
+
+    /** Negation of {@link #writeComprehensionExists}: {@code NOT EXISTS (SELECT 1 FROM <body>)}. */
+    default void writeComprehensionNotExists(StringBuilder w, SqlWriter writeBody) throws ConversionException {
+        w.append("NOT EXISTS (SELECT 1 FROM ");
+        writeBody.write();
+        w.append(')');
+    }
+
     /** Writes the prefix before the transform expression in an array-building subquery. */
     void writeArraySubqueryOpen(StringBuilder w);
 

@@ -78,7 +78,7 @@ abstract class AbstractDialectIntegrationTest {
         // --- Arrays: native (skip MySQL/SQLite) ---
         cases.add(IntegrationTestCase.expr("array_index_literal", "[1, 2, 3][0] == 1", "array_native"));
 
-        // --- Comprehensions (skip MySQL, skip SQLite) ---
+        // --- Comprehensions ---
         cases.add(IntegrationTestCase.where("comp_all", "string_list.all(x, x != \"bad\")", "comprehension", 2, 4, 6));
         cases.add(IntegrationTestCase.where("comp_exists", "string_list.exists(x, x == \"good\")", "comprehension", 1, 2, 4, 5));
         cases.add(IntegrationTestCase.where("comp_exists_one", "string_list.exists_one(x, x == \"unique\")", "comprehension", 4, 5));
@@ -113,9 +113,6 @@ abstract class AbstractDialectIntegrationTest {
         }
         if ("array_native".equals(tc.category())) {
             Assumptions.assumeTrue(dialect.supportsNativeArrays(), getDialectName() + ": no native array support");
-        }
-        if ("comprehension".equals(tc.category())) {
-            Assumptions.assumeTrue(dialect.name() != DialectName.MYSQL, "MySQL: comprehensions not supported");
         }
     }
 

@@ -306,6 +306,32 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     }
 
     @Override
+    public void writeComprehensionSource(StringBuilder w, SqlWriter writeSource, String iterVar) throws ConversionException {
+        // JSON_TABLE is table-valued, so the value column is renamed to iterVar
+        // through a derived table (JSON_TABLE itself requires an alias).
+        w.append("(SELECT value AS ").append(iterVar).append(" FROM ");
+        writeUnnest(w, writeSource);
+        w.append(" AS jt) AS _t");
+    }
+
+    @Override
+    public void writeComprehensionExists(StringBuilder w, SqlWriter writeBody) throws ConversionException {
+        // Not EXISTS: the MySQL 8.x optimizer turns a correlated EXISTS into a
+        // semijoin and loses the correlation to JSON_TABLE, silently matching
+        // nothing (works from 9.x). COUNT comparisons are never transformed.
+        w.append("(SELECT COUNT(*) FROM ");
+        writeBody.write();
+        w.append(") > 0");
+    }
+
+    @Override
+    public void writeComprehensionNotExists(StringBuilder w, SqlWriter writeBody) throws ConversionException {
+        w.append("(SELECT COUNT(*) FROM ");
+        writeBody.write();
+        w.append(") = 0");
+    }
+
+    @Override
     public void writeArraySubqueryOpen(StringBuilder w) {
         w.append("(SELECT JSON_ARRAYAGG(");
     }
