@@ -102,6 +102,18 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /**
+     * PostgreSQL casts boolean to integer but not to bigint ("cannot cast type boolean to
+     * bigint"), so {@code int(bool)} is {@code CAST(expr AS INTEGER)}. The result is 0 or 1,
+     * and compares and combines with bigint values as usual.
+     */
+    @Override
+    public void writeBoolToIntCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("CAST(");
+        writeExpr.write();
+        w.append(" AS INTEGER)");
+    }
+
     @Override
     public void writeEpochExtract(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
         w.append("EXTRACT(EPOCH FROM ");

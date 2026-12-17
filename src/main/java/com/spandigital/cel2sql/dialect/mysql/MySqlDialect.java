@@ -113,6 +113,20 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /** MySQL has no boolean type: TRUE is 1, and {@code CAST(TRUE AS CHAR)} is {@code '1'}. */
+    @Override
+    public void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        SqlEmitters.writeBoolNameCase(w, writeExpr);
+    }
+
+    /** MySQL's {@code LENGTH} counts bytes; {@code CHAR_LENGTH} counts characters. */
+    @Override
+    public void writeStringLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("CHAR_LENGTH(");
+        writeExpr.write();
+        w.append(')');
+    }
+
     @Override
     public void writeEpochExtract(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
         w.append("UNIX_TIMESTAMP(");
@@ -247,18 +261,30 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
+        // MySQL has no AT TIME ZONE. With a zone, the timestamp is converted first and the
+        // field is read from the result.
+        SqlWriter writeLocal = writeTZ == null ? writeExpr : () -> writeConvertTZ(w, writeExpr, writeTZ);
         boolean isDOW = "DOW".equals(part);
         if (isDOW) {
             w.append("(DAYOFWEEK(");
-            writeExpr.write();
-            if (writeTZ != null) {
-                w.append(" AT TIME ZONE ");
-                writeTZ.write();
-            }
+            writeLocal.write();
             w.append(") + 5) % 7");
         } else {
-            SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
+            SqlEmitters.writeStandardExtract(w, part, writeLocal, null);
         }
+    }
+
+    /**
+     * Writes {@code CONVERT_TZ(expr, '+00:00', tz)}: the timestamp, taken as UTC, in the zone
+     * {@code tz}. A named zone needs the server's time zone tables; without them CONVERT_TZ
+     * returns NULL.
+     */
+    private static void writeConvertTZ(StringBuilder w, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
+        w.append("CONVERT_TZ(");
+        writeExpr.write();
+        w.append(", '+00:00', ");
+        writeTZ.write();
+        w.append(')');
     }
 
     @Override

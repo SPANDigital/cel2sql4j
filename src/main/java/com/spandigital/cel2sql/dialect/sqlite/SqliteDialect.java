@@ -98,6 +98,12 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /** SQLite has no boolean type: TRUE is 1, and {@code CAST(TRUE AS TEXT)} is {@code '1'}. */
+    @Override
+    public void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        SqlEmitters.writeBoolNameCase(w, writeExpr);
+    }
+
     @Override
     public void writeEpochExtract(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
         w.append("CAST(strftime('%s', ");
@@ -215,6 +221,11 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
+        if (writeTZ != null) {
+            // SQLite has no time zone data. Ignoring the zone would return the UTC field.
+            throw ConversionException.of("Unsupported operation",
+                    "timestamp accessors with a time zone are not supported in SQLite");
+        }
         String format = switch (part) {
             case "YEAR" -> "%Y";
             case "MONTH" -> "%m";
