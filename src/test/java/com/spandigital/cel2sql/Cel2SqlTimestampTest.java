@@ -52,6 +52,17 @@ class Cel2SqlTimestampTest {
                 Arguments.of("duration_hour", "duration(\"60m\")", "DuckDB", DUCKDB, "INTERVAL 1 HOUR"),
                 Arguments.of("duration_hour", "duration(\"60m\")", "BigQuery", BQ, "INTERVAL 1 HOUR")
             ),
+            // A negative count: INTERVAL -30 MINUTE is a parser error on DuckDB, so it is parenthesized there.
+            Stream.of(
+                Arguments.of("duration_negative", "duration(\"-30m\")", "PostgreSQL", PG, "INTERVAL '-30 MINUTE'"),
+                Arguments.of("duration_negative", "duration(\"-30m\")", "MySQL", MYSQL, "INTERVAL -30 MINUTE"),
+                Arguments.of("duration_negative", "duration(\"-30m\")", "DuckDB", DUCKDB, "INTERVAL (-30) MINUTE"),
+                Arguments.of("duration_negative", "duration(\"-30m\")", "BigQuery", BQ, "INTERVAL -30 MINUTE"),
+                Arguments.of("timestamp_minus_negative_duration", "created_at - duration(\"-2h\") < created_at",
+                    "DuckDB", DUCKDB, "created_at - INTERVAL (-2) HOUR < created_at"),
+                Arguments.of("timestamp_plus_negative_duration", "created_at + duration(\"-90s\") < created_at",
+                    "DuckDB", DUCKDB, "created_at + INTERVAL (-90) SECOND < created_at")
+            ),
             // getSeconds: EXTRACT vs strftime
             Stream.of(
                 Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "PostgreSQL", PG,

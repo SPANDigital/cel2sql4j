@@ -7,6 +7,7 @@ import com.spandigital.cel2sql.dialect.IndexPattern;
 import com.spandigital.cel2sql.dialect.IndexRecommendation;
 import com.spandigital.cel2sql.dialect.PatternType;
 import com.spandigital.cel2sql.dialect.RegexResult;
+import com.spandigital.cel2sql.dialect.SqlWriter;
 import com.spandigital.cel2sql.error.ConversionException;
 import com.spandigital.cel2sql.error.ErrorMessages;
 import com.spandigital.cel2sql.schema.FieldSchema;
@@ -731,22 +732,24 @@ class Converter {
      * Visits a JSON field access, building the appropriate -> or ->> operator chain.
      */
     private void visitJSONSelect(CelExpr expr) throws ConversionException {
-        CelSelect sel = expr.select();
-        boolean isFinal = isJSONTextExtraction(expr);
+        visitJSONSelect(expr, isJSONTextExtraction(expr));
+    }
 
-        if (isNestedJSONAccess(sel.operand())) {
-            // Intermediate JSON access: use ->
-            dialect.writeJSONFieldAccess(str,
-                    () -> visitJSONSelect(sel.operand()),
-                    sel.field(),
-                    isFinal);
-        } else {
-            // First level JSON access
-            dialect.writeJSONFieldAccess(str,
-                    () -> visit(sel.operand()),
-                    sel.field(),
-                    isFinal);
+    /**
+     * Writes a JSON field access; {@code isFinal} asks for the last step as text, and false
+     * keeps it JSON, as where the value is used as a JSON array.
+     */
+    private void visitJSONSelect(CelExpr expr, boolean isFinal) throws ConversionException {
+        // Collect the keys from the JSON value (column or variable) down to this field.
+        // Every step but the last yields JSON; only the last may be extracted as text.
+        List<String> path = new ArrayList<>();
+        CelExpr base = expr;
+        while (base.getKind() == Kind.SELECT && shouldUseJSONPath(base)) {
+            path.add(0, base.select().field());
+            base = base.select().operand();
         }
+        CelExpr root = base;
+        dialect.writeJSONPathAccess(str, () -> visit(root), path, isFinal);
     }
 
     // ========================================================================
@@ -808,6 +811,11 @@ class Converter {
                             "unknown binary operator: " + fun);
                 }
             }
+        }
+
+        if (MODULO.equals(fun)) {
+            dialect.writeModulo(str, () -> visitMaybeNested(expr, lhs), () -> visitMaybeNested(expr, rhs));
+            return;
         }
 
         visitMaybeNested(expr, lhs);
@@ -1096,6 +1104,16 @@ class Converter {
         // Check if index is a constant int for optimized output
         if (index.getKind() == Kind.CONSTANT && index.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
             long idx = index.constant().int64Value();
+            // CEL has no element at a negative index, and on a 1-based dialect the largest
+            // int would overflow when converted. Reject both instead of emitting wrong SQL.
+            if (idx < 0) {
+                throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                        "negative list index " + idx + " is not supported");
+            }
+            if (idx == Long.MAX_VALUE) {
+                throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                        "list index overflow: " + idx + " cannot be converted to a 1-based index");
+            }
             dialect.writeListIndexConst(str, () -> visit(operand), idx);
         } else {
             dialect.writeListIndex(str, () -> visit(operand), () -> visit(index));
@@ -1207,7 +1225,11 @@ class Converter {
             if (fieldSchema != null) {
                 boolean isJSONB = fieldSchema.isJSONB();
                 String jsonFunc = getJSONArrayFunction(isJSONB, true);
-                dialect.writeJSONArrayMembership(str, jsonFunc, () -> visit(elem), () -> visit(collection));
+                // An array inside a JSON column is reached as JSON, not as text.
+                SqlWriter writeArray = shouldUseJSONPath(collection) && collection.getKind() == Kind.SELECT
+                        ? () -> visitJSONSelect(collection, false)
+                        : () -> visit(collection);
+                dialect.writeJSONArrayMembership(str, jsonFunc, () -> visit(elem), writeArray);
                 return;
             }
         }
@@ -1341,9 +1363,19 @@ class Converter {
      */
     private void callMatches(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
-        CelExpr target = call.target().orElseThrow(() ->
-                new ConversionException(ErrorMessages.INVALID_ARGUMENTS, "matches() requires a target"));
-        CelExpr pattern = call.args().get(0);
+        // CEL defines both the member form name.matches(re) and the function form matches(name, re).
+        CelExpr target;
+        CelExpr pattern;
+        if (call.target().isPresent() && call.args().size() == 1) {
+            target = call.target().get();
+            pattern = call.args().get(0);
+        } else if (call.target().isEmpty() && call.args().size() == 2) {
+            target = call.args().get(0);
+            pattern = call.args().get(1);
+        } else {
+            throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                    "matches() requires a string and a pattern");
+        }
 
         if (!dialect.supportsRegex()) {
             throw new ConversionException(
@@ -1380,18 +1412,10 @@ class Converter {
 
         CelType targetType = getType(target);
 
-        // JSON array size
-        if (shouldUseJSONPath(target)) {
-            TableAndField tf = getTableAndFieldFromSelectChain(target);
-            if (tf != null) {
-                FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
-                if (fieldSchema != null && (fieldSchema.isJSON() || fieldSchema.isJSONB())) {
-                    if (isJSONArrayField(target)) {
-                        dialect.writeJSONArrayLength(str, () -> visit(target));
-                        return;
-                    }
-                }
-            }
+        // JSON array size: a column the schema marks as a repeated JSON column
+        if (isSchemaJSONValue(target) && isJSONArrayField(target)) {
+            dialect.writeJSONArrayLength(str, () -> visit(target));
+            return;
         }
 
         // Array size
@@ -2489,12 +2513,24 @@ class Converter {
         if (schemas == null || schemas.isEmpty()) return false;
         if (expr.getKind() != Kind.SELECT) return false;
 
-        // Walk up the chain to find the root field
-        TableAndField tf = getTableAndFieldFromSelectChain(expr);
-        if (tf == null) return false;
+        // A step into JSON: the operand is the JSON column itself or a value inside it.
+        // table.column is the column, not a key of a JSON value called table.
+        return isSchemaJSONValue(expr.select().operand());
+    }
 
-        FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
-        return fieldSchema != null && fieldSchema.isJSON();
+    /**
+     * True when the expression is a column that the schema marks as JSON
+     * ({@code table.column}), or a field reached through one
+     * ({@code table.column.key...}).
+     */
+    private boolean isSchemaJSONValue(CelExpr expr) {
+        if (expr.getKind() != Kind.SELECT || expr.select().testOnly()) return false;
+        CelExpr operand = expr.select().operand();
+        if (operand.getKind() == Kind.IDENT) {
+            FieldSchema fieldSchema = findFieldSchema(operand.ident().name(), expr.select().field());
+            return fieldSchema != null && fieldSchema.isJSON();
+        }
+        return isSchemaJSONValue(operand);
     }
 
     /**

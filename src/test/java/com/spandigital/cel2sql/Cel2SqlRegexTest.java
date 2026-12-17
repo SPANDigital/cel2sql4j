@@ -35,7 +35,7 @@ class Cel2SqlRegexTest {
             Arguments.of("simple_match", "name.matches(\"a+\")", "MySQL", MYSQL,
                 "name REGEXP 'a+'"),
             Arguments.of("simple_match", "name.matches(\"a+\")", "DuckDB", DUCKDB,
-                "name ~ 'a+'"),
+                "regexp_matches(name, 'a+')"),
             Arguments.of("simple_match", "name.matches(\"a+\")", "BigQuery", BQ,
                 "REGEXP_CONTAINS(name, 'a+')"),
 
@@ -45,7 +45,7 @@ class Cel2SqlRegexTest {
             Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "MySQL", MYSQL,
                 "name REGEXP '\\\\btest\\\\b'"),
             Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "DuckDB", DUCKDB,
-                "name ~ '\\btest\\b'"),
+                "regexp_matches(name, '\\btest\\b')"),
             Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "BigQuery", BQ,
                 "REGEXP_CONTAINS(name, '\\\\btest\\\\b')"),
 
@@ -55,9 +55,27 @@ class Cel2SqlRegexTest {
             Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "MySQL", MYSQL,
                 "name REGEXP '\\\\d{3}-\\\\d{4}'"),
             Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "DuckDB", DUCKDB,
-                "name ~ '\\d{3}-\\d{4}'"),
+                "regexp_matches(name, '\\d{3}-\\d{4}')"),
             Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "BigQuery", BQ,
-                "REGEXP_CONTAINS(name, '\\\\d{3}-\\\\d{4}')")
+                "REGEXP_CONTAINS(name, '\\\\d{3}-\\\\d{4}')"),
+
+            // case_insensitive: DuckDB before 2.0 has no ~* operator; regexp_matches takes the 'i' option
+            Arguments.of("case_insensitive", "name.matches(\"(?i)abc\")", "PostgreSQL", PG,
+                "name ~* 'abc'"),
+            Arguments.of("case_insensitive", "name.matches(\"(?i)abc\")", "DuckDB", DUCKDB,
+                "regexp_matches(name, 'abc', 'i')"),
+
+            // function_style: CEL's function form matches(string, pattern) is the member form
+            Arguments.of("function_style", "matches(name, \"^[0-9]+$\")", "PostgreSQL", PG,
+                "name ~ '^[0-9]+$'"),
+            Arguments.of("function_style", "matches(name, \"^[0-9]+$\")", "MySQL", MYSQL,
+                "name REGEXP '^[0-9]+$'"),
+            Arguments.of("function_style", "matches(name, \"^[0-9]+$\")", "DuckDB", DUCKDB,
+                "regexp_matches(name, '^[0-9]+$')"),
+            Arguments.of("function_style", "matches(name, \"^[0-9]+$\")", "BigQuery", BQ,
+                "REGEXP_CONTAINS(name, '^[0-9]+$')"),
+            Arguments.of("function_style_in_condition", "age > 1 && matches(name, \"a\")", "DuckDB", DUCKDB,
+                "age > 1 AND regexp_matches(name, 'a')")
         );
     }
 

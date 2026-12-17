@@ -56,7 +56,14 @@ class Cel2SqlOperatorTest {
             allDialects("subtraction", "10 - 5 == 5", "10 - 5 = 5"),
             allDialects("multiplication", "3 * 4 == 12", "3 * 4 = 12"),
             allDialects("division", "10 / 2 == 5", "10 / 2 = 5"),
-            allDialects("modulo", "5 % 3 == 2", "5 % 3 = 2"),
+            // BigQuery has no % operator, only the MOD function. The operands, and the call, keep
+            // the parentheses they would have beside %: redundant, but valid.
+            allDialects("modulo", "5 % 3 == 2", "5 % 3 = 2").filter(a -> a.get()[3] != BQ),
+            Stream.of(Arguments.of("modulo", "5 % 3 == 2", "BigQuery", BQ, "MOD(5, 3) = 2"),
+                Arguments.of("modulo_nested", "(age + 1) % 3 == 2 * (age % 2)", "BigQuery", BQ,
+                    "MOD((age + 1), 3) = 2 * (MOD(age, 2))"),
+                Arguments.of("modulo_nested", "(age + 1) % 3 == 2 * (age % 2)", "PostgreSQL", PG,
+                    "(age + 1) % 3 = 2 * (age % 2)")),
             // String concatenation: MySQL uses CONCAT(), others use ||
             Stream.of(
                 Arguments.of("string_concat", "\"a\" + \"b\" == \"ab\"", "PostgreSQL", PG, "'a' || 'b' = 'ab'"),

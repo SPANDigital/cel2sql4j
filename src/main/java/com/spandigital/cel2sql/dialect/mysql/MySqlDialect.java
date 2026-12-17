@@ -195,6 +195,24 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /**
+     * MySQL allows {@code ->} and {@code ->>} only directly after a column, so a nested access
+     * is one path: {@code col->>'$.a.b'}.
+     */
+    @Override
+    public void writeJSONPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException("a JSON path needs at least one key");
+        }
+        writeBase.write();
+        w.append(isFinal ? "->>'$" : "->'$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('\'');
+    }
+
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         String escapedField = escapeJSONFieldName(fieldName);
