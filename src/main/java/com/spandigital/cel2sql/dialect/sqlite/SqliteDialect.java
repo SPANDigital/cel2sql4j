@@ -220,6 +220,12 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append("||' ").append(unit.toLowerCase()).append("s'");
     }
 
+    /** Every form is one {@code CAST(... AS INTEGER)}. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return false;
+    }
+
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
         if (writeTZ != null) {

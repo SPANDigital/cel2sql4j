@@ -238,6 +238,9 @@ something else there:
 | `int(adult)` (a `bool`) | PostgreSQL | `CAST(adult AS INTEGER)` | PostgreSQL cannot cast boolean to `BIGINT` |
 | `string(adult)` (a `bool`) | MySQL, SQLite | `CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END` | They have no boolean type; a cast gives `'1'` or `'0'`. NULL stays NULL. A literal, which cannot be NULL, is written `CASE WHEN TRUE THEN 'true' ELSE 'false' END` |
 | `size(name)` (a `string`) | MySQL | `CHAR_LENGTH(name)` | MySQL's `LENGTH` counts bytes; `size()` of a `bytes` value still uses `LENGTH` |
+| `size(data)` (a `bytes`) | DuckDB | `octet_length(data)` | DuckDB has no `LENGTH` for a `BLOB` |
+| `size(b"\xc3\xab")` | PostgreSQL, DuckDB | `LENGTH('\xc3ab'::bytea)`, `octet_length('\xC3\xAB'::BLOB)` | An untyped `'\x…'` is text there. A bytes literal is typed only where nothing else types it, the operand of `size()`; compared with a bytes value it stays untyped. With parameters it is a bound `byte[]` |
+| `created_at.getSeconds()` | Spark | `second(created_at)` | Spark's `EXTRACT(SECOND …)` keeps the fraction of a second |
 | `created_at.getHours("Asia/Tokyo")` | MySQL | `EXTRACT(HOUR FROM CONVERT_TZ(created_at, '+00:00', 'Asia/Tokyo'))` | MySQL has no `AT TIME ZONE`. The timestamp is taken as UTC; a named zone needs the server's time zone tables |
 | `created_at.getHours("Asia/Tokyo")` | SQLite | `ConversionException` | SQLite has no time zone data. Every timestamp accessor is refused when given a zone |
 
@@ -259,8 +262,10 @@ own field of the same name returns:
 Other dialects use their own functions where `EXTRACT` has no such field or counts differently
 (`DAYOFWEEK(x) - 1`, `DAYOFYEAR(x) - 1` and `EXTRACT(MICROSECOND FROM x) DIV 1000` on MySQL, for
 example). Each accessor also takes a time zone name, `created_at.getMonth("Asia/Tokyo")`. An
-accessor used as an operand of an arithmetic operator is parenthesized:
-`created_at.getMonth() + 1` is `(EXTRACT(MONTH FROM created_at) - 1) + 1`. `getMilliseconds()` is
+accessor whose SQL is more than one term is parenthesized as an operand of an arithmetic
+operator or of unary minus: `created_at.getMonth() + 1` is `(EXTRACT(MONTH FROM created_at) - 1) + 1`.
+One of a single term is not (`EXTRACT(DOW FROM created_at) * 2`), nor is one already in
+parentheses (`(EXTRACT(DAYOFWEEK FROM created_at) - 1) * 2` on BigQuery). `getMilliseconds()` is
 refused on Spark, whose `EXTRACT` has no millisecond field.
 
 ### Resource Limits

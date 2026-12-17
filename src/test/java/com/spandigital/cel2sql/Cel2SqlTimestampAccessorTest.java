@@ -91,7 +91,8 @@ class Cel2SqlTimestampAccessorTest {
         String minute = "EXTRACT(MINUTE FROM %s)";
         expect("getMinutes", minute, minute, strftime("%M"), minute, minute, minute);
         String second = "EXTRACT(SECOND FROM %s)";
-        expect("getSeconds", "FLOOR(" + second + ")", second, strftime("%S"), second, second, second);
+        // Spark's EXTRACT(SECOND ...) keeps the fraction of a second; second() does not.
+        expect("getSeconds", "FLOOR(" + second + ")", second, strftime("%S"), second, second, "second(%s)");
         expect("getMilliseconds", "FLOOR(EXTRACT(MILLISECONDS FROM %s)) % 1000",
             "EXTRACT(MICROSECOND FROM %s) DIV 1000", "CAST(substr(strftime('%f', %s), 4) AS INTEGER)",
             "EXTRACT(MILLISECONDS FROM %s) % 1000", "EXTRACT(MILLISECOND FROM %s)", null);
@@ -185,7 +186,110 @@ class Cel2SqlTimestampAccessorTest {
             Arguments.of("created_at.getHours() * 60 + created_at.getMinutes() == 615", pg,
                 "EXTRACT(HOUR FROM created_at) * 60 + EXTRACT(MINUTE FROM created_at) = 615"),
             Arguments.of("created_at.getDate() + 1 == 2", pg, "EXTRACT(DAY FROM created_at) + 1 = 2"),
-            Arguments.of("created_at.getSeconds() * 2 == 4", pg, "FLOOR(EXTRACT(SECOND FROM created_at)) * 2 = 4"));
+            Arguments.of("created_at.getSeconds() * 2 == 4", pg, "FLOOR(EXTRACT(SECOND FROM created_at)) * 2 = 4"),
+            // The suite's cases: one pair for a form already in parentheses, none for one term.
+            Arguments.of("created_at.getDayOfWeek() * 2 == 2", pg, "EXTRACT(DOW FROM created_at) * 2 = 2"),
+            Arguments.of("created_at.getDayOfWeek() * 2 == 2", DIALECTS.get("BigQuery"),
+                "(EXTRACT(DAYOFWEEK FROM created_at) - 1) * 2 = 2"),
+            Arguments.of("created_at.getDayOfWeek() * 2 == 2", DIALECTS.get("Spark"),
+                "(dayofweek(created_at) - 1) * 2 = 2"),
+            Arguments.of("-created_at.getDayOfWeek() == -2", DIALECTS.get("Spark"),
+                "-(dayofweek(created_at) - 1) = -2"),
+            Arguments.of("10 * created_at.getMilliseconds() == 2500", DIALECTS.get("SQLite"),
+                "10 * CAST(substr(strftime('%f', created_at), 4) AS INTEGER) = 2500"),
+            Arguments.of("10 * created_at.getMilliseconds() == 2500", DIALECTS.get("BigQuery"),
+                "10 * EXTRACT(MILLISECOND FROM created_at) = 2500"),
+            Arguments.of("10 * created_at.getMilliseconds() == 2500", DIALECTS.get("DuckDB"),
+                "10 * (EXTRACT(MILLISECONDS FROM created_at) % 1000) = 2500"),
+            Arguments.of("created_at.getSeconds() * 2 == 4", DIALECTS.get("Spark"), "second(created_at) * 2 = 4"),
+            // The rule follows the SQL written, so it holds for an accessor of a duration too
+            // (only the parentheses are checked here, not what the accessor of a duration means).
+            Arguments.of("10 * duration(\"1500ms\").getMilliseconds() == 5000", pg,
+                "10 * (FLOOR(EXTRACT(MILLISECONDS FROM INTERVAL '1500 MILLISECOND')) % 1000) = 5000"));
+    }
+
+    /**
+     * Reports whether {@code sql} has an operator at its top level, outside every pair of
+     * parentheses and every quoted string: whether it is more than one term. This is the test's
+     * own reading of the expected text, independent of {@code Dialect.isCompoundExtract}.
+     */
+    private static boolean hasTopLevelOperator(String sql) {
+        int depth = 0;
+        boolean quoted = false;
+        for (int i = 0; i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (quoted) {
+                if (c == '\'') quoted = false;
+                continue;
+            }
+            switch (c) {
+                case '\'' -> quoted = true;
+                case '(' -> depth++;
+                case ')' -> depth--;
+                default -> {
+                    if (depth == 0) {
+                        for (String op : List.of(" + ", " - ", " * ", " / ", " % ", " DIV ")) {
+                            if (sql.startsWith(op, i)) return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** The accessor's SQL as an operand of arithmetic: one pair of parentheses if more than one term. */
+    private static String operand(String sql) {
+        return hasTopLevelOperator(sql) ? "(" + sql + ")" : sql;
+    }
+
+    /**
+     * Every accessor, as either operand of each arithmetic operator and under unary minus, on
+     * every dialect, with and without a zone: parenthesized if, and only if, its SQL is more than
+     * one term. A form already in parentheses (BigQuery and Spark getDayOfWeek) gets no second
+     * pair. Beside a comparison it gets none.
+     */
+    @ParameterizedTest(name = "{0}() [{1}]")
+    @MethodSource("accessors")
+    void inArithmeticOnEveryDialect(String accessor, String dialectName, String template) throws Exception {
+        if (template == null) return;
+        Dialect dialect = DIALECTS.get(dialectName);
+        List<String> timestamps = new ArrayList<>(List.of("created_at"));
+        List<String> calls = new ArrayList<>(List.of("created_at." + accessor + "()"));
+        if (ZONED.containsKey(dialectName)) {
+            timestamps.add(String.format(ZONED.get(dialectName), "'Asia/Tokyo'"));
+            calls.add("created_at." + accessor + "(\"Asia/Tokyo\")");
+        }
+        for (int i = 0; i < calls.size(); i++) {
+            String call = calls.get(i);
+            String sql = on(template, timestamps.get(i));
+            String wrapped = operand(sql);
+            for (String op : List.of("+", "-", "*", "/", "%")) {
+                assertThat(convert(call + " " + op + " 7 == 5", dialect))
+                    .isEqualTo(wrapped + " " + op + " 7 = 5");
+                assertThat(convert("7 " + op + " " + call + " == 5", dialect))
+                    .isEqualTo("7 " + op + " " + wrapped + " = 5");
+            }
+            assertThat(convert("-" + call + " == 5", dialect)).isEqualTo("-" + wrapped + " = 5");
+            assertThat(convert(call + " == 5", dialect)).isEqualTo(sql + " = 5");
+        }
+    }
+
+    @ParameterizedTest(name = "{0}() [{1}]")
+    @MethodSource("accessors")
+    void inArithmeticParameterized(String accessor, String dialectName, String template) throws Exception {
+        if (template == null || !ZONED.containsKey(dialectName)) return;
+        var ast = CelHelper.compile("10 * created_at." + accessor + "(\"Asia/Tokyo\") == 5");
+        ConvertResult result = Cel2Sql.convertParameterized(ast,
+            ConvertOptions.defaults().withDialect(DIALECTS.get(dialectName)));
+        String sql = on(template, String.format(ZONED.get(dialectName), placeholder(dialectName, 2)));
+        assertThat(result.sql()).isEqualTo(placeholder(dialectName, 1) + " * " + operand(sql)
+            + " = " + placeholder(dialectName, 3));
+        assertThat(result.parameters()).containsExactly(10L, "Asia/Tokyo", 5L);
+    }
+
+    private static String convert(String cel, Dialect dialect) throws Exception {
+        return Cel2Sql.convert(CelHelper.compile(cel), ConvertOptions.defaults().withDialect(dialect));
     }
 
     @ParameterizedTest(name = "{0}")

@@ -246,6 +246,12 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(' ').append(unit);
     }
 
+    /** Every form is one term; {@code (EXTRACT(DAYOFWEEK FROM x) - 1)} is in parentheses already. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return false;
+    }
+
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
         boolean isDOW = "DOW".equals(part);

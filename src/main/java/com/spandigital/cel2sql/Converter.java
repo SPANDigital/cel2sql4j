@@ -586,23 +586,35 @@ class Converter {
                     dialect.writeStringLiteral(str, c.stringValue());
                 }
             }
-            case BYTES_VALUE -> {
-                byte[] bytes = c.bytesValue().toByteArray();
-                if (parameterize) {
-                    writeParam(bytes);
-                } else {
-                    if (bytes.length > MAX_BYTE_ARRAY_LENGTH) {
-                        throw new ConversionException(
-                                ErrorMessages.CONVERSION_FAILED,
-                                "byte literal length " + bytes.length
-                                        + " exceeds maximum of " + MAX_BYTE_ARRAY_LENGTH);
-                    }
-                    dialect.writeBytesLiteral(str, bytes);
-                }
-            }
+            case BYTES_VALUE -> writeBytesConstant(c.bytesValue().toByteArray(), false);
             default -> throw new ConversionException(
                     ErrorMessages.UNSUPPORTED_TYPE,
                     "unsupported constant kind: " + c.getKind());
+        }
+    }
+
+    /**
+     * Writes a bytes constant: a bound parameter in parameterized mode, which the driver sends
+     * as a binary value, and otherwise a literal. {@code typed} asks for a literal that is
+     * binary by itself ({@link Dialect#writeTypedBytesLiteral}), for a place where nothing else
+     * gives it a type; elsewhere, as in a comparison with a bytes value, the plain literal takes
+     * its type from the other operand.
+     */
+    private void writeBytesConstant(byte[] bytes, boolean typed) throws ConversionException {
+        if (parameterize) {
+            writeParam(bytes);
+            return;
+        }
+        if (bytes.length > MAX_BYTE_ARRAY_LENGTH) {
+            throw new ConversionException(
+                    ErrorMessages.CONVERSION_FAILED,
+                    "byte literal length " + bytes.length
+                            + " exceeds maximum of " + MAX_BYTE_ARRAY_LENGTH);
+        }
+        if (typed) {
+            dialect.writeTypedBytesLiteral(str, bytes);
+        } else {
+            dialect.writeBytesLiteral(str, bytes);
         }
     }
 
@@ -1398,11 +1410,16 @@ class Converter {
             return;
         }
 
-        // Bytes: the size is the length in bytes, which LENGTH gives.
+        // Bytes: the size is the length in bytes, chosen by the checked type. A bytes literal
+        // here has nothing else to give it a type, so it is written as a binary value by itself.
         if (isBytesType(targetType)) {
-            str.append("LENGTH(");
-            visit(target);
-            str.append(')');
+            if (target.getKind() == Kind.CONSTANT
+                    && target.constant().getKind() == CelConstant.Kind.BYTES_VALUE) {
+                byte[] bytes = target.constant().bytesValue().toByteArray();
+                dialect.writeBytesLength(str, () -> writeBytesConstant(bytes, true));
+            } else {
+                dialect.writeBytesLength(str, () -> visit(target));
+            }
             return;
         }
 
@@ -1986,28 +2003,30 @@ class Converter {
     private static final Set<String> ZERO_BASED_ACCESSORS =
             Set.of(TIME_GET_MONTH, TIME_GET_DAY_OF_MONTH, TIME_GET_DAY_OF_YEAR);
 
-    /**
-     * The accessors whose SQL is, on some dialect, an arithmetic expression and not a single
-     * term: the three above, {@code DAYOFWEEK(x) - 1} and {@code EXTRACT(...) % 1000}.
-     */
-    private static final Set<String> COMPOUND_ACCESSORS = Set.of(
-            TIME_GET_MONTH, TIME_GET_DAY_OF_MONTH, TIME_GET_DAY_OF_YEAR, TIME_GET_DAY_OF_WEEK,
-            TIME_GET_MILLISECONDS);
+    /** Every timestamp accessor: the functions {@link #callExtractFromTimestamp} converts. */
+    private static final Set<String> ACCESSORS = Set.of(
+            TIME_GET_FULL_YEAR, TIME_GET_MONTH, TIME_GET_DATE, TIME_GET_HOURS, TIME_GET_MINUTES,
+            TIME_GET_SECONDS, TIME_GET_MILLISECONDS, TIME_GET_DAY_OF_YEAR, TIME_GET_DAY_OF_MONTH,
+            TIME_GET_DAY_OF_WEEK);
 
     private static final Set<String> ARITHMETIC_OPERATORS = Set.of(ADD, SUBTRACT, MULTIPLY, DIVIDE, MODULO, NEGATE);
 
     /**
-     * Reports whether {@code child} is a timestamp accessor that must be parenthesized as an
-     * operand of {@code parent}: {@code created_at.getMonth() * 2} is
-     * {@code (EXTRACT(MONTH FROM created_at) - 1) * 2}. Under a comparison it needs none.
+     * Reports whether {@code child} is an accessor that must be parenthesized as an operand of
+     * {@code parent}: one whose SQL is more than one term, as an operand of an arithmetic
+     * operator. {@code created_at.getMonth() * 2} is {@code (EXTRACT(MONTH FROM created_at) - 1) * 2}.
+     * It depends on the SQL written, not on the accessor's name: the {@code - 1} this converter
+     * appends, or a form the dialect reports compound ({@link Dialect#isCompoundExtract}). An
+     * accessor of one term, or one the dialect writes in parentheses already, gets none, and
+     * beside a comparison no accessor needs them.
      */
-    private boolean isCompoundAccessorIn(CelExpr parent, CelExpr child) {
+    private boolean isCompoundAccessorIn(CelExpr parent, CelExpr child) throws ConversionException {
         if (parent.getKind() != Kind.CALL || child.getKind() != Kind.CALL) return false;
+        if (!ARITHMETIC_OPERATORS.contains(parent.call().function())) return false;
         CelCall call = child.call();
-        return ARITHMETIC_OPERATORS.contains(parent.call().function())
-                && COMPOUND_ACCESSORS.contains(call.function())
-                && call.target().isPresent()
-                && isTimestampType(getType(call.target().get()));
+        String fun = call.function();
+        if (!ACCESSORS.contains(fun) || call.target().isEmpty()) return false;
+        return ZERO_BASED_ACCESSORS.contains(fun) || dialect.isCompoundExtract(mapTimeFunctionToPart(fun));
     }
 
     /**
