@@ -122,7 +122,9 @@ class DialectSemanticsIntegrationTest {
         assertSameRows(engine, "string(true) == \"true\"", "true");
         assertSameRows(engine, "string(false) == \"false\"", "true");
         assertSameRows(engine, "string(adult) == \"true\"", "adult");
-        assertSameRows(engine, "string(adult) == \"false\"", "!adult");
+        // Only where adult is not NULL: on MySQL and SQLite a NULL boolean becomes 'false',
+        // which the conformance suite records (casts/cast_string_bool_column in gaps.yaml).
+        assertSameRows(engine, "(adult == true || adult == false) && string(adult) == \"false\"", "!adult");
         assertSameRows(engine, "string(age > 18) == \"true\"", "age > 18");
         assertThat(ids(engine, "string(adult) == \"1\" || string(adult) == \"0\"")).isEmpty();
     }
