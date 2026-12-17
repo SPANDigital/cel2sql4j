@@ -16,6 +16,11 @@
 # DuckDB 1.5.5 (org.duckdb:duckdb_jdbc:1.5.5.0). BigQuery and Spark output is
 # compared as text only.
 #
+# Every entry left is a difference in text only: the SQL is valid and, where it
+# can be run, selects the expected rows on every engine version the suite's
+# SPEC.md lists (PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite, DuckDB 1.4.5,
+# 1.5.6 and 2.0.0), checked by running it on each.
+#
 # This file belongs to this repository. scripts/sync-conformance.sh never
 # touches it.
 
@@ -24,223 +29,94 @@
 - id: arrays/list_var_index
   dialects: [postgresql]
   reason: >-
-    The indexed column is wrapped in parentheses: (string_list)[1] = 'a'. The suite expects
-    string_list[1] = 'a'. Text only: the rows check selects the expected rows.
+    Text only. The indexed column is wrapped in parentheses: (string_list)[1] = 'a'. The suite
+    expects string_list[1] = 'a'. The rows check selects the expected rows on PostgreSQL 16 and 17.
 
 - id: arrays/size_list
   dialects: [bigquery]
   reason: >-
-    size() is emitted as COALESCE(ARRAY_LENGTH(string_list), 0).
-    The suite expects ARRAY_LENGTH(string_list), without the COALESCE.
+    Text only. size() is emitted as COALESCE(ARRAY_LENGTH(string_list), 0). The suite expects
+    ARRAY_LENGTH(string_list), without the COALESCE. BigQuery cannot be run here; by its
+    documentation ARRAY_LENGTH gives NULL only for a NULL array, and a stored array is never
+    NULL, so the two forms give the same value.
 
 - id: arrays/size_list_comparison
   dialects: [bigquery]
   reason: >-
-    Same as arrays/size_list: COALESCE(ARRAY_LENGTH(string_list), 0) > 0,
-    where the suite expects ARRAY_LENGTH(string_list) > 0.
-
-- id: arrays/array_index_overflow
-  dialects: [postgresql, duckdb, bigquery, spark]
-  reason: >-
-    A constant index of 9223372036854775807 is not rejected. Conversion succeeds, and where the
-    dialect is 1-indexed the addition overflows: PostgreSQL gets
-    (string_list)[-9223372036854775808], DuckDB string_list[-9223372036854775808], BigQuery
-    string_list[OFFSET(9223372036854775807)], Spark string_list[9223372036854775807].
-    The suite expects conversion to fail.
-
-- id: arrays/array_index_negative
-  dialects: [postgresql, duckdb, bigquery, spark]
-  reason: >-
-    A negative constant index is not rejected. string_list[-1] converts to (string_list)[0] on
-    PostgreSQL, string_list[0] on DuckDB, string_list[OFFSET(-1)] on BigQuery and string_list[-1]
-    on Spark. The suite expects conversion to fail.
+    Text only, as arrays/size_list: COALESCE(ARRAY_LENGTH(string_list), 0) > 0, where the suite
+    expects ARRAY_LENGTH(string_list) > 0. A NULL length is not > 0 either, so the rows are the same.
 
 # ----- comprehensions -----
 
 - id: comprehensions/all
   dialects: [mysql, sqlite]
   reason: >-
-    The comprehension source has a different shape. MySQL:
+    Text only. The comprehension source has a different shape. MySQL:
     (SELECT COUNT(*) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE NOT (x != 'bad')) = 0,
     where the suite expects JSON_TABLE(...) AS x with x.value in the predicate. SQLite:
     NOT EXISTS (SELECT 1 FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE NOT (x != 'bad')),
     where the suite expects json_each(string_list) AS x with x.value.
-    Text only: the rows checks select the expected rows on both engines.
+    The rows checks select the expected rows on MySQL 8.0 and 8.4 and on SQLite.
 
 - id: comprehensions/exists
   dialects: [mysql, sqlite]
   reason: >-
-    Same shapes as comprehensions/all; text only, rows pass. MySQL:
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite. MySQL:
     (SELECT COUNT(*) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE x = 'good') > 0.
     SQLite: EXISTS (SELECT 1 FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x = 'good').
 
 - id: comprehensions/exists_one
   dialects: [mysql, sqlite]
   reason: >-
-    Same shapes as comprehensions/all; text only, rows pass. MySQL:
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite. MySQL:
     (SELECT COUNT(*) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE x = 'unique') = 1.
     SQLite: (SELECT COUNT(*) FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x = 'unique') = 1.
 
 - id: comprehensions/filter
   dialects: [sqlite]
   reason: >-
-    Same shape as comprehensions/all:
+    Text only, same shape as comprehensions/all:
     (SELECT json_group_array(x) FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x != 'bad'),
-    where the suite expects json_group_array(x.value) FROM json_each(string_list) AS x.
+    where the suite expects json_group_array(x.value) FROM json_each(string_list) AS x. The case
+    has no rows check; selected beside the suite's text, both give the same value on every row
+    of the people table.
 
 - id: comprehensions/filter_size
   dialects: [mysql, sqlite, bigquery]
   reason: >-
-    MySQL and SQLite: same shapes as comprehensions/all; text only, rows pass. MySQL:
+    Text only. MySQL and SQLite: same shapes as comprehensions/all; the rows checks select the
+    expected rows on MySQL 8.0 and 8.4 and on SQLite. MySQL:
     COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(x) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE x != 'bad')), 0) = 1.
     SQLite:
     COALESCE(json_array_length((SELECT json_group_array(x) FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x != 'bad')), 0) = 1.
-    BigQuery: same as arrays/size_list,
+    BigQuery: as arrays/size_list,
     COALESCE(ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST(string_list) AS x WHERE x != 'bad')), 0) = 1,
-    where the suite expects no COALESCE.
+    where the suite expects no COALESCE; ARRAY(subquery) is never NULL, so the value is the same.
 
 - id: comprehensions/map_transform
   dialects: [sqlite]
   reason: >-
-    Same shape as comprehensions/all:
+    Text only, same shape as comprehensions/all:
     (SELECT json_group_array(x || '_suffix') FROM (SELECT value AS x FROM json_each(string_list)) AS _t),
     where the suite expects json_group_array(x.value || '_suffix') FROM json_each(string_list) AS x.
+    The case has no rows check; selected beside the suite's text, both give the same value on
+    every row of the people table.
 
 - id: comprehensions/map_transform_membership
   dialects: [sqlite]
   reason: >-
-    Same shape as comprehensions/all; text only, rows pass:
+    Text only, same shape as comprehensions/all; the rows check selects the expected rows:
     'good_suffix' IN (SELECT value FROM json_each((SELECT json_group_array(x || '_suffix') FROM (SELECT value AS x FROM json_each(string_list)) AS _t))).
-
-# ----- durations -----
-
-- id: durations/timestamp_minus_negative_duration
-  dialects: [duckdb]
-  reason: >-
-    A negative duration is emitted as INTERVAL -30 MINUTE, which DuckDB 1.5.5 rejects with
-    'Parser Error: syntax error at or near "MINUTE"'. The suite expects INTERVAL (-30) MINUTE.
-
-# ----- regular expressions on DuckDB -----
-#
-# matches() is emitted with the ~ operator on DuckDB. Before DuckDB 2.0 that operator must match
-# the whole string, which is not what CEL means; from 2.0 it matches any part. The suite expects
-# regexp_matches(...), which means the same on both. The text differs on every version; the rows
-# results quoted below are those of DuckDB 1.5.5.
-
-- id: regex/simple_match
-  dialects: [duckdb]
-  reason: >-
-    Emits name ~ 'a+' where the suite expects regexp_matches(name, 'a+'). On DuckDB 1.5.5 the
-    query selects ids [11, 12] where the suite expects [3, 9, 10, 11, 12, 15, 20, 21].
-
-- id: regex/word_boundary
-  dialects: [duckdb]
-  reason: >-
-    Emits name ~ '\btest\b' where the suite expects regexp_matches(name, '\btest\b'). On DuckDB
-    1.5.5 the query selects no row where the suite expects [17].
-
-- id: regex/digit_class
-  dialects: [duckdb]
-  reason: >-
-    Emits name ~ '\d{3}-\d{4}' where the suite expects regexp_matches(name, '\d{3}-\d{4}').
-    The rows check selects the expected rows.
-
-- id: regex/word_class
-  dialects: [duckdb]
-  reason: >-
-    Emits name ~ '\w+@\w+\.\w+' where the suite expects regexp_matches(name, '\w+@\w+\.\w+').
-    The rows check selects the expected rows.
-
-- id: regex/complex_pattern
-  dialects: [duckdb]
-  reason: >-
-    Emits name ~ '.*pattern.*' where the suite expects regexp_matches(name, '.*pattern.*').
-    The rows check selects the expected rows.
-
-- id: escaping/regex_digit_class
-  dialects: [duckdb]
-  reason: >-
-    Emits name ~ '^\d{3}$', inline and parameterized, where the suite expects
-    regexp_matches(name, '^\d{3}$'). The rows checks select the expected rows.
-
-- id: escaping/regex_backslash_quote
-  dialects: [duckdb]
-  reason: >-
-    Emits name ~ '^x\\'' OR', inline and parameterized, where the suite expects
-    regexp_matches(name, '^x\\'' OR'). On DuckDB 1.5.5 both queries select no row where the
-    suite expects [4]. The literal itself is escaped correctly.
-
-- id: regex/function_style
-  dialects: [postgresql, mysql, duckdb, bigquery, spark]
-  reason: >-
-    The function form matches(name, "^[0-9]+$") compiles but fails to convert with "Invalid
-    function arguments" (internal detail: "matches() requires a target"); only the member form
-    name.matches(...) is translated. The suite expects name ~ '^[0-9]+$' on PostgreSQL and the
-    equivalent elsewhere.
-
-# ----- JSON columns of a row-typed variable -----
-#
-# With a schema that marks product.metadata as JSON, the table name is treated as the JSON
-# column and the column as a key.
-
-- id: json/json_field_access
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: >-
-    PostgreSQL and DuckDB get product->>'metadata'->>'brand' = 'Acme' where the suite expects
-    product.metadata->>'brand' = 'Acme'; PostgreSQL fails with "operator does not exist:
-    product ->> unknown". MySQL gets product->>'$.metadata'->>'$.brand' = 'Acme', a syntax
-    error near '->>'$.brand''. SQLite gets
-    json_extract(json_extract(product, '$.metadata'), '$.brand') = 'Acme' and fails with "no
-    such column: product". BigQuery gets JSON_VALUE(JSON_VALUE(product, '$.metadata'), '$.brand')
-    and Spark get_json_object(get_json_object(product, '$.metadata'), '$.brand'). On DuckDB
-    1.5.5 the differing text happens to run and select the expected rows.
-
-- id: json/json_nested_access
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: >-
-    Same defect as json/json_field_access, and every step is a text extraction. PostgreSQL and
-    DuckDB get product->>'metadata'->>'specs'->>'color' = 'red' (PostgreSQL: "operator does not
-    exist: product ->> unknown"; the suite expects product.metadata->'specs'->>'color' = 'red'
-    on PostgreSQL). MySQL gets product->>'$.metadata'->>'$.specs'->>'$.color' = 'red', a syntax
-    error, where the suite expects product.metadata->>'$.specs.color' = 'red'. SQLite gets
-    json_extract(json_extract(json_extract(product, '$.metadata'), '$.specs'), '$.color') = 'red'
-    ("no such column: product"). BigQuery gets
-    JSON_VALUE(JSON_VALUE(JSON_VALUE(product, '$.metadata'), '$.specs'), '$.color'); Spark nests
-    get_json_object three deep, starting from product. On DuckDB 1.5.5 the differing text
-    happens to run and select the expected rows.
-
-- id: json/json_array_membership
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: >-
-    Same defect as json/json_field_access: the array column is reached as a key of the table
-    name. PostgreSQL gets 'electronics' = ANY(ARRAY(SELECT jsonb_array_elements_text(product->'tags')))
-    ("operator does not exist: product -> unknown"). MySQL gets
-    JSON_OVERLAPS(JSON_ARRAY('electronics'), product->'$.tags') ("Unknown column 'product' in
-    'where clause'"). SQLite gets json_each(json_extract(product, '$.tags')) ("no such column:
-    product"). DuckDB gets EXISTS (SELECT 1 FROM json_each(product->'tags') WHERE value = 'electronics'),
-    which fails with 'Conversion Error: Malformed JSON at byte 0 of input: unexpected character.
-    Input: "electronics"'; the suite expects json_extract_string(value, '$') = 'electronics'
-    over json_each(product.tags). BigQuery gets JSON_VALUE_ARRAY(JSON_QUERY(product, '$.tags'));
-    Spark from_json(get_json_object(product, '$.tags'), 'ARRAY<STRING>').
-
-- id: json/json_has_field
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: >-
-    Same defect as json/json_field_access: has() tests a path that starts at the table name.
-    PostgreSQL gets jsonb_extract_path_text(product, 'metadata', 'brand') IS NOT NULL ("function
-    jsonb_extract_path_text(product, unknown, unknown) does not exist") where the suite expects
-    product.metadata ? 'brand'. MySQL gets JSON_CONTAINS_PATH(product, 'one', '$.metadata.brand')
-    ("Unknown column 'product' in 'where clause'"). SQLite gets
-    json_type(product, '$.metadata.brand') IS NOT NULL ("no such column: product"). DuckDB gets
-    json_exists(product, '$.metadata.brand'), which on 1.5.5 happens to run and select the
-    expected rows. BigQuery gets JSON_VALUE(product, '$.metadata.brand') IS NOT NULL; Spark
-    get_json_object(product, '$.metadata.brand') IS NOT NULL.
 
 # ----- operators -----
 
 - id: operators/modulo
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  dialects: [postgresql, mysql, sqlite, duckdb, spark]
   reason: >-
-    The modulo operator is emitted as the infix operator, 5 % 3 = 2, on every dialect.
-    The suite expects MOD(5, 3) = 2. Text only: the rows checks select the expected rows on
-    all four engines.
+    Text only. The modulo operator is emitted as the infix operator, 5 % 3 = 2, where the suite
+    expects MOD(5, 3) = 2. The rows checks select the expected rows on PostgreSQL 16 and 17,
+    MySQL 8.0 and 8.4, SQLite and DuckDB 1.4.5, 1.5.6 and 2.0.0. Spark cannot be run here; its
+    documentation defines expr1 % expr2 as the remainder, the same as MOD. (BigQuery, which has
+    no % operator, gets MOD(5, 3).)

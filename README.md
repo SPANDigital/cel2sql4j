@@ -158,20 +158,37 @@ for (IndexRecommendation rec : result.recommendations()) {
 
 ### JSON/JSONB Field Schemas
 
-Define schemas to enable JSON field access and type-aware conversions:
+Define schemas to enable JSON field access and type-aware conversions. The schema map is keyed
+by table name; a CEL variable typed as a row of that table (`product`) reaches the column as
+`product.metadata`, and the keys after it are JSON:
 
 ```java
 import com.spandigital.cel2sql.schema.Schema;
 import com.spandigital.cel2sql.schema.FieldSchema;
 
-Schema schema = new Schema(Map.of(
-    "metadata", new FieldSchema("metadata", "jsonb", false, 0, null, true, true, null)
+Schema schema = new Schema(List.of(
+    new FieldSchema("metadata", "jsonb", false, 0, null, true, true, null),
+    new FieldSchema("tags", "jsonb", true, 1, null, true, true, "text")
 ));
 
 String sql = Cel2Sql.convert(ast, opts -> opts
     .withDialect(new PostgresDialect())
-    .withSchemas(Map.of("default", schema)));
+    .withSchemas(Map.of("product", schema)));
 ```
+
+| CEL | PostgreSQL | MySQL | DuckDB |
+|---|---|---|---|
+| `product.metadata.brand == "Acme"` | `product.metadata->>'brand' = 'Acme'` | `product.metadata->>'$.brand' = 'Acme'` | `product.metadata->>'brand' = 'Acme'` |
+| `product.metadata.specs.color == "red"` | `product.metadata->'specs'->>'color' = 'red'` | `product.metadata->>'$.specs.color' = 'red'` | `(product.metadata->'specs'->>'color') = 'red'` |
+| `has(product.metadata.brand)` | `product.metadata ? 'brand'` | `JSON_CONTAINS_PATH(product.metadata, 'one', '$.brand')` | `json_exists(product.metadata, '$.brand')` |
+| `"sale" in product.tags` | `'sale' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.tags)))` | `JSON_OVERLAPS(JSON_ARRAY('sale'), product.tags)` | `EXISTS (SELECT 1 FROM json_each(product.tags) WHERE json_extract_string(value, '$') = 'sale')` |
+
+Only the last step of a nested access is extracted as text; the steps before it stay JSON.
+
+On DuckDB before 2.0 the `->`/`->>` operators bind more loosely than `AND`, `OR` and the
+comparison operators to their left, so a JSON access that is not the first operand of a
+condition (`x AND product.metadata->>'brand' = 'Acme'`) is read wrongly there. Put such access
+first, or check the SQL on your DuckDB version.
 
 ### Configuration Options
 
@@ -286,7 +303,7 @@ cel2sql4j enforces several caps to keep generated SQL safe and bounded:
 | **PostgreSQL** | `$1, $2` | `~` / `~*` (POSIX) | `ANY()`, `UNNEST()` | `->`, `->>`, `jsonb_` | BTREE, GIN |
 | **MySQL** | `?, ?` | `REGEXP` (ICU) | JSON functions | `->`, `->>`, `JSON_` | BTREE, FULLTEXT |
 | **SQLite** | `?, ?` | Not supported | JSON functions | `->`, `->>`, `json_` | BTREE |
-| **DuckDB** | `$1, $2` | `~` / `~*` (RE2) | `ANY()`, `UNNEST()` | `->`, `->>`, `json_` | ART |
+| **DuckDB** | `$1, $2` | `regexp_matches()` (RE2) | `ANY()`, `UNNEST()` | `->`, `->>`, `json_` | ART |
 | **BigQuery** | `@p1, @p2` | `REGEXP_CONTAINS` | `UNNEST()`, arrays | `JSON_VALUE`, `JSON_QUERY` | CLUSTERING, SEARCH_INDEX |
 | **Apache Spark** | `?, ?` | `RLIKE` (Java regex) | `array()`, `array_contains` | `get_json_object`, `from_json` | storage-specific (none emitted) |
 

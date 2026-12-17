@@ -54,6 +54,17 @@ public interface Dialect {
     /** Writes a string concatenation expression. */
     void writeStringConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException;
 
+    /**
+     * Writes CEL's {@code lhs % rhs}, the remainder of an integer division whose sign follows
+     * the dividend. The default is the infix operator {@code lhs % rhs}. A dialect without that
+     * operator, such as BigQuery, overrides it with {@code MOD(lhs, rhs)}.
+     */
+    default void writeModulo(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        writeLHS.write();
+        w.append(" % ");
+        writeRHS.write();
+    }
+
     /** Writes a regex match expression. */
     void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException;
 
@@ -135,6 +146,34 @@ public interface Dialect {
 
     /** Writes JSON field access. */
     void writeJSONFieldAccess(StringBuilder w, SqlWriter writeBase, String fieldName, boolean isFinal) throws ConversionException;
+
+    /**
+     * Writes access to a value inside a JSON column or variable: {@code path} holds the keys
+     * from the JSON value that {@code writeBase} writes down to the field, at least one.
+     * {@code isFinal} asks for the last step as text; every earlier step must yield JSON.
+     *
+     * <p>The default chains {@link #writeJSONFieldAccess} once per key, with {@code isFinal}
+     * false for all but the last. A dialect whose JSON operators cannot be chained, or whose
+     * chain needs parentheses, overrides it.</p>
+     */
+    default void writeJSONPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException("a JSON path needs at least one key");
+        }
+        writeJSONPathStep(this, w, writeBase, path, path.size(), isFinal);
+    }
+
+    private static void writeJSONPathStep(Dialect dialect, StringBuilder w, SqlWriter writeBase, List<String> path,
+                                          int length, boolean isFinal) throws ConversionException {
+        if (length == 1) {
+            dialect.writeJSONFieldAccess(w, writeBase, path.get(0), isFinal);
+            return;
+        }
+        dialect.writeJSONFieldAccess(w,
+                () -> writeJSONPathStep(dialect, w, writeBase, path, length - 1, false),
+                path.get(length - 1), isFinal);
+    }
 
     /** Writes a JSON key existence check. */
     void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException;

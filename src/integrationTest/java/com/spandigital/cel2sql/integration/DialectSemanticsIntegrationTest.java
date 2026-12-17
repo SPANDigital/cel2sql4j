@@ -35,7 +35,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Runs, on real databases, the conversions whose SQL differs by dialect because the plain form
  * means something else there: booleans cast to int and to string, the length of a string in
- * characters, and timestamp accessors that take a time zone.
+ * characters, timestamp accessors that take a time zone, regular expressions, negative
+ * intervals, and access into the JSON columns of a row-typed variable.
  *
  * <p>The table is the conformance suite's {@code people} fixture. Most checks compare two
  * conditions that CEL defines to select the same rows, so they do not depend on its contents.</p>
@@ -57,11 +58,13 @@ class DialectSemanticsIntegrationTest {
 
     private static ConformanceEngines engines;
     private static Environments.Built env;
+    private static Environments.Built productEnv;
 
     @BeforeAll
     static void setUp() throws Exception {
         Suite suite = Suite.load(Suite.defaultDir());
         env = Environments.build("default", suite.environments().get("default"), false);
+        productEnv = Environments.build("product", suite.environments().get("product"), false);
         engines = new ConformanceEngines(suite);
         engines.add("postgresql", DriverManager.getConnection(
             postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
@@ -361,5 +364,83 @@ class DialectSemanticsIntegrationTest {
         assertSameRows(engine, "created_at.getDayOfWeek() * 3 == 15", "created_at.getDayOfWeek() == 5");
         assertSameRows(engine, "created_at.getDayOfYear() * 2 == 134", "created_at.getDayOfYear() == 67");
         assertSameRows(engine, "created_at.getMilliseconds() * 2 == 246", "created_at.getMilliseconds() == 123");
+    }
+
+    // ===== regular expressions =====
+
+    /** matches() finds the pattern anywhere in the string; on DuckDB before 2.0 ~ had to match all of it. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "duckdb"})
+    void matchesFindsThePatternAnywhere(String engine) throws Exception {
+        assertSameRows(engine, "name.matches(\"a\")", "name.contains(\"a\")");
+        assertSameRows(engine, "name.matches(\"a+\")", "name.contains(\"a\")");
+        assertSameRows(engine, "name.matches(\"^a\")", "name.startsWith(\"a\")");
+    }
+
+    /** CEL's function form is the member form. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "duckdb"})
+    void matchesFunctionForm(String engine) throws Exception {
+        assertSameRows(engine, "matches(name, \"a+\")", "name.matches(\"a+\")");
+        assertSameRows(engine, "matches(name, \"^[0-9]+$\")", "name.matches(\"^[0-9]+$\")");
+    }
+
+    /** (?i): DuckDB before 2.0 has no ~* operator. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "duckdb"})
+    void caseInsensitiveMatch(String engine) throws Exception {
+        assertSameRows(engine, "name.matches(\"(?i)A\")", "name.matches(\"a\") || name.matches(\"A\")");
+    }
+
+    // ===== intervals =====
+
+    /** INTERVAL -30 MINUTE is a parser error on DuckDB; subtracting a negative duration adds it. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void negativeDuration(String engine) throws Exception {
+        assertSameRows(engine, "created_at - duration(\"-30m\") < timestamp(\"2024-01-01T01:00:00Z\")",
+            "created_at + duration(\"30m\") < timestamp(\"2024-01-01T01:00:00Z\")");
+        assertSameRows(engine, "created_at + duration(\"-1h\") < timestamp(\"2024-01-01T00:00:00Z\")",
+            "created_at - duration(\"1h\") < timestamp(\"2024-01-01T00:00:00Z\")");
+    }
+
+    // ===== list indexes =====
+
+    /** A constant index CEL cannot have is rejected before any SQL is run. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void invalidConstantIndexIsRejected(String engine) throws Exception {
+        for (String cel : new String[] {"string_list[-1] == \"a\"", "string_list[9223372036854775807] == \"a\""}) {
+            assertThatThrownBy(() -> ids(engine, cel)).isInstanceOf(ConversionException.class);
+        }
+        assertThat(ids(engine, "string_list[0] == \"a\"")).isNotEmpty();
+    }
+
+    // ===== JSON columns of a row-typed variable =====
+
+    /** The ids of the products the CEL condition selects on the engine. */
+    private static Set<Long> productIds(String engine, String cel) throws Exception {
+        String sql = Cel2Sql.convert(productEnv.compiler().compile(cel).getAst(),
+            productEnv.options(DIALECTS.get(engine)));
+        try {
+            return new TreeSet<>(engines.queryIds(engine, "SELECT id FROM product WHERE " + sql, null));
+        } catch (SQLException e) {
+            throw new AssertionError("CEL '" + cel + "' -> " + sql + " failed on " + engine + ": " + e.getMessage(), e);
+        }
+    }
+
+    /** product.metadata is the JSON column; before, product was taken for it and no engine could run the SQL. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void jsonColumnOfARowTypedVariable(String engine) throws Exception {
+        assertThat(productIds(engine, "product.metadata.brand == \"Acme\"")).containsExactly(1L);
+        assertThat(productIds(engine, "product.attributes.size == \"L\"")).containsExactly(1L);
+        assertThat(productIds(engine, "product.metadata.specs.color == \"red\"")).containsExactly(1L);
+        assertThat(productIds(engine, "product.metadata.specs.color != \"red\"")).containsExactly(2L);
+        assertThat(productIds(engine, "\"electronics\" in product.tags")).containsExactly(1L, 4L);
+        assertThat(productIds(engine, "\"toys\" in product.tags")).containsExactly(2L);
+        assertThat(productIds(engine, "has(product.metadata.brand)")).containsExactly(1L, 2L, 4L);
+        assertThat(productIds(engine, "size(product.tags) > 1")).containsExactly(1L);
+        assertThat(productIds(engine, "size(product.tags) == 0")).containsExactly(3L);
     }
 }

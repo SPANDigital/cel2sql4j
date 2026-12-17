@@ -85,7 +85,16 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
-        SqlEmitters.writeInfixRegex(w, writeTarget, caseInsensitive ? " ~* " : " ~ ", pattern, this::writeStringLiteral);
+        // regexp_matches finds the pattern anywhere in the string, as CEL's matches() does, on
+        // every DuckDB version. The ~ operator must match the whole string before DuckDB 2.0.
+        w.append("regexp_matches(");
+        writeTarget.write();
+        w.append(", ");
+        writeStringLiteral(w, pattern);
+        if (caseInsensitive) {
+            w.append(", 'i'");
+        }
+        w.append(')');
     }
 
     @Override
@@ -180,6 +189,22 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         SqlEmitters.writeArrowJsonAccess(w, writeBase, fieldName, isFinal, DuckDbDialect::escapeJSONFieldName);
     }
 
+    /**
+     * A chain of more than one step is parenthesized: DuckDB 2.0 reads
+     * {@code a->'k'->>'j' = 'v'} as {@code a->('k'->>('j' = 'v'))}.
+     */
+    @Override
+    public void writeJSONPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.size() > 1) {
+            w.append('(');
+            Dialect.super.writeJSONPathAccess(w, writeBase, path, isFinal);
+            w.append(')');
+        } else {
+            Dialect.super.writeJSONPathAccess(w, writeBase, path, isFinal);
+        }
+    }
+
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         w.append("json_exists(");
@@ -209,19 +234,40 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
-        SqlEmitters.writeJsonEachMembership(w, writeArray, writeElem);
+        writeJsonEachTextMembership(w, writeArray, writeElem);
+    }
+
+    /**
+     * The {@code value} column of DuckDB's {@code json_each} is JSON, and comparing it with a
+     * string parses the string as JSON, which fails; {@code json_extract_string} gives the
+     * element as text.
+     */
+    private static void writeJsonEachTextMembership(StringBuilder w, SqlWriter writeArray, SqlWriter writeElem)
+            throws ConversionException {
+        w.append("EXISTS (SELECT 1 FROM json_each(");
+        writeArray.write();
+        w.append(") WHERE json_extract_string(value, '$') = ");
+        writeElem.write();
+        w.append(')');
     }
 
     @Override
     public void writeNestedJSONArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
-        SqlEmitters.writeJsonEachMembership(w, writeArray, writeElem);
+        writeJsonEachTextMembership(w, writeArray, writeElem);
     }
 
     // --- Timestamps ---
 
     @Override
     public void writeDuration(StringBuilder w, long value, String unit) {
-        w.append("INTERVAL ").append(value).append(' ').append(unit);
+        // INTERVAL -30 MINUTE is a parser error on DuckDB; a negative count is parenthesized.
+        w.append("INTERVAL ");
+        if (value < 0) {
+            w.append('(').append(value).append(')');
+        } else {
+            w.append(value);
+        }
+        w.append(' ').append(unit);
     }
 
     @Override
