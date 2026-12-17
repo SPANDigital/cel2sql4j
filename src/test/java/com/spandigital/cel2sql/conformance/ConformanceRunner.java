@@ -341,13 +341,9 @@ public final class ConformanceRunner {
         });
     }
 
-    /** The port's default options, plus the dialect and the environment's schemas. */
+    /** The port's default options, plus the dialect and what the environment consists of. */
     private static ConvertOptions options(String d, CompiledCase cc) {
-        ConvertOptions opts = ConvertOptions.defaults().withDialect(PORT_DIALECTS.get(d).get());
-        if (!cc.env().schemas().isEmpty()) {
-            opts.withSchemas(cc.env().schemas());
-        }
-        return opts;
+        return cc.env().options(PORT_DIALECTS.get(d).get());
     }
 
     /**

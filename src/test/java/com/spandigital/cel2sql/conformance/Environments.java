@@ -2,6 +2,8 @@ package com.spandigital.cel2sql.conformance;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.spandigital.cel2sql.ConvertOptions;
+import com.spandigital.cel2sql.dialect.Dialect;
 import com.spandigital.cel2sql.schema.FieldSchema;
 import com.spandigital.cel2sql.schema.Schema;
 import dev.cel.common.CelFunctionDecl;
@@ -34,8 +36,28 @@ public final class Environments {
 
     private Environments() {}
 
-    /** A CEL compiler and the schemas to pass to {@code ConvertOptions.withSchemas}. */
-    public record Built(CelCompiler compiler, Map<String, Schema> schemas) {}
+    /**
+     * A CEL compiler, the schemas to pass to {@code ConvertOptions.withSchemas}, and the
+     * {@code map<K,V>} variables to name to {@code ConvertOptions.withJsonVariables}.
+     */
+    public record Built(CelCompiler compiler, Map<String, Schema> schemas, List<String> jsonVariables) {
+
+        /**
+         * The library's default options plus what the environment itself consists of: the
+         * dialect, the schemas, and the JSON variables. SPEC.md counts naming the map variables
+         * as part of building the environment, not as a departure from the default options.
+         */
+        public ConvertOptions options(Dialect dialect) {
+            ConvertOptions opts = ConvertOptions.defaults().withDialect(dialect);
+            if (!schemas.isEmpty()) {
+                opts.withSchemas(schemas);
+            }
+            if (!jsonVariables.isEmpty()) {
+                opts.withJsonVariables(jsonVariables.toArray(String[]::new));
+            }
+            return opts;
+        }
+    }
 
     /** Thrown when {@code environments.yaml} holds something this runner cannot build. */
     public static final class UnknownTypeException extends RuntimeException {
@@ -63,7 +85,9 @@ public final class Environments {
      * <p>Each variable is declared with the cel-java type for its neutral type name. Each entry
      * of {@code functions} becomes a global overload. An {@code object<name>} variable becomes a
      * cel-java {@link StructType} whose fields are the columns of the table {@code name} under
-     * {@code schemas}; the same schemas are returned for {@code ConvertOptions.withSchemas}.</p>
+     * {@code schemas}; the same schemas are returned for {@code ConvertOptions.withSchemas}.
+     * A {@code map<K,V>} variable is one JSON column (SPEC.md, "Map variables are JSON columns"),
+     * so its name is returned for {@code ConvertOptions.withJsonVariables}.</p>
      *
      * @param stringsExt adds the CEL strings extension, for cases that require the
      *                   {@code strings-ext} or {@code format} capability
@@ -106,9 +130,14 @@ public final class Environments {
                 }
             });
         }
+        List<String> jsonVariables = new ArrayList<>();
         spec.variables().forEach((variable, typeName) -> {
             try {
-                builder.addVar(variable, celType(typeName, structs));
+                CelType type = celType(typeName, structs);
+                builder.addVar(variable, type);
+                if (type instanceof MapType) {
+                    jsonVariables.add(variable);
+                }
             } catch (UnknownTypeException e) {
                 throw new UnknownTypeException("environment " + name + ", variable " + variable + ": " + e.getMessage());
             }
@@ -122,13 +151,13 @@ public final class Environments {
         }
         if (stringsExt) {
             builder.addLibraries(CelExtensions.strings());
-            // cel-java's strings extension (0.13.1) has no format(), which cel-go's has. It is
-            // declared here with cel-go's signature, as this library's own format() tests do.
+            // cel-java's strings extension (0.13.1) has no format(). SPEC.md tells such a port
+            // to declare the member function string.format(list<dyn>) -> string itself.
             builder.addFunctionDeclarations(CelFunctionDecl.newFunctionDeclaration("format",
                 CelOverloadDecl.newMemberOverload("string_format_list", SimpleType.STRING,
                     SimpleType.STRING, ListType.create(SimpleType.DYN))));
         }
-        return new Built(builder.build(), schemas);
+        return new Built(builder.build(), schemas, List.copyOf(jsonVariables));
     }
 
     /** Maps a neutral type name from the suite to a cel-java type. */
@@ -216,18 +245,13 @@ public final class Environments {
     }
 
     /**
-     * The CEL type of a schema column, as the Go library's type provider maps PostgreSQL types:
-     * JSON columns are dynamic.
+     * The CEL type of a schema column, by the table in SPEC.md ("Row-typed variables"). A column
+     * type outside that table is an error, so that a suite that adds one is noticed.
      */
     private static CelType columnType(String env, String table, String field, String sqlType) {
         return switch (sqlType == null ? "" : sqlType) {
-            case "text", "varchar", "char", "character varying", "character" -> SimpleType.STRING;
-            case "bytea" -> SimpleType.BYTES;
-            case "boolean", "bool" -> SimpleType.BOOL;
-            case "integer", "int", "int4", "bigint", "int8", "smallint", "int2" -> SimpleType.INT;
-            case "real", "float4", "double precision", "float8", "numeric", "decimal" -> SimpleType.DOUBLE;
-            case "timestamp", "timestamptz", "timestamp with time zone", "timestamp without time zone" ->
-                SimpleType.TIMESTAMP;
+            case "text" -> SimpleType.STRING;
+            case "double precision" -> SimpleType.DOUBLE;
             case "json", "jsonb" -> SimpleType.DYN;
             default -> throw new UnknownTypeException("environment " + env + ", schema " + table + ", column "
                 + field + ": unknown column type \"" + sqlType + "\"");

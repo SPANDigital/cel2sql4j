@@ -14,6 +14,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.Properties;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -54,8 +55,13 @@ class ConformanceRowsIntegrationTest {
         engines = new ConformanceEngines(suite);
         engines.add("postgresql", DriverManager.getConnection(
             postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
-        engines.add("mysql", DriverManager.getConnection(
-            mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword()));
+        // The fixtures hold characters outside ASCII, so SPEC.md requires utf8mb4 on MySQL.
+        // Connector/J maps the Java encoding UTF-8 to utf8mb4.
+        Properties mysqlProperties = new Properties();
+        mysqlProperties.setProperty("user", mysql.getUsername());
+        mysqlProperties.setProperty("password", mysql.getPassword());
+        mysqlProperties.setProperty("characterEncoding", "UTF-8");
+        engines.add("mysql", DriverManager.getConnection(mysql.getJdbcUrl(), mysqlProperties));
         engines.add("sqlite", DriverManager.getConnection("jdbc:sqlite::memory:"));
         engines.add("duckdb", DriverManager.getConnection("jdbc:duckdb:"));
     }
@@ -71,6 +77,22 @@ class ConformanceRowsIntegrationTest {
     Stream<DynamicNode> conformance() {
         return new ConformanceRunner("text and rows checks on the engines (./gradlew integrationTest)",
             suite, Suite.ENGINES, engines).tests();
+    }
+
+    @Test
+    void mysqlSessionIsUtf8mb4() throws Exception {
+        assertThat(engines.scalar("mysql", "SELECT @@character_set_client")).isEqualTo("utf8mb4");
+        assertThat(engines.scalar("mysql", "SELECT @@character_set_connection")).isEqualTo("utf8mb4");
+        assertThat(engines.scalar("mysql", "SELECT @@character_set_results")).isIn("utf8mb4", null);
+    }
+
+    /** Printed with the summary: results can depend on the engine version (SPEC.md, "Tested engines"). */
+    @Test
+    void reportEngineVersions() throws Exception {
+        System.out.println("conformance engines: PostgreSQL " + engines.scalar("postgresql", "SHOW server_version")
+            + "; MySQL " + engines.scalar("mysql", "SELECT VERSION()")
+            + "; SQLite " + engines.scalar("sqlite", "SELECT sqlite_version()")
+            + "; DuckDB " + engines.scalar("duckdb", "SELECT version()"));
     }
 
     @Test

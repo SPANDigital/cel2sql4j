@@ -108,6 +108,13 @@ final class ConformanceEngines implements ConformanceRunner.RowsEngines, AutoClo
         }
     }
 
+    /** The first column of the first row of a query, as a string; for checks of the session itself. */
+    String scalar(String engine, String query) throws SQLException {
+        try (Statement stmt = connections.get(engine).createStatement(); ResultSet rs = stmt.executeQuery(query)) {
+            return rs.next() ? rs.getString(1) : null;
+        }
+    }
+
     private static List<Long> ids(ResultSet rs) throws SQLException {
         List<Long> ids = new ArrayList<>();
         while (rs.next()) {

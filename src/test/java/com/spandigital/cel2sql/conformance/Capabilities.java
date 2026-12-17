@@ -42,7 +42,8 @@ public final class Capabilities {
      * translate those functions.</p>
      */
     public static final Set<String> CLAIMED =
-        Set.of("regex", "format", "strings-ext", "native-arrays", "json", "object-types", "type-check");
+        Set.of("regex", "matches-function", "format", "strings-ext", "native-arrays", "json", "object-types",
+            "type-check");
 
     /** A probe: see the class comment. */
     public interface Probe {
@@ -56,6 +57,19 @@ public final class Capabilities {
     private static Map<String, Probe> probes() {
         Map<String, Probe> p = new LinkedHashMap<>();
         p.put("regex", converts("default", false, "name.matches(\"a+\")", "name ~ 'a+'"));
+        // SPEC.md defines this capability as *compiling* matches(string, string), which cel-java
+        // does. Translating it is a separate matter: the converter rejects the function form,
+        // and that difference is recorded in gaps.yaml (regex/function_style), not hidden by
+        // leaving the capability out.
+        p.put("matches-function", suite -> {
+            try {
+                Environments.build("default", suite.environments().get("default"), false)
+                    .compiler().compile("matches(name, \"a+\")").getAst();
+                return null;
+            } catch (CelValidationException | RuntimeException e) {
+                return "matches(name, \"a+\") does not compile: " + e.getMessage();
+            }
+        });
         p.put("format", converts("default", true, "\"%s!\".format([name]) == \"a!\"", "FORMAT("));
         p.put("strings-ext", converts("default", true,
             "name.lowerAscii() == \"a\" && name.split(\",\").join(\"-\") == \"a\"", "LOWER(name)"));
@@ -86,7 +100,12 @@ public final class Capabilities {
             } catch (CelValidationException | RuntimeException e) {
                 return cel + " does not compile in environment " + env + ": " + e.getMessage();
             }
-            return convertsTo(ast, built.schemas(), cel, fragment);
+            try {
+                String sql = Cel2Sql.convert(ast, built.options(new PostgresDialect()));
+                return sql.contains(fragment) ? null : cel + " converts to " + sql + ", which lacks " + fragment;
+            } catch (ConversionException | RuntimeException e) {
+                return cel + " does not convert: " + e.getMessage();
+            }
         };
     }
 
