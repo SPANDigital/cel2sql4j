@@ -62,7 +62,7 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
-        SqlEmitters.writeInfixRegex(w, writeTarget, caseInsensitive ? " ~* " : " ~ ", pattern);
+        SqlEmitters.writeInfixRegex(w, writeTarget, caseInsensitive ? " ~* " : " ~ ", pattern, this::writeStringLiteral);
     }
 
     @Override

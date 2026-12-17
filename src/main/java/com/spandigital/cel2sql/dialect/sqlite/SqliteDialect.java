@@ -235,16 +235,38 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException {
+        // SQLite has no interval type: a duration is a datetime() modifier such
+        // as '+1 hours', and subtracting one means writing the modifier with the
+        // opposite sign. Prefixing the modifier with another sign does not work,
+        // because '-+1 hours' is not a valid modifier and makes datetime()
+        // return NULL.
         w.append("datetime(");
         writeTS.write();
         w.append(", ");
+        int start = w.length();
+        writeDur.write();
         if ("-".equals(op)) {
-            w.append("'-'||");
-            writeDur.write();
-        } else {
-            writeDur.write();
+            negateModifier(w, start);
         }
         w.append(')');
+    }
+
+    /**
+     * Flips the sign of the datetime() modifier that begins at offset
+     * {@code start} in {@code w}. Modifiers are written by {@link #writeDuration}
+     * and {@link #writeInterval}, which both open with a quote followed by an
+     * explicit sign.
+     */
+    private static void negateModifier(StringBuilder w, int start) {
+        if (w.length() < start + 2 || w.charAt(start) != '\'') {
+            return;
+        }
+        char sign = w.charAt(start + 1);
+        if (sign == '+') {
+            w.setCharAt(start + 1, '-');
+        } else if (sign == '-') {
+            w.setCharAt(start + 1, '+');
+        }
     }
 
     // --- String Functions ---

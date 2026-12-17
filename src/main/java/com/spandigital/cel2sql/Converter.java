@@ -1271,7 +1271,8 @@ class Converter {
         if (isStringLiteral(prefix)) {
             String pattern = escapeLikePattern(prefix.constant().stringValue());
             visit(target);
-            str.append(" LIKE '").append(pattern).append("%'");
+            str.append(" LIKE ");
+            dialect.writeStringLiteral(str, pattern + "%");
             dialect.writeLikeEscape(str);
         } else {
             // Dynamic pattern: use POSITION
@@ -1295,7 +1296,8 @@ class Converter {
         if (isStringLiteral(suffix)) {
             String pattern = escapeLikePattern(suffix.constant().stringValue());
             visit(target);
-            str.append(" LIKE '%").append(pattern).append("'");
+            str.append(" LIKE ");
+            dialect.writeStringLiteral(str, "%" + pattern);
             dialect.writeLikeEscape(str);
         } else {
             // Dynamic pattern: use RIGHT() comparison
@@ -2580,7 +2582,14 @@ class Converter {
     // ========================================================================
 
     /**
-     * Escapes special characters in a LIKE pattern (%, _, \).
+     * Escapes the characters that are special inside a LIKE pattern:
+     * {@code %} (any sequence), {@code _} (any single character) and
+     * {@code \} (the escape).
+     *
+     * <p>It returns the pattern's value, not SQL text. Quoting it as a string
+     * literal is the dialect's job ({@code writeStringLiteral}), because the
+     * rules for quotes and backslashes inside a literal differ between
+     * databases.</p>
      */
     private String escapeLikePattern(String value) {
         StringBuilder sb = new StringBuilder(value.length());
@@ -2590,7 +2599,6 @@ class Converter {
                 case '%' -> sb.append("\\%");
                 case '_' -> sb.append("\\_");
                 case '\\' -> sb.append("\\\\");
-                case '\'' -> sb.append("''");
                 default -> sb.append(c);
             }
         }

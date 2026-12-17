@@ -39,25 +39,25 @@ class Cel2SqlRegexTest {
             Arguments.of("simple_match", "name.matches(\"a+\")", "BigQuery", BQ,
                 "REGEXP_CONTAINS(name, 'a+')"),
 
-            // word_boundary: PG converts \b to \y, others keep \b
+            // word_boundary: PG converts \b to \y, others keep \b (doubled inside a MySQL/BigQuery literal)
             Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "PostgreSQL", PG,
                 "name ~ '\\ytest\\y'"),
             Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "MySQL", MYSQL,
-                "name REGEXP '\\btest\\b'"),
+                "name REGEXP '\\\\btest\\\\b'"),
             Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "DuckDB", DUCKDB,
                 "name ~ '\\btest\\b'"),
             Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "BigQuery", BQ,
-                "REGEXP_CONTAINS(name, '\\btest\\b')"),
+                "REGEXP_CONTAINS(name, '\\\\btest\\\\b')"),
 
-            // digit_class: PG converts \d to [[:digit:]], others keep \d
+            // digit_class: PG converts \d to [[:digit:]], others keep \d (doubled inside a MySQL/BigQuery literal)
             Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "PostgreSQL", PG,
                 "name ~ '[[:digit:]]{3}-[[:digit:]]{4}'"),
             Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "MySQL", MYSQL,
-                "name REGEXP '\\d{3}-\\d{4}'"),
+                "name REGEXP '\\\\d{3}-\\\\d{4}'"),
             Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "DuckDB", DUCKDB,
                 "name ~ '\\d{3}-\\d{4}'"),
             Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "BigQuery", BQ,
-                "REGEXP_CONTAINS(name, '\\d{3}-\\d{4}')")
+                "REGEXP_CONTAINS(name, '\\\\d{3}-\\\\d{4}')")
         );
     }
 

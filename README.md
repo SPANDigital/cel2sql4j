@@ -16,7 +16,7 @@ A Java library that converts [CEL (Common Expression Language)](https://cel.dev/
 ## Features
 
 - **6 SQL dialects** &mdash; PostgreSQL, MySQL, SQLite, DuckDB, BigQuery, Apache Spark
-- **Parameterized queries** &mdash; safe placeholder-based output to prevent SQL injection
+- **Parameterized queries** &mdash; literal values become bound parameters instead of SQL text
 - **Index analysis** &mdash; dialect-specific index recommendations for your query patterns
 - **JSON/JSONB support** &mdash; field access, existence checks, array operations
 - **Array comprehensions** &mdash; `all`, `exists`, `exists_one`, `map`, `filter`
@@ -109,7 +109,7 @@ String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(new SparkDialect()));
 
 ### Parameterized Queries
 
-Literal values are replaced with placeholders and returned separately, keeping your queries safe from injection:
+Literal values (strings, numbers, bytes) are replaced with placeholders and returned separately, so they never become SQL text:
 
 ```java
 import com.spandigital.cel2sql.ConvertResult;
@@ -123,6 +123,16 @@ String sql = result.sql();
 List<Object> params = result.parameters();
 // ["alice", 21]
 ```
+
+Not everything is a bound parameter. Booleans and `null` are always inlined, and so are
+the string constants that the database needs as part of the statement: the regex pattern
+of `matches()`, the format string of `format()`, a constant `startsWith()` / `endsWith()`
+argument (written as a `LIKE` pattern) and JSON key names. All of these are written as
+string literals with the dialect's own escaping: quotes everywhere, and backslashes too on
+dialects where a backslash is an escape character inside a quoted string (MySQL, BigQuery,
+Spark). The escaping assumes each database's default settings: MySQL without the
+`NO_BACKSLASH_ESCAPES` SQL mode, Spark without `spark.sql.parser.escapedStringLiterals`,
+and PostgreSQL with `standard_conforming_strings = on`.
 
 ### Index Analysis
 

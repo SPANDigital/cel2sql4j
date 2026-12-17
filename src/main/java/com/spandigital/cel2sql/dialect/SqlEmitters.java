@@ -3,6 +3,7 @@ package com.spandigital.cel2sql.dialect;
 import com.spandigital.cel2sql.error.ConversionException;
 
 import java.util.List;
+import java.util.function.BiConsumer;
 import java.util.function.UnaryOperator;
 
 /**
@@ -86,16 +87,22 @@ public final class SqlEmitters {
     }
 
     /**
-     * Writes an infix regex match: {@code target <op> 'pattern'} with the
-     * pattern's single quotes doubled for SQL-string escaping. Used by dialects
-     * whose regex operator is a binary infix token ({@code ~}/{@code ~*},
+     * Writes an infix regex match: {@code target <op> 'pattern'}. Used by
+     * dialects whose regex operator is a binary infix token ({@code ~}/{@code ~*},
      * {@code REGEXP}, {@code RLIKE}).
+     *
+     * <p>The pattern is always inlined, in parameterized mode too, so it is
+     * written through {@code writeLiteral}, the dialect's own
+     * {@link Dialect#writeStringLiteral string-literal writer}. The rules for
+     * quotes and backslashes inside a literal differ between databases, and a
+     * regex pattern is full of backslashes.</p>
      */
-    public static void writeInfixRegex(StringBuilder w, SqlWriter writeTarget, String op, String pattern)
+    public static void writeInfixRegex(StringBuilder w, SqlWriter writeTarget, String op, String pattern,
+                                       BiConsumer<StringBuilder, String> writeLiteral)
             throws ConversionException {
         writeTarget.write();
         w.append(op);
-        w.append('\'').append(pattern.replace("'", "''")).append('\'');
+        writeLiteral.accept(w, pattern);
     }
 
     /**

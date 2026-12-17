@@ -69,8 +69,20 @@ abstract class AbstractDialectIntegrationTest {
         cases.add(IntegrationTestCase.where("string_contains", "name.contains(\"ar\")", "string", 3, 6));
         cases.add(IntegrationTestCase.where("string_size", "size(name) == 3", "string", 2, 5));
 
+        // --- String literal escaping: no row holds the value x\' OR 1=1 -- , so each of
+        // these matches nothing. Where backslash is an escape character, an unescaped
+        // backslash swallows the closing quote and the rest runs as SQL, matching every row. ---
+        cases.add(IntegrationTestCase.where("literal_backslash_quote", "name == \"x\\\\' OR 1=1 -- \"", "string"));
+        cases.add(IntegrationTestCase.where("literal_backslash_quote_startsWith", "name.startsWith(\"x\\\\' OR 1=1 -- \")", "string"));
+        cases.add(IntegrationTestCase.where("literal_backslash_quote_endsWith", "name.endsWith(\"x\\\\' OR 1=1 -- \")", "string"));
+        cases.add(IntegrationTestCase.where("string_startsWith_wildcard", "name.startsWith(\"A%\")", "string"));
+        cases.add(IntegrationTestCase.where("string_endsWith_underscore", "name.endsWith(\"_e\")", "string"));
+
         // --- Regex (skip SQLite) ---
         cases.add(IntegrationTestCase.where("regex_matches", "name.matches(\"^Ali.*\")", "regex", 1));
+        // No name holds a digit. Read without its backslash, the pattern is 'd' and matches names.
+        cases.add(IntegrationTestCase.where("regex_digit_class", "name.matches(\"\\\\d\")", "regex"));
+        cases.add(IntegrationTestCase.where("regex_backslash_quote", "name.matches(\"x\\\\' OR 1=1 -- \")", "regex"));
 
         // --- Arrays: IN-list (all dialects) ---
         cases.add(IntegrationTestCase.where("array_in_list", "name in [\"Alice\", \"Bob\", \"Carol\"]", "array_in", 1, 2, 3));
@@ -88,6 +100,12 @@ abstract class AbstractDialectIntegrationTest {
         cases.add(IntegrationTestCase.where("timestamp_getHours", "created_at.getHours() == 10", "timestamp", 1));
         cases.add(IntegrationTestCase.where("timestamp_getDayOfMonth", "created_at.getDayOfMonth() == 25", "timestamp", 4));
 
+        // --- Timestamp arithmetic ---
+        cases.add(IntegrationTestCase.where("timestamp_minus_duration",
+            "created_at - duration(\"1h\") < timestamp(\"2024-01-01T00:00:00Z\")", "timestamp", 2, 4));
+        cases.add(IntegrationTestCase.where("timestamp_plus_duration",
+            "created_at + duration(\"1h\") < timestamp(\"2024-01-01T00:30:00Z\")", "timestamp", 4));
+
         // --- Casts (expression-only) ---
         cases.add(IntegrationTestCase.expr("cast_int_from_string", "int(\"42\") == 42", "cast"));
         cases.add(IntegrationTestCase.expr("cast_string_from_int", "string(42) == \"42\"", "cast"));
@@ -101,6 +119,10 @@ abstract class AbstractDialectIntegrationTest {
         cases.add(IntegrationTestCase.where("param_int_gt", "age > 30", "parameterized", 4));
         cases.add(IntegrationTestCase.where("param_compound", "name == \"Alice\" && age > 20", "parameterized", 1));
         cases.add(IntegrationTestCase.where("param_bool_inlined", "active == true", "parameterized", 1, 3, 5));
+        cases.add(IntegrationTestCase.where("param_backslash_quote", "name == \"x\\\\' OR 1=1 -- \"", "parameterized"));
+        // Regex patterns are inlined in parameterized mode too.
+        cases.add(IntegrationTestCase.where("param_regex_digit_class", "name.matches(\"\\\\d\")", "regex"));
+        cases.add(IntegrationTestCase.where("param_regex_backslash_quote", "name.matches(\"x\\\\' OR 1=1 -- \")", "regex"));
         return cases;
     }
 

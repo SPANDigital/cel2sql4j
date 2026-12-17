@@ -30,23 +30,23 @@ class Cel2SqlTimestampTest {
 
     static Stream<Arguments> timestampTests() {
         return Stream.of(
-            // duration_second: PG/MySQL/DuckDB/BQ use INTERVAL, SQLite uses string
+            // duration_second: MySQL/DuckDB/BQ use INTERVAL n UNIT, PG quotes it, SQLite uses a modifier string
             Stream.of(
-                Arguments.of("duration_second", "duration(\"10s\")", "PostgreSQL", PG, "INTERVAL 10 SECOND"),
+                Arguments.of("duration_second", "duration(\"10s\")", "PostgreSQL", PG, "INTERVAL '10 SECOND'"),
                 Arguments.of("duration_second", "duration(\"10s\")", "MySQL", MYSQL, "INTERVAL 10 SECOND"),
                 Arguments.of("duration_second", "duration(\"10s\")", "SQLite", SQLITE, "'+10 seconds'"),
                 Arguments.of("duration_second", "duration(\"10s\")", "DuckDB", DUCKDB, "INTERVAL 10 SECOND"),
                 Arguments.of("duration_second", "duration(\"10s\")", "BigQuery", BQ, "INTERVAL 10 SECOND")
             ),
             Stream.of(
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "PostgreSQL", PG, "INTERVAL 61 MINUTE"),
+                Arguments.of("duration_minute", "duration(\"1h1m\")", "PostgreSQL", PG, "INTERVAL '61 MINUTE'"),
                 Arguments.of("duration_minute", "duration(\"1h1m\")", "MySQL", MYSQL, "INTERVAL 61 MINUTE"),
                 Arguments.of("duration_minute", "duration(\"1h1m\")", "SQLite", SQLITE, "'+61 minutes'"),
                 Arguments.of("duration_minute", "duration(\"1h1m\")", "DuckDB", DUCKDB, "INTERVAL 61 MINUTE"),
                 Arguments.of("duration_minute", "duration(\"1h1m\")", "BigQuery", BQ, "INTERVAL 61 MINUTE")
             ),
             Stream.of(
-                Arguments.of("duration_hour", "duration(\"60m\")", "PostgreSQL", PG, "INTERVAL 1 HOUR"),
+                Arguments.of("duration_hour", "duration(\"60m\")", "PostgreSQL", PG, "INTERVAL '1 HOUR'"),
                 Arguments.of("duration_hour", "duration(\"60m\")", "MySQL", MYSQL, "INTERVAL 1 HOUR"),
                 Arguments.of("duration_hour", "duration(\"60m\")", "SQLite", SQLITE, "'+1 hours'"),
                 Arguments.of("duration_hour", "duration(\"60m\")", "DuckDB", DUCKDB, "INTERVAL 1 HOUR"),
