@@ -244,13 +244,17 @@ class DialectSemanticsIntegrationTest {
         assertThat(ids(engine, all("Asia/Tokyo", 2023, 0, 1, 0, 0, 0, 5, 0, 0, 0))).containsExactly(25L);
     }
 
-    /** One fixture row has a fraction of a second; getSeconds drops it on every engine. */
+    /**
+     * Two fixture rows have a fraction of a second: row 23 (.123) and row 26 (.2504, which is not
+     * a whole number of milliseconds). getSeconds drops the fraction on every engine.
+     */
     @ParameterizedTest
     @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
     void secondsAreWholeAndMillisecondsAreTheFraction(String engine) throws Exception {
         assertSameRows(engine, "created_at.getSeconds() >= 0 && created_at.getSeconds() <= 59", "true");
         assertSameRows(engine, "created_at.getMilliseconds() >= 0 && created_at.getMilliseconds() <= 999", "true");
-        assertThat(ids(engine, "created_at.getMilliseconds() > 0")).containsExactly(23L);
+        assertThat(ids(engine, "created_at.getMilliseconds() > 0")).containsExactly(23L, 26L);
+        assertThat(ids(engine, "created_at.getMilliseconds() == 250")).containsExactly(26L);
         assertThat(ids(engine, "created_at.getSeconds() == 7 && created_at.getMilliseconds() == 123")).containsExactly(23L);
     }
 
