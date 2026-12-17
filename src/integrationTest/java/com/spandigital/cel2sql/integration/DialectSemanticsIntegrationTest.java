@@ -1,6 +1,7 @@
 package com.spandigital.cel2sql.integration;
 
 import com.spandigital.cel2sql.Cel2Sql;
+import com.spandigital.cel2sql.ConvertResult;
 import com.spandigital.cel2sql.conformance.Environments;
 import com.spandigital.cel2sql.conformance.Suite;
 import com.spandigital.cel2sql.dialect.Dialect;
@@ -148,13 +149,63 @@ class DialectSemanticsIntegrationTest {
         assertThat(ids(engine, "size(\"zoë\") == 4")).isEmpty();
     }
 
-    // PostgreSQL and DuckDB are left out: there a bytes literal is written as the untyped
-    // literal '\\x7a6fc3ab', which LENGTH measures as ten characters of text. That is a
-    // separate defect, in the literal, and not in the length function.
+    // ===== size of bytes =====
+
+    /** The ids of the people the CEL condition selects on the engine, with bound parameters. */
+    private static Set<Long> idsParameterized(String engine, String cel) throws Exception {
+        ConvertResult result = Cel2Sql.convertParameterized(env.compiler().compile(cel).getAst(),
+            env.options(DIALECTS.get(engine)));
+        try {
+            return new TreeSet<>(engines.queryIds(engine, "SELECT id FROM people WHERE " + result.sql(),
+                result.parameters()));
+        } catch (SQLException e) {
+            throw new AssertionError("CEL '" + cel + "' -> " + result.sql() + " failed on " + engine + ": "
+                + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * size() of a bytes literal counts its bytes on every engine, inline and bound: the literal
+     * is written as a binary value by itself, '\xc3ab'::bytea on PostgreSQL and
+     * '\xC3\xAB'::BLOB on DuckDB, and never as text whose characters would be counted.
+     */
     @ParameterizedTest
-    @ValueSource(strings = {"mysql", "sqlite"})
-    void sizeOfBytesCountsBytes(String engine) throws Exception {
-        assertSameRows(engine, "size(b\"zoë\") == 4", "true");
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void sizeOfABytesLiteralCountsBytes(String engine) throws Exception {
+        Set<Long> everyone = everyone(engine);
+        for (String cel : new String[] {
+            // ë and zoë written as text: their UTF-8 encoding, 2 and 4 bytes.
+            "size(b\"ë\") == 2",
+            "size(b\"zoë\") == 4",
+            // The same bytes written as escapes.
+            "size(b\"\\xc3\\xab\") == 2",
+            "size(b\"\\303\\253\") == 2",
+            // A quote, a backslash and a zero byte, which must reach the engine as bytes.
+            "size(b\"'\\\\\\x00\") == 3",
+            "size(b\"\\x00\\x00\\xff\") == 3",
+            "size(b\"\") == 0",
+            "b\"zoë\".size() == 4"}) {
+            assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(everyone);
+            assertThat(idsParameterized(engine, cel)).as("'%s' bound on %s", cel, engine).isEqualTo(everyone);
+        }
+        // Not the number of characters of the bytes as text, nor of their escapes.
+        assertThat(ids(engine, "size(b\"zoë\") == 3")).isEmpty();
+        assertThat(ids(engine, "size(b\"\\xc3\\xab\") == 6")).isEmpty();
+        assertThat(ids(engine, "size(b\"\\xc3\\xab\") == 8")).isEmpty();
+    }
+
+    /**
+     * size() of a bytes column counts its bytes: row 22's data is zoë in UTF-8, four bytes, and
+     * row 3's four ASCII bytes. On DuckDB, which has no LENGTH for a BLOB, it is octet_length.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void sizeOfABytesColumnCountsBytes(String engine) throws Exception {
+        assertThat(ids(engine, "size(data) == 4")).containsExactly(3L, 22L);
+        assertThat(ids(engine, "data.size() == 4")).containsExactly(3L, 22L);
+        assertThat(idsParameterized(engine, "size(data) == 4")).containsExactly(3L, 22L);
+        assertThat(ids(engine, "size(data) == 3")).doesNotContain(22L);
+        assertThat(ids(engine, "size(data) == 0")).containsExactly(2L);
     }
 
     @ParameterizedTest
@@ -256,6 +307,49 @@ class DialectSemanticsIntegrationTest {
         assertThat(ids(engine, "created_at.getMilliseconds() > 0")).containsExactly(23L, 26L);
         assertThat(ids(engine, "created_at.getMilliseconds() == 250")).containsExactly(26L);
         assertThat(ids(engine, "created_at.getSeconds() == 7 && created_at.getMilliseconds() == 123")).containsExactly(23L);
+    }
+
+    /** Row 23's value of each accessor, in UTC and in Tokyo. */
+    private static final Map<String, int[]> ROW_23 = Map.of(
+        "getFullYear", new int[] {2024, 2024},
+        "getMonth", new int[] {2, 2},
+        "getDate", new int[] {8, 9},
+        "getDayOfMonth", new int[] {7, 8},
+        "getDayOfWeek", new int[] {5, 6},
+        "getDayOfYear", new int[] {67, 68},
+        "getHours", new int[] {15, 0},
+        "getMinutes", new int[] {25, 25},
+        "getSeconds", new int[] {7, 7},
+        "getMilliseconds", new int[] {123, 123});
+
+    static Stream<Arguments> accessorsInArithmeticOnEveryEngine() {
+        return Stream.of("postgresql", "mysql", "sqlite", "duckdb").flatMap(engine ->
+            ROW_23.keySet().stream().sorted().map(accessor -> Arguments.of(engine, accessor)));
+    }
+
+    /**
+     * Every accessor as an operand of arithmetic and of unary minus, with and without a zone:
+     * each condition holds exactly where the accessor has row 23's value, which a form missing
+     * its parentheses (10 * E - 1, -E - 1, 100 - E - 1) would not.
+     */
+    @ParameterizedTest(name = "{1} [{0}]")
+    @MethodSource("accessorsInArithmeticOnEveryEngine")
+    void everyAccessorInArithmetic(String engine, String accessor) throws Exception {
+        int[] values = ROW_23.get(accessor);
+        String[] zones = "sqlite".equals(engine) ? new String[] {""} : new String[] {"", "\"Asia/Tokyo\""};
+        for (int z = 0; z < zones.length; z++) {
+            String a = "created_at." + accessor + "(" + zones[z] + ")";
+            int v = values[z];
+            String same = a + " == " + v;
+            assertSameRows(engine, "10 * " + a + " == " + (10 * v), same);
+            assertSameRows(engine, a + " * 10 == " + (10 * v), same);
+            assertSameRows(engine, "100 - " + a + " == " + (100 - v), same);
+            assertSameRows(engine, a + " - 100 == " + (v - 100), same);
+            assertSameRows(engine, a + " + 1 == " + (v + 1), same);
+            assertSameRows(engine, "-" + a + " == " + (-v), same);
+            assertSameRows(engine, "-" + a + " * 2 == " + (-2 * v), same);
+            assertThat(ids(engine, same)).as("%s on %s", same, engine).contains(23L);
+        }
     }
 
     /** An accessor inside arithmetic is parenthesized, so the arithmetic applies to its value. */

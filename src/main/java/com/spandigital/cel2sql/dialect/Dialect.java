@@ -23,8 +23,25 @@ public interface Dialect {
     /** Writes a string literal in the dialect's syntax. */
     void writeStringLiteral(StringBuilder w, String value);
 
-    /** Writes a byte array literal in the dialect's syntax. */
+    /**
+     * Writes a byte array literal in the dialect's syntax. The literal may be binary only where
+     * something else gives it a type, such as a comparison with a bytes value: on PostgreSQL and
+     * DuckDB an untyped {@code '\x...'} is text. See {@link #writeTypedBytesLiteral}.
+     */
     void writeBytesLiteral(StringBuilder w, byte[] value) throws ConversionException;
+
+    /**
+     * Writes a byte array literal that is a binary value by itself, for a place where nothing
+     * else gives the literal its type. The converter uses it for the operand of {@code size()}
+     * only; everywhere else it writes {@link #writeBytesLiteral}.
+     *
+     * <p>The default is {@link #writeBytesLiteral}, which is right for a dialect whose bytes
+     * literal is binary by itself ({@code X'...'}, {@code b"..."}). PostgreSQL writes
+     * {@code '\x...'::bytea} and DuckDB {@code '\xHH\xHH'::BLOB}.</p>
+     */
+    default void writeTypedBytesLiteral(StringBuilder w, byte[] value) throws ConversionException {
+        writeBytesLiteral(w, value);
+    }
 
     /**
      * Writes a parameter placeholder.
@@ -148,9 +165,22 @@ public interface Dialect {
     /**
      * Writes the length of a string in characters: CEL {@code size(string)}. The default is
      * {@code LENGTH(expr)}. A dialect whose {@code LENGTH} counts bytes overrides it. It is
-     * not used for {@code bytes} values, whose size is their length in bytes.
+     * not used for {@code bytes} values, whose size is their length in bytes: see
+     * {@link #writeBytesLength}.
      */
     default void writeStringLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("LENGTH(");
+        writeExpr.write();
+        w.append(')');
+    }
+
+    /**
+     * Writes the length of a bytes value in bytes: CEL {@code size(bytes)}, chosen by the
+     * checked CEL type of the operand. The default is {@code LENGTH(expr)}, which counts the
+     * bytes of a binary value on PostgreSQL, MySQL, SQLite, BigQuery and Spark. DuckDB, which
+     * has no {@code LENGTH} for a {@code BLOB}, writes {@code octet_length(expr)}.
+     */
+    default void writeBytesLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
         w.append("LENGTH(");
         writeExpr.write();
         w.append(')');
@@ -177,10 +207,30 @@ public interface Dialect {
      *
      * <p>The converter subtracts one from {@code MONTH}, {@code DAY} and {@code DOY} for the CEL
      * accessors that count from zero ({@code getMonth}, {@code getDayOfMonth},
-     * {@code getDayOfYear}), and puts the whole accessor in parentheses when it is an operand of
-     * an arithmetic operator, so the expression written here need not be parenthesized.</p>
+     * {@code getDayOfYear}). When the accessor is an operand of {@code + - * / %} or unary
+     * minus, the converter puts it in parentheses if, and only if, its SQL is more than one
+     * term: if {@link #isCompoundExtract} says so for {@code part}, or a {@code - 1} was
+     * appended. So the expression written here need not be parenthesized, and one that is
+     * (BigQuery's {@code (EXTRACT(DAYOFWEEK FROM x) - 1)}) gets no second pair.</p>
      */
     void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException;
+
+    /**
+     * Reports whether the SQL that {@link #writeExtract} writes for {@code part}, with or
+     * without a time zone, has an operator at its top level, outside every pair of parentheses:
+     * {@code DAYOFWEEK(x) - 1} or {@code EXTRACT(MILLISECONDS FROM x) % 1000} does;
+     * {@code EXTRACT(DOW FROM x)}, {@code FLOOR(EXTRACT(SECOND FROM x))} and
+     * {@code (EXTRACT(DAYOFWEEK FROM x) - 1)} do not. The converter parenthesizes such an
+     * accessor as an operand of an arithmetic operator, and no other.
+     *
+     * <p>The default answers true for {@code DOW} and {@code MILLISECOND}, the parts the
+     * converter parenthesized before this method existed, so a dialect that does not override
+     * it keeps its output. Every built-in dialect overrides it with the shape of its own
+     * forms.</p>
+     */
+    default boolean isCompoundExtract(String part) {
+        return "DOW".equals(part) || "MILLISECOND".equals(part);
+    }
 
     /** Writes timestamp arithmetic. */
     void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException;

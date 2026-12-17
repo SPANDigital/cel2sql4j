@@ -277,6 +277,12 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append(' ').append(unit);
     }
 
+    /** Every form is one term; {@code (dayofweek(x) - 1)} is in parentheses already. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return false;
+    }
+
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
         // Spark dayofweek() returns 1=Sunday..7=Saturday; CEL convention is 0=Sunday..6=Saturday.
@@ -295,6 +301,18 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             // Spark's EXTRACT has no millisecond field: its documented fields end at SECOND.
             throw ConversionException.of("Unsupported operation",
                     "getMilliseconds() is not supported in Spark");
+        }
+        if ("SECOND".equals(part)) {
+            // Spark's EXTRACT(SECOND ...) keeps the fraction of a second (a DECIMAL(8, 6));
+            // second() is the whole second, which is what CEL's getSeconds() returns.
+            w.append("second(");
+            writeExpr.write();
+            if (writeTZ != null) {
+                w.append(" AT TIME ZONE ");
+                writeTZ.write();
+            }
+            w.append(')');
+            return;
         }
         SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
     }

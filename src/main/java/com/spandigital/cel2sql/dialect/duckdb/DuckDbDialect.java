@@ -46,6 +46,29 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append('\'');
     }
 
+    /**
+     * {@code '\xHH\xHH...'::BLOB}, every byte escaped. A string cast to BLOB reads
+     * {@code \xHH} as one byte and any other character as itself, so the hex digits cannot be
+     * run together as in {@link #writeBytesLiteral}.
+     */
+    @Override
+    public void writeTypedBytesLiteral(StringBuilder w, byte[] value) {
+        HexFormat hex = HexFormat.of().withUpperCase();
+        w.append('\'');
+        for (byte b : value) {
+            w.append("\\x").append(hex.toHexDigits(b));
+        }
+        w.append("'::BLOB");
+    }
+
+    /** DuckDB has no {@code LENGTH} for a BLOB; {@code octet_length} counts its bytes. */
+    @Override
+    public void writeBytesLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("octet_length(");
+        writeExpr.write();
+        w.append(')');
+    }
+
     @Override
     public void writeParamPlaceholder(StringBuilder w, int paramIndex) {
         w.append('$').append(paramIndex);
@@ -206,6 +229,12 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append("INTERVAL ");
         writeValue.write();
         w.append(' ').append(unit);
+    }
+
+    /** Only {@code EXTRACT(MILLISECONDS FROM x) % 1000} has an operator at its top level. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return "MILLISECOND".equals(part);
     }
 
     @Override

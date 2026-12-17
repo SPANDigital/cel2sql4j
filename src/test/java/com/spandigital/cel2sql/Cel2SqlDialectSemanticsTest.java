@@ -170,6 +170,81 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
     }
 
+    // ===== size(bytes) =====
+
+    /** The literals measured below: their CEL source and the bytes they hold. */
+    private static final String UTF8 = "b\"\\xc3\\xab\"";       // ë in UTF-8, two bytes
+    private static final String UTF8_TEXT = "b\"ë\"";             // the same bytes, written as text
+    private static final String ESCAPES = "b\"'\\\\\\x00\"";     // a quote, a backslash and a zero byte
+
+    static Stream<Arguments> bytesLength() {
+        return Stream.of(
+            // A bytes column: LENGTH counts its bytes, except on DuckDB, which has no LENGTH for a
+            // BLOB and counts them with octet_length.
+            c("size(data) == 4", "PostgreSQL", PG, "LENGTH(data) = 4"),
+            c("size(data) == 4", "MySQL", MYSQL, "LENGTH(data) = 4"),
+            c("size(data) == 4", "SQLite", SQLITE, "LENGTH(data) = 4"),
+            c("size(data) == 4", "DuckDB", DUCKDB, "octet_length(data) = 4"),
+            c("data.size() == 4", "DuckDB", DUCKDB, "octet_length(data) = 4"),
+            c("size(data) == 4", "BigQuery", BQ, "LENGTH(data) = 4"),
+            c("size(data) == 4", "Spark", SPARK, "LENGTH(data) = 4"),
+            // A bytes literal, which nothing else gives a type, is written as a binary value.
+            c("size(" + UTF8 + ") == 2", "PostgreSQL", PG, "LENGTH('\\xc3ab'::bytea) = 2"),
+            c("size(" + UTF8 + ") == 2", "MySQL", MYSQL, "LENGTH(X'c3ab') = 2"),
+            c("size(" + UTF8 + ") == 2", "SQLite", SQLITE, "LENGTH(X'c3ab') = 2"),
+            c("size(" + UTF8 + ") == 2", "DuckDB", DUCKDB, "octet_length('\\xC3\\xAB'::BLOB) = 2"),
+            c("size(" + UTF8 + ") == 2", "BigQuery", BQ, "LENGTH(b\"\\303\\253\") = 2"),
+            c("size(" + UTF8 + ") == 2", "Spark", SPARK, "LENGTH(X'C3AB') = 2"),
+            c(UTF8 + ".size() == 2", "PostgreSQL", PG, "LENGTH('\\xc3ab'::bytea) = 2"),
+            // Text in a bytes literal is its UTF-8 encoding.
+            c("size(" + UTF8_TEXT + ") == 2", "PostgreSQL", PG, "LENGTH('\\xc3ab'::bytea) = 2"),
+            c("size(" + UTF8_TEXT + ") == 2", "DuckDB", DUCKDB, "octet_length('\\xC3\\xAB'::BLOB) = 2"),
+            // Every byte is escaped: a quote, a backslash and a zero byte never reach the SQL as such.
+            c("size(" + ESCAPES + ") == 3", "PostgreSQL", PG, "LENGTH('\\x275c00'::bytea) = 3"),
+            c("size(" + ESCAPES + ") == 3", "MySQL", MYSQL, "LENGTH(X'275c00') = 3"),
+            c("size(" + ESCAPES + ") == 3", "SQLite", SQLITE, "LENGTH(X'275c00') = 3"),
+            c("size(" + ESCAPES + ") == 3", "DuckDB", DUCKDB, "octet_length('\\x27\\x5C\\x00'::BLOB) = 3"),
+            c("size(" + ESCAPES + ") == 3", "BigQuery", BQ, "LENGTH(b\"\\047\\134\\000\") = 3"),
+            c("size(" + ESCAPES + ") == 3", "Spark", SPARK, "LENGTH(X'275C00') = 3"),
+            c("size(b\"\") == 0", "PostgreSQL", PG, "LENGTH('\\x'::bytea) = 0"),
+            c("size(b\"\") == 0", "DuckDB", DUCKDB, "octet_length(''::BLOB) = 0"),
+            // Elsewhere the literal is untyped and takes the other operand's type.
+            c("data == b\"ab\"", "PostgreSQL", PG, "data = '\\x6162'"),
+            c("data == b\"ab\"", "DuckDB", DUCKDB, "data = '\\x6162'"),
+            c("bytes(\"test\") == b\"test\"", "PostgreSQL", PG, "CAST('test' AS BYTEA) = '\\x74657374'"),
+            // The size of a bytes cast is measured as any other bytes value.
+            c("size(bytes(name)) == 3", "DuckDB", DUCKDB, "octet_length(CAST(name AS BLOB)) = 3"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("bytesLength")
+    void bytesLength(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    static Stream<Arguments> bytesLengthParameterized() {
+        return Stream.of(
+            c("size(" + UTF8 + ") == 2", "PostgreSQL", PG, "LENGTH($1) = $2"),
+            c("size(" + UTF8 + ") == 2", "MySQL", MYSQL, "LENGTH(?) = ?"),
+            c("size(" + UTF8 + ") == 2", "SQLite", SQLITE, "LENGTH(?) = ?"),
+            c("size(" + UTF8 + ") == 2", "DuckDB", DUCKDB, "octet_length($1) = $2"),
+            c("size(" + UTF8 + ") == 2", "BigQuery", BQ, "LENGTH(@p1) = @p2"),
+            c("size(" + UTF8 + ") == 2", "Spark", SPARK, "LENGTH(?) = ?"));
+    }
+
+    /** With parameters, the literal is a bound byte array, which the driver sends as binary. */
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("bytesLengthParameterized")
+    void bytesLengthParameterized(String cel, String dialectName, Dialect dialect, String expected)
+            throws Exception {
+        ConvertResult result = Cel2Sql.convertParameterized(COMPILER.compile(cel).getAst(),
+            ConvertOptions.defaults().withDialect(dialect));
+        assertThat(result.sql()).isEqualTo(expected);
+        assertThat(result.parameters()).hasSize(2);
+        assertThat((byte[]) result.parameters().get(0)).containsExactly((byte) 0xc3, (byte) 0xab);
+        assertThat(result.parameters().get(1)).isEqualTo(2L);
+    }
+
     // ===== timestamp accessors with a time zone =====
 
     /** Every accessor that takes a zone, with the MySQL expression it reads the field with. */

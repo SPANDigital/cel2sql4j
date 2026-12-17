@@ -50,6 +50,16 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append('\'');
     }
 
+    /**
+     * {@code '\x...'::bytea}. An untyped {@code '\x...'} is text unless something, such as a
+     * comparison with a bytea, gives it a type, and {@code LENGTH} of it counts characters.
+     */
+    @Override
+    public void writeTypedBytesLiteral(StringBuilder w, byte[] value) {
+        writeBytesLiteral(w, value);
+        w.append("::bytea");
+    }
+
     @Override
     public void writeParamPlaceholder(StringBuilder w, int paramIndex) {
         w.append('$').append(paramIndex);
@@ -257,6 +267,12 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         } else {
             w.append('(').append(quantity).append(") * INTERVAL '1 ").append(unit).append('\'');
         }
+    }
+
+    /** Only {@code FLOOR(EXTRACT(MILLISECONDS FROM x)) % 1000} has an operator at its top level. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return "MILLISECOND".equals(part);
     }
 
     @Override

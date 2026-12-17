@@ -260,6 +260,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(' ').append(unit);
     }
 
+    /** {@code DAYOFWEEK(x) - 1} and {@code EXTRACT(MICROSECOND FROM x) DIV 1000} have an operator at their top level. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return "DOW".equals(part) || "MILLISECOND".equals(part);
+    }
+
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
         // MySQL has no AT TIME ZONE. With a zone, the timestamp is converted first and the
