@@ -91,6 +91,28 @@ Tests use JUnit 5 parameterized tests with `@MethodSource` providing `Stream<Arg
 
 To add a new test case, add an `Arguments.of(testName, celExpression, expectedSql)` entry to the relevant `*Tests` method source stream.
 
+## Conformance Suite
+
+`conformance/` holds a pinned, verbatim copy of the shared suite
+[cel2sql-conformance](https://github.com/SPANDigital/cel2sql-conformance) (`cases/`, `environments.yaml`,
+`fixtures/`; the ref is in `conformance/VERSION`). Its `SPEC.md` is normative. The runner lives in
+`src/test/java/com/spandigital/cel2sql/conformance/` (`Suite`, `Environments`, `Capabilities`,
+`ConformanceRunner`, `ConformanceTest`) and `src/integrationTest/.../integration/ConformanceRowsIntegrationTest.java`.
+
+- **Never edit the copied files.** Change cases in the suite's repository, then run
+  `scripts/sync-conformance.sh <tag-or-commit>`. CI re-syncs and fails if the copy differs.
+- **`conformance/gaps.yaml` is this repository's**: one entry per case this library fails, with
+  `dialects` when it is not all of them and a `reason` quoting the observed SQL or database error.
+  One case on one dialect is one unit (text, parameters and rows together).
+- **An unlisted failure fails the build, and so does a listed case that passes** ("stale gap").
+  When a change fixes a gap, remove its entry in the same change. Do not add an entry to make a
+  regression pass.
+- **Text checks run in `./gradlew test`, rows checks in `./gradlew integrationTest`.** A gap whose
+  text matches but whose rows differ can only be confirmed, or found stale, by `integrationTest`.
+- **Capabilities are probed.** `Capabilities.CLAIMED` lists what the library can do; `ConformanceTest`
+  fails if a probe disagrees with the list. A missing capability or dialect is a skip, not a gap.
+- A new SQL behaviour is tested by adding a case to the suite first, not only a test here.
+
 ## CI/CD
 
 ### CI (`ci.yml`)
@@ -98,6 +120,7 @@ To add a new test case, add an `Arguments.of(testName, celExpression, expectedSq
 Runs on push to `main` and on PRs targeting `main`:
 - **Build matrix** — Java 17 and 21 (Temurin), runs `./gradlew build` (compile + unit tests)
 - **Integration tests** — runs after build succeeds, executes `./gradlew integrationTest` with PostgreSQL and MySQL via Testcontainers (Docker required on runner)
+- **Conformance** — the suite's text checks are part of the build job and its rows checks part of the integration job; both write the per-dialect summary to the job summary. A third job re-runs `scripts/sync-conformance.sh` and fails if `conformance/` is not the suite at `conformance/VERSION`
 - Test results uploaded as artifacts (14-day retention)
 
 ### Release (`release.yml`)
