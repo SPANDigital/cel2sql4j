@@ -11,7 +11,7 @@
 # instead. Capabilities the library lacks (sql-date-types) and the dialect it
 # does not implement (opensearch) are skipped by the runner and are not listed.
 #
-# Every reason quotes output observed when the suite (now v0.2.0) was run
+# Every reason quotes output observed when the suite (now v0.3.0) was run
 # against cel2sql4j on PostgreSQL 16.12, MySQL 8.0.45, SQLite 3.53.2 and
 # DuckDB 1.5.5 (org.duckdb:duckdb_jdbc:1.5.5.0). BigQuery and Spark output is
 # compared as text only.
@@ -244,3 +244,63 @@
     The modulo operator is emitted as the infix operator, 5 % 3 = 2, on every dialect.
     The suite expects MOD(5, 3) = 2. Text only: the rows checks select the expected rows on
     all four engines.
+
+# ----- size() of bytes -----
+
+- id: strings/size_bytes_comparison
+  dialects: [duckdb]
+  reason: >-
+    size() of a bytes column is emitted as LENGTH(data) = 4 where the suite expects
+    octet_length(data) = 4. DuckDB 1.5.5 rejects it: 'Binder Error: No function matches the
+    given name and argument types 'length(BLOB)''.
+
+- id: strings/size_bytes_literal
+  dialects: [postgresql, duckdb]
+  reason: >-
+    The bytes literal is written as an untyped string: LENGTH('\xc3ab') = 2 on both dialects,
+    where the suite expects LENGTH('\xc3ab'::bytea) = 2 on PostgreSQL and
+    octet_length('\xC3\xAB'::BLOB) = 2 on DuckDB. The string is text there, 6 characters long,
+    so the query selects no row on PostgreSQL 16.12 and on DuckDB 1.5.5 where the suite expects
+    every row, 1 to 26.
+
+# ----- timestamp accessors -----
+
+- id: timestamps/timestamp_getSeconds
+  dialects: [spark]
+  reason: >-
+    Emits EXTRACT(SECOND FROM created_at) where the suite expects second(created_at).
+
+- id: timestamps/timestamp_getSeconds_comparison
+  dialects: [spark]
+  reason: >-
+    Emits EXTRACT(SECOND FROM created_at) = 45 where the suite expects second(created_at) = 45.
+
+- id: timestamps/timestamp_getSeconds_fraction
+  dialects: [spark]
+  reason: >-
+    Emits EXTRACT(SECOND FROM created_at) = 7 where the suite expects second(created_at) = 7.
+
+- id: timestamps/timestamp_getSeconds_withTimezone_comparison
+  dialects: [spark]
+  reason: >-
+    Emits EXTRACT(SECOND FROM created_at AT TIME ZONE 'Asia/Tokyo') = 7, and
+    EXTRACT(SECOND FROM created_at AT TIME ZONE ?) = ? with parameters, where the suite expects
+    second(created_at AT TIME ZONE 'Asia/Tokyo') = 7 and second(created_at AT TIME ZONE ?) = ?.
+
+- id: timestamps/timestamp_getDayOfWeek_in_arithmetic
+  dialects: [postgresql, sqlite, duckdb, bigquery, spark]
+  reason: >-
+    An accessor inside arithmetic gets parentheses it does not need, or a second pair.
+    PostgreSQL and DuckDB: (EXTRACT(DOW FROM created_at)) * 2 = 2, where the suite expects
+    EXTRACT(DOW FROM created_at) * 2 = 2. SQLite: (CAST(strftime('%w', created_at) AS INTEGER)) * 2 = 2.
+    BigQuery: ((EXTRACT(DAYOFWEEK FROM created_at) - 1)) * 2 = 2, where the suite expects one pair.
+    Spark: ((dayofweek(created_at) - 1)) * 2 = 2. Text only: the rows checks select the expected
+    rows on PostgreSQL, SQLite and DuckDB.
+
+- id: timestamps/timestamp_getMilliseconds_in_arithmetic
+  dialects: [sqlite, bigquery]
+  reason: >-
+    The accessor, a single term on these dialects, is parenthesized inside arithmetic. SQLite:
+    10 * (CAST(substr(strftime('%f', created_at), 4) AS INTEGER)) = 2500, where the suite expects
+    no parentheses. BigQuery: 10 * (EXTRACT(MILLISECOND FROM created_at)) = 2500. Text only: the
+    SQLite rows check selects the expected rows.
