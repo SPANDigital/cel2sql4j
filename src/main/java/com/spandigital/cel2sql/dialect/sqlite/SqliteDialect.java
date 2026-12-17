@@ -100,8 +100,9 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
 
     /** SQLite has no boolean type: TRUE is 1, and {@code CAST(TRUE AS TEXT)} is {@code '1'}. */
     @Override
-    public void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        SqlEmitters.writeBoolNameCase(w, writeExpr);
+    public void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr, SqlWriter writeNotExpr)
+            throws ConversionException {
+        SqlEmitters.writeBoolNameCase(w, writeExpr, writeNotExpr);
     }
 
     @Override
@@ -226,6 +227,14 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             throw ConversionException.of("Unsupported operation",
                     "timestamp accessors with a time zone are not supported in SQLite");
         }
+        if ("MILLISECOND".equals(part)) {
+            // strftime('%f') is the seconds with three decimals, "07.123": the digits after the
+            // point are the milliseconds.
+            w.append("CAST(substr(strftime('%f', ");
+            writeExpr.write();
+            w.append("), 4) AS INTEGER)");
+            return;
+        }
         String format = switch (part) {
             case "YEAR" -> "%Y";
             case "MONTH" -> "%m";
@@ -235,7 +244,6 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             case "SECOND" -> "%S";
             case "DOY" -> "%j";
             case "DOW" -> "%w";
-            case "MILLISECONDS" -> "%f";
             default -> throw ConversionException.of("Unsupported operation",
                     "unsupported extract part: " + part);
         };

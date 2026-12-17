@@ -98,7 +98,9 @@ abstract class AbstractDialectIntegrationTest {
         // --- Timestamps ---
         cases.add(IntegrationTestCase.where("timestamp_getFullYear", "created_at.getFullYear() == 2024", "timestamp", 1, 2, 3, 5, 6));
         cases.add(IntegrationTestCase.where("timestamp_getHours", "created_at.getHours() == 10", "timestamp", 1));
-        cases.add(IntegrationTestCase.where("timestamp_getDayOfMonth", "created_at.getDayOfMonth() == 25", "timestamp", 4));
+        // getDayOfMonth counts from zero: the 25th is 24. getDate counts from one.
+        cases.add(IntegrationTestCase.where("timestamp_getDayOfMonth", "created_at.getDayOfMonth() == 24", "timestamp", 4));
+        cases.add(IntegrationTestCase.where("timestamp_getDate", "created_at.getDate() == 25", "timestamp", 4));
 
         // --- Timestamp arithmetic ---
         cases.add(IntegrationTestCase.where("timestamp_minus_duration",

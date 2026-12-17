@@ -261,7 +261,22 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
-        SqlEmitters.writeExtractWithPostgresDow(w, part, writeExpr, writeTZ);
+        switch (part) {
+            // EXTRACT(SECOND ...) keeps the fraction of a second: 7.123.
+            case "SECOND" -> {
+                w.append("FLOOR(");
+                SqlEmitters.writeStandardExtract(w, "SECOND", writeExpr, writeTZ);
+                w.append(')');
+            }
+            // EXTRACT(MILLISECONDS ...) is the seconds and their fraction, in milliseconds: 7123.
+            case "MILLISECOND" -> {
+                w.append("FLOOR(");
+                SqlEmitters.writeStandardExtract(w, "MILLISECONDS", writeExpr, writeTZ);
+                w.append(") % 1000");
+            }
+            // EXTRACT(DOW ...) is 0 for Sunday, as in CEL.
+            default -> SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
+        }
     }
 
     @Override

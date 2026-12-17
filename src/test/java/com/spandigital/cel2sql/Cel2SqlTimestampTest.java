@@ -55,7 +55,7 @@ class Cel2SqlTimestampTest {
             // getSeconds: EXTRACT vs strftime
             Stream.of(
                 Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "PostgreSQL", PG,
-                    "EXTRACT(SECOND FROM created_at)"),
+                    "FLOOR(EXTRACT(SECOND FROM created_at))"),
                 Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "MySQL", MYSQL,
                     "EXTRACT(SECOND FROM created_at)"),
                 Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "SQLite", SQLITE,
@@ -103,53 +103,53 @@ class Cel2SqlTimestampTest {
             ),
             Stream.of(
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "PostgreSQL", PG,
-                    "EXTRACT(MONTH FROM created_at)"),
+                    "EXTRACT(MONTH FROM created_at) - 1"),
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "MySQL", MYSQL,
-                    "EXTRACT(MONTH FROM created_at)"),
+                    "EXTRACT(MONTH FROM created_at) - 1"),
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "SQLite", SQLITE,
-                    "CAST(strftime('%m', created_at) AS INTEGER)"),
+                    "CAST(strftime('%m', created_at) AS INTEGER) - 1"),
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "DuckDB", DUCKDB,
-                    "EXTRACT(MONTH FROM created_at)"),
+                    "EXTRACT(MONTH FROM created_at) - 1"),
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "BigQuery", BQ,
-                    "EXTRACT(MONTH FROM created_at)")
+                    "EXTRACT(MONTH FROM created_at) - 1")
             ),
             Stream.of(
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "PostgreSQL", PG,
-                    "EXTRACT(DAY FROM created_at)"),
+                    "EXTRACT(DAY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "MySQL", MYSQL,
-                    "EXTRACT(DAY FROM created_at)"),
+                    "EXTRACT(DAY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "SQLite", SQLITE,
-                    "CAST(strftime('%d', created_at) AS INTEGER)"),
+                    "CAST(strftime('%d', created_at) AS INTEGER) - 1"),
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "DuckDB", DUCKDB,
-                    "EXTRACT(DAY FROM created_at)"),
+                    "EXTRACT(DAY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "BigQuery", BQ,
-                    "EXTRACT(DAY FROM created_at)")
+                    "EXTRACT(DAY FROM created_at) - 1")
             ),
             // getDayOfWeek: special handling per dialect
             Stream.of(
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "PostgreSQL", PG,
-                    "(EXTRACT(DOW FROM created_at) + 6) % 7"),
+                    "EXTRACT(DOW FROM created_at)"),
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "MySQL", MYSQL,
-                    "(DAYOFWEEK(created_at) + 5) % 7"),
+                    "DAYOFWEEK(created_at) - 1"),
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "SQLite", SQLITE,
                     "CAST(strftime('%w', created_at) AS INTEGER)"),
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "DuckDB", DUCKDB,
-                    "(EXTRACT(DOW FROM created_at) + 6) % 7"),
+                    "EXTRACT(DOW FROM created_at)"),
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "BigQuery", BQ,
                     "(EXTRACT(DAYOFWEEK FROM created_at) - 1)")
             ),
-            // getDayOfYear: EXTRACT(DOY) vs strftime
+            // getDayOfYear: counted from zero in CEL
             Stream.of(
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "PostgreSQL", PG,
-                    "EXTRACT(DOY FROM created_at)"),
+                    "EXTRACT(DOY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "MySQL", MYSQL,
-                    "EXTRACT(DOY FROM created_at)"),
+                    "DAYOFYEAR(created_at) - 1"),
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "SQLite", SQLITE,
-                    "CAST(strftime('%j', created_at) AS INTEGER)"),
+                    "CAST(strftime('%j', created_at) AS INTEGER) - 1"),
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "DuckDB", DUCKDB,
-                    "EXTRACT(DOY FROM created_at)"),
+                    "EXTRACT(DOY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "BigQuery", BQ,
-                    "EXTRACT(DOY FROM created_at)")
+                    "EXTRACT(DAYOFYEAR FROM created_at) - 1")
             )
         ).flatMap(s -> s);
     }

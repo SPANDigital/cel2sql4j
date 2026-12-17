@@ -210,7 +210,14 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
-        SqlEmitters.writeExtractWithPostgresDow(w, part, writeExpr, writeTZ);
+        if ("MILLISECOND".equals(part)) {
+            // EXTRACT(MILLISECONDS ...) is the seconds and their fraction, in milliseconds: 7123.
+            SqlEmitters.writeStandardExtract(w, "MILLISECONDS", writeExpr, writeTZ);
+            w.append(" % 1000");
+            return;
+        }
+        // EXTRACT(DOW ...) is 0 for Sunday, as in CEL, and EXTRACT(SECOND ...) is a whole number.
+        SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
     }
 
     @Override

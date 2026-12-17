@@ -1813,7 +1813,20 @@ class Converter {
                 return;
             }
             if (TYPE_CONVERT_STRING.equals(fun)) {
-                dialect.writeBoolToStringCast(str, () -> visit(arg));
+                // A boolean literal cannot be NULL; anything else can, and its negation is
+                // handed to the dialect so that NULL stays NULL.
+                com.spandigital.cel2sql.dialect.SqlWriter writeNot = arg.getKind() == Kind.CONSTANT ? null : () -> {
+                    str.append("NOT ");
+                    boolean parens = isComplexOperator(arg);
+                    if (parens) {
+                        str.append('(');
+                    }
+                    visit(arg);
+                    if (parens) {
+                        str.append(')');
+                    }
+                };
+                dialect.writeBoolToStringCast(str, () -> visit(arg), writeNot);
                 return;
             }
         }
@@ -1962,6 +1975,39 @@ class Converter {
         } else {
             dialect.writeExtract(str, part, () -> visit(target), null);
         }
+
+        // CEL counts these three from zero; SQL counts them from one.
+        if (ZERO_BASED_ACCESSORS.contains(fun)) {
+            str.append(" - 1");
+        }
+    }
+
+    /** The accessors whose CEL result is one less than the SQL field: 0 for January, and so on. */
+    private static final Set<String> ZERO_BASED_ACCESSORS =
+            Set.of(TIME_GET_MONTH, TIME_GET_DAY_OF_MONTH, TIME_GET_DAY_OF_YEAR);
+
+    /**
+     * The accessors whose SQL is, on some dialect, an arithmetic expression and not a single
+     * term: the three above, {@code DAYOFWEEK(x) - 1} and {@code EXTRACT(...) % 1000}.
+     */
+    private static final Set<String> COMPOUND_ACCESSORS = Set.of(
+            TIME_GET_MONTH, TIME_GET_DAY_OF_MONTH, TIME_GET_DAY_OF_YEAR, TIME_GET_DAY_OF_WEEK,
+            TIME_GET_MILLISECONDS);
+
+    private static final Set<String> ARITHMETIC_OPERATORS = Set.of(ADD, SUBTRACT, MULTIPLY, DIVIDE, MODULO, NEGATE);
+
+    /**
+     * Reports whether {@code child} is a timestamp accessor that must be parenthesized as an
+     * operand of {@code parent}: {@code created_at.getMonth() * 2} is
+     * {@code (EXTRACT(MONTH FROM created_at) - 1) * 2}. Under a comparison it needs none.
+     */
+    private boolean isCompoundAccessorIn(CelExpr parent, CelExpr child) {
+        if (parent.getKind() != Kind.CALL || child.getKind() != Kind.CALL) return false;
+        CelCall call = child.call();
+        return ARITHMETIC_OPERATORS.contains(parent.call().function())
+                && COMPOUND_ACCESSORS.contains(call.function())
+                && call.target().isPresent()
+                && isTimestampType(getType(call.target().get()));
     }
 
     /**
@@ -2659,7 +2705,7 @@ class Converter {
      * operator precedence.
      */
     private void visitMaybeNested(CelExpr parent, CelExpr child) throws ConversionException {
-        boolean needsParens = isComplexOperatorWithRespectTo(parent, child);
+        boolean needsParens = isComplexOperatorWithRespectTo(parent, child) || isCompoundAccessorIn(parent, child);
         if (needsParens) {
             str.append('(');
         }
