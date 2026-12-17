@@ -35,8 +35,20 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeStringLiteral(StringBuilder w, String value) {
-        String escaped = value.replace("'", "''");
-        w.append('\'').append(escaped).append('\'');
+        w.append('\'').append(escapeStringLiteral(value)).append('\'');
+    }
+
+    /**
+     * Escapes a value for use inside a single-quoted MySQL string literal.
+     *
+     * <p>MySQL treats a backslash inside a quoted string as an escape character
+     * unless the {@code NO_BACKSLASH_ESCAPES} SQL mode is enabled, which it is
+     * not by default. A value ending in a backslash would otherwise swallow the
+     * quote that follows it and let the rest of the value run on as SQL, so
+     * backslashes are doubled before the quote itself is escaped.</p>
+     */
+    static String escapeStringLiteral(String value) {
+        return value.replace("\\", "\\\\").replace("'", "''");
     }
 
     @Override
@@ -64,7 +76,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
-        SqlEmitters.writeInfixRegex(w, writeTarget, " REGEXP ", pattern);
+        SqlEmitters.writeInfixRegex(w, writeTarget, " REGEXP ", pattern, this::writeStringLiteral);
     }
 
     @Override
@@ -432,7 +444,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     // --- Internal helpers ---
 
     private static String escapeJSONFieldName(String fieldName) {
-        return fieldName.replace("'", "''");
+        return escapeStringLiteral(fieldName);
     }
 
     private static String sanitizeIndexName(String column) {

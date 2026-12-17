@@ -34,8 +34,23 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeStringLiteral(StringBuilder w, String value) {
-        String escaped = value.replace("'", "\\'");
-        w.append('\'').append(escaped).append('\'');
+        w.append('\'').append(escapeStringLiteral(value)).append('\'');
+    }
+
+    /**
+     * Escapes a value for use inside a single-quoted BigQuery string literal.
+     *
+     * <p>BigQuery treats a backslash inside a quoted string as an escape
+     * character, and rejects a quoted string that contains a raw newline or
+     * carriage return. A value ending in a backslash would otherwise swallow the
+     * quote that follows it and let the rest of the value run on as SQL, so
+     * backslashes are doubled before the quote itself is escaped.</p>
+     */
+    static String escapeStringLiteral(String value) {
+        return value.replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r");
     }
 
     @Override
@@ -65,10 +80,12 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
         w.append("REGEXP_CONTAINS(");
         writeTarget.write();
-        w.append(", '");
-        String escaped = pattern.replace("'", "\\'");
-        w.append(escaped);
-        w.append("')");
+        // The pattern is inlined in parameterized mode too, so it goes through
+        // the literal writer: a regex is full of backslashes, and BigQuery reads
+        // a backslash inside a quoted string as an escape character.
+        w.append(", ");
+        writeStringLiteral(w, pattern);
+        w.append(')');
     }
 
     @Override
@@ -408,7 +425,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     // --- Internal helpers ---
 
     private static String escapeJSONFieldName(String fieldName) {
-        return fieldName.replace("'", "\\'");
+        return escapeStringLiteral(fieldName);
     }
 
     private static String sanitizeIndexName(String column) {

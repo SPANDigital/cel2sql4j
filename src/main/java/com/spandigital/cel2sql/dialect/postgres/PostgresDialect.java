@@ -14,6 +14,7 @@ import com.spandigital.cel2sql.error.ConversionException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * PostgreSQL dialect implementation.
@@ -22,6 +23,9 @@ import java.util.Set;
  * <p>Ported from the Go {@code dialect/postgres/postgres.go} implementation.</p>
  */
 public final class PostgresDialect implements Dialect, IndexAdvisor {
+
+    /** An optionally signed run of digits, as the converter writes an integer constant. */
+    private static final Pattern INTEGER_LITERAL = Pattern.compile("-?[0-9]+");
 
     public PostgresDialect() {
     }
@@ -62,7 +66,7 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
-        SqlEmitters.writeInfixRegex(w, writeTarget, caseInsensitive ? " ~* " : " ~ ", pattern);
+        SqlEmitters.writeInfixRegex(w, writeTarget, caseInsensitive ? " ~* " : " ~ ", pattern, this::writeStringLiteral);
     }
 
     @Override
@@ -218,14 +222,29 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeDuration(StringBuilder w, long value, String unit) {
-        w.append("INTERVAL ").append(value).append(' ').append(unit);
+        // PostgreSQL requires the quantity and unit to be quoted. The unquoted
+        // form INTERVAL 1 HOUR, which MySQL and others accept, is a syntax error.
+        w.append("INTERVAL '").append(value).append(' ').append(unit).append('\'');
     }
 
+    /**
+     * Writes a PostgreSQL interval from a quantity and a unit.
+     *
+     * <p>PostgreSQL has no {@code INTERVAL expr UNIT} form. A whole-number
+     * quantity is written as {@code INTERVAL 'n UNIT'}; any other expression is
+     * multiplied by a one-unit interval, {@code (expr) * INTERVAL '1 UNIT'}.</p>
+     */
     @Override
     public void writeInterval(StringBuilder w, SqlWriter writeValue, String unit) throws ConversionException {
-        w.append("INTERVAL ");
+        int start = w.length();
         writeValue.write();
-        w.append(' ').append(unit);
+        String quantity = w.substring(start);
+        w.setLength(start);
+        if (INTEGER_LITERAL.matcher(quantity).matches()) {
+            w.append("INTERVAL '").append(quantity).append(' ').append(unit).append('\'');
+        } else {
+            w.append('(').append(quantity).append(") * INTERVAL '1 ").append(unit).append('\'');
+        }
     }
 
     @Override
