@@ -1,0 +1,183 @@
+# Cases of the conformance suite that this library is known to fail.
+#
+# The runner (src/test/java/com/spandigital/cel2sql/conformance/) fails when a
+# case fails and is not listed here, and when a case is listed here and passes.
+# So close a gap by fixing the library and removing its entry in the same change.
+#
+# Each entry: id, dialects (optional; without it the gap covers every dialect),
+# reason, and optionally issue. One case on one dialect is one unit: the entry
+# covers its text, parameter and rows checks together. A gap is for a difference
+# in behaviour, never for a mistake in the suite: report those to the suite
+# instead. Capabilities the library lacks (sql-date-types) and the dialect it
+# does not implement (opensearch) are skipped by the runner and are not listed.
+#
+# Three entries are marked "Suite:" in their reason. There the evidence points
+# at the suite's expectation, or at the engine version it assumes, and not at
+# this library. They are listed because the runner has no other way to record a
+# known difference; each is to be settled in the suite, and then removed here.
+#
+# Every reason below quotes output observed when the suite was first run against
+# this library (suite 2d24154, cel2sql4j 0.2.8).
+#
+# This file belongs to this repository. scripts/sync-conformance.sh never
+# touches it.
+
+- id: arrays/list_index_literal
+  dialects: [postgresql]
+  reason: >-
+    The indexed expression is wrapped in parentheses: (ARRAY[1, 2, 3])[1] = 1.
+    The suite expects ARRAY[1, 2, 3][1] = 1. Suite: PostgreSQL 16 rejects the expected text with
+    'syntax error at or near "["' (SELECT ARRAY[1, 2, 3][1] = 1), and runs this library's text.
+    The case has no rows check, so the suite never executed its expectation.
+
+- id: arrays/list_var_index
+  dialects: [postgresql]
+  reason: >-
+    The indexed column is wrapped in parentheses: (string_list)[1] = 'a'.
+    The suite expects string_list[1] = 'a'. Both run on PostgreSQL 16 and select the same row.
+    Text only; the case has no rows check.
+
+- id: arrays/size_list
+  dialects: [bigquery]
+  reason: >-
+    size() is emitted as COALESCE(ARRAY_LENGTH(string_list), 0).
+    The suite expects ARRAY_LENGTH(string_list), without the COALESCE.
+
+- id: arrays/size_list_comparison
+  dialects: [bigquery]
+  reason: >-
+    Same as arrays/size_list: COALESCE(ARRAY_LENGTH(string_list), 0) > 0,
+    where the suite expects ARRAY_LENGTH(string_list) > 0.
+
+- id: arrays/array_index_overflow
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: >-
+    A constant index of 9223372036854775807 is not rejected. Conversion succeeds, and where the
+    dialect is 1-indexed the addition overflows: PostgreSQL gets
+    (string_list)[-9223372036854775808], DuckDB string_list[-9223372036854775808], BigQuery
+    string_list[OFFSET(9223372036854775807)], Spark string_list[9223372036854775807].
+    PostgreSQL 16 then fails at run time with "integer out of range".
+    The suite expects conversion to fail.
+
+- id: arrays/array_index_negative
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: >-
+    A negative constant index is not rejected. string_list[-1] converts to (string_list)[0] on
+    PostgreSQL, string_list[0] on DuckDB, string_list[OFFSET(-1)] on BigQuery and string_list[-1]
+    on Spark. The suite expects conversion to fail.
+
+- id: comprehensions/all
+  dialects: [mysql, sqlite, duckdb]
+  reason: >-
+    The comprehension source has a different shape. MySQL:
+    (SELECT COUNT(*) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE NOT (x != 'bad')) = 0,
+    where the suite expects JSON_TABLE(...) AS x with x.value in the predicate. SQLite:
+    NOT EXISTS (SELECT 1 FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE NOT (x != 'bad')),
+    where the suite expects json_each(string_list) AS x with x.value. DuckDB:
+    UNNEST(string_list) AS _t(x), where the suite expects UNNEST(string_list) AS x.
+    Text only; the case has no rows check. Run by hand against the fixtures, both shapes select
+    the same rows on MySQL 8.0 and SQLite. Suite: on DuckDB 1.5.5 the expected shape fails
+    in the predicate with "Conversion Error: Type VARCHAR with value ... can't be cast to the
+    destination type STRUCT(unnest VARCHAR)", because AS x names the row and not the element;
+    this library's shape runs. On DuckDB 2.0 both run. The same holds for the four entries below.
+
+- id: comprehensions/exists
+  dialects: [mysql, sqlite, duckdb]
+  reason: >-
+    Same shapes as comprehensions/all. MySQL:
+    (SELECT COUNT(*) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE x = 'good') > 0.
+    SQLite: EXISTS (SELECT 1 FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x = 'good').
+    DuckDB: EXISTS (SELECT 1 FROM UNNEST(string_list) AS _t(x) WHERE x = 'good').
+
+- id: comprehensions/exists_one
+  dialects: [mysql, sqlite, duckdb]
+  reason: >-
+    Same shapes as comprehensions/all. MySQL:
+    (SELECT COUNT(*) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE x = 'unique') = 1.
+    SQLite: (SELECT COUNT(*) FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x = 'unique') = 1.
+    DuckDB: (SELECT COUNT(*) FROM UNNEST(string_list) AS _t(x) WHERE x = 'unique') = 1.
+
+- id: comprehensions/filter
+  dialects: [sqlite, duckdb]
+  reason: >-
+    Same shapes as comprehensions/all. SQLite:
+    (SELECT json_group_array(x) FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x != 'bad'),
+    where the suite expects json_group_array(x.value) FROM json_each(string_list) AS x.
+    DuckDB: ARRAY(SELECT x FROM UNNEST(string_list) AS _t(x) WHERE x != 'bad').
+
+- id: comprehensions/map_transform
+  dialects: [sqlite, duckdb]
+  reason: >-
+    Same shapes as comprehensions/all. SQLite:
+    (SELECT json_group_array(x || '_suffix') FROM (SELECT value AS x FROM json_each(string_list)) AS _t).
+    DuckDB: ARRAY(SELECT x || '_suffix' FROM UNNEST(string_list) AS _t(x)).
+
+- id: durations/timestamp_minus_negative_duration
+  dialects: [duckdb]
+  reason: >-
+    A negative duration is emitted as INTERVAL -30 MINUTE, which DuckDB 1.5.5 rejects with
+    'Parser Error: syntax error at or near "MINUTE"'. The suite expects INTERVAL (-30) MINUTE.
+
+- id: escaping/regex_backslash_quote
+  dialects: [duckdb]
+  reason: >-
+    The text matches the suite (name ~ '^x\\'' OR'), but the rows check selects no row where
+    the suite expects row 4, with inline SQL and with bound parameters alike. The integration
+    tests run DuckDB 1.5.5 (org.duckdb:duckdb_jdbc:1.5.5.0), where the ~ operator must match the
+    whole string (name ~ 'lic' selects nothing; regexp_matches(name, 'lic') selects Alice). On
+    DuckDB 2.0, which the suite checks itself against, ~ matches any part of the string, and
+    with duckdb_jdbc 2.0.1.0 this case passes. So on DuckDB 1.x matches() is translated to a
+    full match, which is not what CEL means. Suite: the expected rows depend on the DuckDB
+    version, which SPEC.md does not state. This entry goes stale when the driver is 2.0 or later.
+
+- id: json/json_field_access
+  reason: >-
+    With a schema that marks product.metadata as JSON, the table name is treated as the JSON
+    column and the column as a key. PostgreSQL and DuckDB get product->>'metadata'->>'brand' = 'Acme'
+    where the suite expects product.metadata->>'brand' = 'Acme'; MySQL gets
+    product->>'$.metadata'->>'$.brand'; SQLite json_extract(json_extract(product, '$.metadata'), '$.brand');
+    BigQuery JSON_VALUE(JSON_VALUE(product, '$.metadata'), '$.brand'); Spark
+    get_json_object(get_json_object(product, '$.metadata'), '$.brand').
+
+- id: json/json_nested_access
+  reason: >-
+    Same defect as json/json_field_access, and every step is a text extraction. PostgreSQL and
+    DuckDB get product->>'metadata'->>'specs'->>'color' = 'red' where the suite expects
+    product.metadata->'specs'->>'color' = 'red'; MySQL gets
+    product->>'$.metadata'->>'$.specs'->>'$.color'; BigQuery
+    JSON_VALUE(JSON_VALUE(JSON_VALUE(product, '$.metadata'), '$.specs'), '$.color'); SQLite and
+    Spark nest json_extract / get_json_object three deep, starting from product.
+
+- id: json/json_array_membership
+  reason: >-
+    Same defect as json/json_field_access: the array column is reached as a key of the table
+    name. PostgreSQL gets 'electronics' = ANY(ARRAY(SELECT jsonb_array_elements_text(product->'tags')))
+    where the suite expects jsonb_array_elements_text(product.tags); MySQL gets
+    JSON_OVERLAPS(JSON_ARRAY('electronics'), product->'$.tags'); SQLite
+    json_each(json_extract(product, '$.tags')); DuckDB json_each(product->'tags'); BigQuery
+    JSON_VALUE_ARRAY(JSON_QUERY(product, '$.tags')); Spark
+    from_json(get_json_object(product, '$.tags'), 'ARRAY<STRING>').
+
+- id: json/json_has_field
+  reason: >-
+    Same defect as json/json_field_access: has() tests a path that starts at the table name.
+    PostgreSQL gets jsonb_extract_path_text(product, 'metadata', 'brand') IS NOT NULL where the
+    suite expects product.metadata ? 'brand'; MySQL gets
+    JSON_CONTAINS_PATH(product, 'one', '$.metadata.brand'); SQLite
+    json_type(product, '$.metadata.brand') IS NOT NULL; DuckDB json_exists(product, '$.metadata.brand');
+    BigQuery JSON_VALUE(product, '$.metadata.brand') IS NOT NULL; Spark
+    get_json_object(product, '$.metadata.brand') IS NOT NULL.
+
+- id: operators/modulo
+  reason: >-
+    The modulo operator is emitted as the infix operator, 5 % 3 = 2, on every dialect.
+    The suite expects MOD(5, 3) = 2. Text only; the case has no rows check. Run by hand, both
+    forms select the same rows on PostgreSQL 16, MySQL 8.0, SQLite and DuckDB 1.5.5; BigQuery
+    and Spark were not run.
+
+- id: regex/function_style
+  dialects: [postgresql, mysql, duckdb, bigquery, spark]
+  reason: >-
+    The global form matches(name, "^[0-9]+$") fails to convert with "Invalid function arguments"
+    (internal detail: "matches() requires a target"); only the member form name.matches(...) is
+    translated. The suite expects name ~ '^[0-9]+$' on PostgreSQL and the equivalent elsewhere.

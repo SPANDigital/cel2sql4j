@@ -287,6 +287,32 @@ cd cel2sql4j
 
 **Requirements:** Java 17 or later.
 
+## Conformance suite
+
+cel2sql4j is tested against [cel2sql-conformance](https://github.com/SPANDigital/cel2sql-conformance),
+the test cases it shares with the Go original and the .NET and Python ports. Each case is a CEL
+expression, the SQL it must become on each dialect, and the rows that SQL must select on a real
+database. The suite's `SPEC.md` defines the format and what a runner must do.
+
+| Path | Contents |
+|---|---|
+| `conformance/cases/`, `environments.yaml`, `fixtures/` | A verbatim copy of the suite. Never edited here. |
+| `conformance/VERSION` | The suite tag or commit that copy was taken from. |
+| `conformance/gaps.yaml` | The cases cel2sql4j is known to fail, each with the reason. |
+| `scripts/sync-conformance.sh [ref]` | Replaces the copy with the suite at `ref` (default: the ref in `VERSION`). |
+
+```bash
+./gradlew test --tests "*ConformanceTest*"                 # SQL text, parameters and errors, all dialects
+./gradlew integrationTest --tests "*ConformanceRows*"      # the same, plus rows, on PostgreSQL, MySQL, SQLite and DuckDB
+```
+
+Both are part of `./gradlew build` and `./gradlew integrationTest`, and both print a summary per
+dialect. A case that fails without being listed in `gaps.yaml` fails the build, and so does a
+listed case that passes: to close a gap, fix the library and remove its entry in the same change.
+Listed cases are reported as skipped tests with the reason, never as passes. OpenSearch, which
+cel2sql4j does not implement, and cases that need the SQL date and time types of the Go library
+are skipped and are not gaps.
+
 ## Origin
 
 This library is a Java port of [cel2sql](https://github.com/spandigital/cel2sql), originally written in Go. It preserves the same API design, dialect coverage, and test cases.
