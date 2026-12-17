@@ -38,6 +38,16 @@ class Cel2SqlStringTest {
         );
     }
 
+    private static Stream<Arguments> sizeOfString(String name, String celExpr, String operand) {
+        return Stream.of(
+            Arguments.of(name, celExpr, "PostgreSQL", PG, "LENGTH(" + operand + ")"),
+            Arguments.of(name, celExpr, "MySQL", MYSQL, "CHAR_LENGTH(" + operand + ")"),
+            Arguments.of(name, celExpr, "SQLite", SQLITE, "LENGTH(" + operand + ")"),
+            Arguments.of(name, celExpr, "DuckDB", DUCKDB, "LENGTH(" + operand + ")"),
+            Arguments.of(name, celExpr, "BigQuery", BQ, "LENGTH(" + operand + ")")
+        );
+    }
+
     static Stream<Arguments> stringTests() {
         return Stream.of(
             // startsWith: LIKE escape differs per dialect
@@ -79,10 +89,10 @@ class Cel2SqlStringTest {
                 Arguments.of("contains", "name.contains(\"abc\")", "BigQuery", BQ,
                     "STRPOS(name, 'abc') > 0")
             ),
-            // size/LENGTH: same across all dialects
-            allDialects("size_string", "size(\"test\")", "LENGTH('test')"),
-            allDialects("size_string_var", "name.size()", "LENGTH(name)"),
-            allDialects("size_string_global", "size(name)", "LENGTH(name)")
+            // size of a string: LENGTH, except on MySQL, where LENGTH counts bytes
+            sizeOfString("size_string", "size(\"test\")", "'test'"),
+            sizeOfString("size_string_var", "name.size()", "name"),
+            sizeOfString("size_string_global", "size(name)", "name")
         ).flatMap(s -> s);
     }
 

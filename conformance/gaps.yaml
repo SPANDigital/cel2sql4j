@@ -55,21 +55,6 @@
     PostgreSQL, string_list[0] on DuckDB, string_list[OFFSET(-1)] on BigQuery and string_list[-1]
     on Spark. The suite expects conversion to fail.
 
-# ----- casts -----
-
-- id: casts/cast_int
-  dialects: [postgresql]
-  reason: >-
-    int(true) is emitted as CAST(TRUE AS BIGINT) = 1, which PostgreSQL rejects with
-    "ERROR: cannot cast type boolean to bigint". The suite expects CAST(TRUE AS INTEGER) = 1.
-
-- id: casts/cast_string
-  dialects: [mysql, sqlite]
-  reason: >-
-    string(true) is emitted as CAST(TRUE AS CHAR) = 'true' on MySQL and CAST(TRUE AS TEXT) = 'true'
-    on SQLite. Both engines cast TRUE to '1', so the query selects no row where the suite expects
-    all 22. The suite expects CASE WHEN TRUE THEN 'true' ELSE 'false' END = 'true'.
-
 # ----- comprehensions -----
 
 - id: comprehensions/all
@@ -259,38 +244,3 @@
     The modulo operator is emitted as the infix operator, 5 % 3 = 2, on every dialect.
     The suite expects MOD(5, 3) = 2. Text only: the rows checks select the expected rows on
     all four engines.
-
-# ----- strings -----
-
-- id: strings/size_string
-  dialects: [mysql]
-  reason: >-
-    size() of a string is emitted as LENGTH('test'), which on MySQL counts bytes.
-    The suite expects CHAR_LENGTH('test'), which counts characters as CEL does.
-
-- id: strings/size_string_comparison
-  dialects: [mysql]
-  reason: >-
-    Same as strings/size_string: LENGTH(name) = 3 selects ids [2, 5, 6, 10] where the suite
-    expects [2, 5, 6, 10, 22]; row 22 holds a three-character name with a character outside
-    ASCII. The suite expects CHAR_LENGTH(name) = 3.
-
-# ----- timestamps -----
-
-- id: timestamps/timestamp_getHours_withTimezone
-  dialects: [mysql, sqlite]
-  reason: >-
-    MySQL gets EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo'), which is not MySQL
-    syntax (see the _comparison case); the suite expects
-    EXTRACT(HOUR FROM CONVERT_TZ(created_at, '+00:00', 'Asia/Tokyo')). On SQLite the time zone is
-    dropped and conversion succeeds with CAST(strftime('%H', created_at) AS INTEGER); the suite
-    expects conversion to fail.
-
-- id: timestamps/timestamp_getHours_withTimezone_comparison
-  dialects: [mysql, sqlite]
-  reason: >-
-    MySQL gets EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 19, which MySQL 8.0
-    rejects with "You have an error in your SQL syntax ... near 'AT TIME ZONE 'Asia/Tokyo') = 19'";
-    the suite expects EXTRACT(HOUR FROM CONVERT_TZ(created_at, '+00:00', 'Asia/Tokyo')) = 19.
-    On SQLite the time zone is dropped and conversion succeeds with
-    CAST(strftime('%H', created_at) AS INTEGER) = 19; the suite expects conversion to fail.

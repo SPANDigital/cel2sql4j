@@ -422,6 +422,20 @@ class Converter {
     }
 
     /**
+     * Checks if a type represents a boolean.
+     */
+    private boolean isBoolType(CelType type) {
+        return type != null && type.kind() == CelKind.BOOL;
+    }
+
+    /**
+     * Checks if a type represents a byte sequence.
+     */
+    private boolean isBytesType(CelType type) {
+        return type != null && type.kind() == CelKind.BYTES;
+    }
+
+    /**
      * Checks if a type represents a list/array.
      */
     private boolean isListType(CelType type) {
@@ -1303,9 +1317,9 @@ class Converter {
             // Dynamic pattern: use RIGHT() comparison
             str.append("RIGHT(");
             visit(target);
-            str.append(", LENGTH(");
-            visit(suffix);
-            str.append(")) = ");
+            str.append(", ");
+            dialect.writeStringLength(str, () -> visit(suffix));
+            str.append(") = ");
             visit(suffix);
         }
     }
@@ -1338,7 +1352,8 @@ class Converter {
     }
 
     /**
-     * Converts size(x) or x.size() to LENGTH(x) for strings or ARRAY_LENGTH for arrays.
+     * Converts size(x) or x.size() to the dialect's character length for strings, LENGTH(x)
+     * for bytes, or ARRAY_LENGTH for arrays.
      */
     private void callSize(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
@@ -1383,10 +1398,16 @@ class Converter {
             return;
         }
 
-        // String length
-        str.append("LENGTH(");
-        visit(target);
-        str.append(')');
+        // Bytes: the size is the length in bytes, which LENGTH gives.
+        if (isBytesType(targetType)) {
+            str.append("LENGTH(");
+            visit(target);
+            str.append(')');
+            return;
+        }
+
+        // String length, in characters
+        dialect.writeStringLength(str, () -> visit(target));
     }
 
     /**
@@ -1503,15 +1524,15 @@ class Converter {
             visit(needle);
             str.append(") IN REVERSE(");
             visit(target);
-            str.append(")) > 0 THEN LENGTH(");
-            visit(target);
-            str.append(") - POSITION(REVERSE(");
+            str.append(")) > 0 THEN ");
+            dialect.writeStringLength(str, () -> visit(target));
+            str.append(" - POSITION(REVERSE(");
             visit(needle);
             str.append(") IN REVERSE(");
             visit(target);
-            str.append(")) - LENGTH(");
-            visit(needle);
-            str.append(") + 1 ELSE -1 END");
+            str.append(")) - ");
+            dialect.writeStringLength(str, () -> visit(needle));
+            str.append(" + 1 ELSE -1 END");
         } else {
             // lastIndexOf(substr, offset) - search only in target[0:offset]
             CelExpr offset = call.args().get(1);
@@ -1529,9 +1550,9 @@ class Converter {
             visit(target);
             str.append(", 1, ");
             visit(offset);
-            str.append("))) - LENGTH(");
-            visit(needle);
-            str.append(") + 1 ELSE -1 END");
+            str.append("))) - ");
+            dialect.writeStringLength(str, () -> visit(needle));
+            str.append(" + 1 ELSE -1 END");
         }
     }
 
@@ -1767,18 +1788,32 @@ class Converter {
 
     /**
      * Converts int(x), string(x), double(x), etc. to CAST(x AS TYPE).
-     * Special handling for int(timestamp) -> EXTRACT(EPOCH FROM x).
+     * Special handling for int(timestamp) -> EXTRACT(EPOCH FROM x), and for a boolean
+     * argument, whose conversion to int and to string is not a plain cast on every dialect.
      */
     private void callCasting(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
         String fun = call.function();
         CelExpr arg = call.args().get(0);
 
+        CelType argType = getType(arg);
+
         // Special case: int(timestamp) -> extract epoch
         if (TYPE_CONVERT_INT.equals(fun) || TYPE_CONVERT_UINT.equals(fun)) {
-            CelType argType = getType(arg);
             if (isTimestampType(argType)) {
                 dialect.writeEpochExtract(str, () -> visit(arg));
+                return;
+            }
+        }
+
+        // Special cases: int(bool) and string(bool), by the checked type of the argument
+        if (isBoolType(argType)) {
+            if (TYPE_CONVERT_INT.equals(fun)) {
+                dialect.writeBoolToIntCast(str, () -> visit(arg));
+                return;
+            }
+            if (TYPE_CONVERT_STRING.equals(fun)) {
+                dialect.writeBoolToStringCast(str, () -> visit(arg));
                 return;
             }
         }

@@ -230,6 +230,17 @@ ConvertResult res = Cel2Sql.convertParameterized(ast, opts -> opts
 > SQLite and DuckDB (via `printf()`). MySQL throws because it has no printf-style FORMAT.
 > Only `%s`, `%d`, `%f` specifiers are accepted; format strings are bounded to 1000 characters.
 
+Some conversions are not the plain SQL form on every dialect, because the plain form means
+something else there:
+
+| CEL | Dialects | SQL | Why |
+|---|---|---|---|
+| `int(adult)` (a `bool`) | PostgreSQL | `CAST(adult AS INTEGER)` | PostgreSQL cannot cast boolean to `BIGINT` |
+| `string(adult)` (a `bool`) | MySQL, SQLite | `CASE WHEN adult THEN 'true' ELSE 'false' END` | They have no boolean type; a cast gives `'1'` or `'0'` |
+| `size(name)` (a `string`) | MySQL | `CHAR_LENGTH(name)` | MySQL's `LENGTH` counts bytes; `size()` of a `bytes` value still uses `LENGTH` |
+| `created_at.getHours("Asia/Tokyo")` | MySQL | `EXTRACT(HOUR FROM CONVERT_TZ(created_at, '+00:00', 'Asia/Tokyo'))` | MySQL has no `AT TIME ZONE`. The timestamp is taken as UTC; a named zone needs the server's time zone tables |
+| `created_at.getHours("Asia/Tokyo")` | SQLite | `ConversionException` | SQLite has no time zone data. Every timestamp accessor is refused when given a zone |
+
 ### Resource Limits
 
 cel2sql4j enforces several caps to keep generated SQL safe and bounded:

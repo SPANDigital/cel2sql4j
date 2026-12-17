@@ -62,9 +62,15 @@ Key dialect differences to be aware of:
 | Contains | `POSITION()` | `LOCATE()` | `INSTR()` | `CONTAINS()` | `STRPOS()` | `LOCATE()` |
 | Regex | `~` / `~*` | `REGEXP` | unsupported | `~` / `~*` | `REGEXP_CONTAINS()` | `RLIKE` (Java regex) |
 | JSON access | `->>` | `->>'$.k'` | `json_extract` | `->>` | `JSON_VALUE` | `get_json_object` |
+| `int(bool)` | `CAST AS INTEGER` | `CAST AS SIGNED` | `CAST AS INTEGER` | `CAST AS BIGINT` | `CAST AS INT64` | `CAST AS BIGINT` |
+| `string(bool)` | `CAST AS TEXT` | `CASE WHEN … THEN 'true' ELSE 'false' END` | `CASE WHEN …` | `CAST AS VARCHAR` | `CAST AS STRING` | `CAST AS STRING` |
+| String length | `LENGTH()` | `CHAR_LENGTH()` | `LENGTH()` | `LENGTH()` | `LENGTH()` | `LENGTH()` |
+| Accessor with a zone | `AT TIME ZONE` | `CONVERT_TZ(x, '+00:00', tz)` | throws | `AT TIME ZONE` | `AT TIME ZONE` | `AT TIME ZONE` |
 | Index advisor | yes | yes | yes | yes | yes | n/a (storage-specific) |
 
 Every value that ends up inside quotes in the SQL text — string constants, `LIKE` patterns, regex patterns, format strings, JSON key names — must go through the dialect's `writeStringLiteral` (or its `escapeStringLiteral` helper), never through hand-written quote doubling. On MySQL, BigQuery and Spark a backslash is an escape character inside a quoted string, so a value ending in `\` would otherwise swallow the closing quote. Regex patterns and format strings are inlined in parameterized mode too.
+
+Type-dependent conversions go through dialect hooks with a default, chosen in `Converter` by the checked CEL type of the argument: `writeBoolToIntCast` (PostgreSQL cannot cast boolean to `BIGINT`), `writeBoolToStringCast` (MySQL and SQLite have no boolean type, so a cast gives `'1'`), and `writeStringLength` (MySQL's `LENGTH` counts bytes; `bytes` values keep `LENGTH`). Use `dialect.writeStringLength` wherever a string's length is emitted, never a literal `LENGTH(`. `writeExtract` receives the time zone writer or null: a dialect that cannot convert between zones must throw, not ignore it.
 
 Spark notes: regex passes through unchanged (Spark's engine is `java.util.regex`, same as Java), array length uses `COALESCE(size(arr), 0)` so `size(null)` is 0, `getDayOfWeek` emits `(dayofweek(...) - 1)` to convert Spark's 1=Sunday convention to CEL's 0=Sunday convention. Index analysis is intentionally a no-op on Spark — `analyzeQuery` returns an empty recommendations list because indexing on Spark is storage-layer-specific (Delta Z-order vs Iceberg sort vs plain Parquet) and not portable.
 

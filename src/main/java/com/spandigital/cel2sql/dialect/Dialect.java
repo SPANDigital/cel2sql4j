@@ -60,6 +60,34 @@ public interface Dialect {
     /** Writes a cast to timestamp type. */
     void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException;
 
+    /**
+     * Writes the conversion of a boolean expression to an integer: CEL {@code int(bool)}.
+     * The default is {@code CAST(expr AS <int type>)}. A dialect overrides it when its
+     * integer type cannot be cast from a boolean.
+     */
+    default void writeBoolToIntCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("CAST(");
+        writeExpr.write();
+        w.append(" AS ");
+        writeTypeName(w, "int");
+        w.append(')');
+    }
+
+    /**
+     * Writes the conversion of a boolean expression to a string: CEL {@code string(bool)},
+     * which is {@code "true"} or {@code "false"}. The default is
+     * {@code CAST(expr AS <string type>)}. A dialect whose booleans are the integers 1 and 0
+     * overrides it, because the cast would give {@code '1'} or {@code '0'}; see
+     * {@link SqlEmitters#writeBoolNameCase}.
+     */
+    default void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("CAST(");
+        writeExpr.write();
+        w.append(" AS ");
+        writeTypeName(w, "string");
+        w.append(')');
+    }
+
     // --- Arrays ---
 
     /** Writes the opening of an array literal. */
@@ -111,7 +139,22 @@ public interface Dialect {
     /** Writes an INTERVAL expression from a variable. */
     void writeInterval(StringBuilder w, SqlWriter writeValue, String unit) throws ConversionException;
 
-    /** Writes a timestamp field extraction expression. */
+    /**
+     * Writes the length of a string in characters: CEL {@code size(string)}. The default is
+     * {@code LENGTH(expr)}. A dialect whose {@code LENGTH} counts bytes overrides it. It is
+     * not used for {@code bytes} values, whose size is their length in bytes.
+     */
+    default void writeStringLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("LENGTH(");
+        writeExpr.write();
+        w.append(')');
+    }
+
+    /**
+     * Writes a timestamp field extraction expression. {@code writeTZ} is null, or writes the
+     * time zone the field is to be read in; a dialect that cannot convert between time zones
+     * throws rather than ignore it.
+     */
     void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException;
 
     /** Writes timestamp arithmetic. */

@@ -43,6 +43,7 @@ Total: ~41 methods. Use the existing dialects as living references — `DuckDbDi
 |---|---|
 | `writeCastToNumeric(w)` | Postfix: `::numeric` (PG), `::DOUBLE` (DuckDB), ` + 0` (MySQL/SQLite/Spark), `::FLOAT64` (BigQuery). |
 | `writeTypeName(w, celTypeName)` | Map `bool`/`bytes`/`double`/`int`/`string`/`uint` to the dialect-native name. |
+| `writeBoolToIntCast(w, expr)`, `writeBoolToStringCast(w, expr)`, `writeStringLength(w, expr)` | Defaults exist (`CAST(expr AS <int type>)`, `CAST(expr AS <string type>)`, `LENGTH(expr)`). **Override when the default means something else**: an integer type that cannot be cast from boolean (PostgreSQL `BIGINT`), no boolean type so the cast gives `'1'` (MySQL, SQLite: use `SqlEmitters.writeBoolNameCase`), a `LENGTH` that counts bytes (MySQL: `CHAR_LENGTH`). |
 | `writeEpochExtract(w, expr)` | `EXTRACT(EPOCH FROM expr)`, `UNIX_TIMESTAMP(expr)`, `UNIX_SECONDS(expr)`, `CAST(strftime('%s', expr) AS INTEGER)`. |
 | `writeTimestampCast(w, expr)` | `CAST(expr AS TIMESTAMP)` / `TIMESTAMPTZ` / `DATETIME` / `datetime(expr)`. |
 
@@ -73,7 +74,7 @@ Total: ~41 methods. Use the existing dialects as living references — `DuckDbDi
 |---|---|
 | `writeDuration(w, value, unit)` | `INTERVAL N <unit>`. SQLite uses `'+N <unit>s'` strftime modifier syntax. |
 | `writeInterval(w, value, unit)` | Same shape but with a sub-expression value. |
-| `writeExtract(w, part, expr, tz)` | `EXTRACT(<part> FROM expr [AT TIME ZONE tz])`. **`getDayOfWeek` needs adjustment**: Postgres/DuckDB emit `(EXTRACT(DOW FROM expr) + 6) % 7`; MySQL `(DAYOFWEEK(expr) + 5) % 7`; Spark `(dayofweek(expr) - 1)`; SQLite `CAST(strftime('%w', expr) AS INTEGER)`. CEL convention is 0=Monday..6=Sunday. |
+| `writeExtract(w, part, expr, tz)` | `EXTRACT(<part> FROM expr [AT TIME ZONE tz])`. **`tz` is null or the zone to read the field in; never ignore it**: MySQL has no `AT TIME ZONE` and emits `CONVERT_TZ(expr, '+00:00', tz)`, SQLite has no zone data and throws. **`getDayOfWeek` needs adjustment**: Postgres/DuckDB emit `(EXTRACT(DOW FROM expr) + 6) % 7`; MySQL `(DAYOFWEEK(expr) + 5) % 7`; Spark `(dayofweek(expr) - 1)`; SQLite `CAST(strftime('%w', expr) AS INTEGER)`. CEL convention is 0=Monday..6=Sunday. |
 | `writeTimestampArithmetic(w, op, ts, dur)` | `ts + dur` or `ts - dur`. |
 
 ## String Functions (4)

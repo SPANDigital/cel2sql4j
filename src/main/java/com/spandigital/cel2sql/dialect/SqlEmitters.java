@@ -122,6 +122,17 @@ public final class SqlEmitters {
     }
 
     /**
+     * Writes a boolean as its CEL name: {@code CASE WHEN expr THEN 'true' ELSE 'false' END}.
+     * For dialects with no boolean type, where casting a boolean to a string gives
+     * {@code '1'} or {@code '0'}.
+     */
+    public static void writeBoolNameCase(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("CASE WHEN ");
+        writeExpr.write();
+        w.append(" THEN 'true' ELSE 'false' END");
+    }
+
+    /**
      * Writes a standard {@code EXTRACT}, applying the PostgreSQL/DuckDB
      * day-of-week remapping {@code (EXTRACT(DOW FROM ...) + 6) % 7} when
      * {@code part} is {@code "DOW"}. Both engines share this exact convention.
