@@ -75,12 +75,18 @@ public interface Dialect {
 
     /**
      * Writes the conversion of a boolean expression to a string: CEL {@code string(bool)},
-     * which is {@code "true"} or {@code "false"}. The default is
+     * which is {@code "true"} or {@code "false"}, and NULL for a NULL boolean. The default is
      * {@code CAST(expr AS <string type>)}. A dialect whose booleans are the integers 1 and 0
      * overrides it, because the cast would give {@code '1'} or {@code '0'}; see
      * {@link SqlEmitters#writeBoolNameCase}.
+     *
+     * @param writeExpr    writes the boolean expression
+     * @param writeNotExpr writes its negation, {@code NOT expr}, with parentheses where the
+     *                     expression needs them; null when the expression is a boolean literal,
+     *                     which cannot be NULL
      */
-    default void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+    default void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr, SqlWriter writeNotExpr)
+            throws ConversionException {
         w.append("CAST(");
         writeExpr.write();
         w.append(" AS ");
@@ -151,9 +157,28 @@ public interface Dialect {
     }
 
     /**
-     * Writes a timestamp field extraction expression. {@code writeTZ} is null, or writes the
+     * Writes the extraction of one field of a timestamp. {@code writeTZ} is null, or writes the
      * time zone the field is to be read in; a dialect that cannot convert between time zones
      * throws rather than ignore it.
+     *
+     * <p>{@code part} is one of the names below, and the expression written must have exactly
+     * this value, whatever the database's own field of that name returns. A dialect that
+     * cannot express a part throws.</p>
+     * <ul>
+     *   <li>{@code YEAR}: the year</li>
+     *   <li>{@code MONTH}: 1 to 12</li>
+     *   <li>{@code DAY}: day of the month, 1 to 31</li>
+     *   <li>{@code DOY}: day of the year, 1 to 366</li>
+     *   <li>{@code DOW}: day of the week, 0 for Sunday to 6 for Saturday</li>
+     *   <li>{@code HOUR}, {@code MINUTE}: 0 to 23, 0 to 59</li>
+     *   <li>{@code SECOND}: 0 to 59, a whole number: a fraction of a second is dropped</li>
+     *   <li>{@code MILLISECOND}: the milliseconds within the second, 0 to 999</li>
+     * </ul>
+     *
+     * <p>The converter subtracts one from {@code MONTH}, {@code DAY} and {@code DOY} for the CEL
+     * accessors that count from zero ({@code getMonth}, {@code getDayOfMonth},
+     * {@code getDayOfYear}), and puts the whole accessor in parentheses when it is an operand of
+     * an arithmetic operator, so the expression written here need not be parenthesized.</p>
      */
     void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException;
 

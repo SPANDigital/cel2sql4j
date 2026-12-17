@@ -22,7 +22,6 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.DriverManager;
 import java.sql.SQLException;
-import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -122,11 +121,20 @@ class DialectSemanticsIntegrationTest {
         assertSameRows(engine, "string(true) == \"true\"", "true");
         assertSameRows(engine, "string(false) == \"false\"", "true");
         assertSameRows(engine, "string(adult) == \"true\"", "adult");
-        // Only where adult is not NULL: on MySQL and SQLite a NULL boolean becomes 'false',
-        // which the conformance suite records (casts/cast_string_bool_column in gaps.yaml).
-        assertSameRows(engine, "(adult == true || adult == false) && string(adult) == \"false\"", "!adult");
+        assertSameRows(engine, "string(adult) == \"false\"", "!adult");
         assertSameRows(engine, "string(age > 18) == \"true\"", "age > 18");
         assertThat(ids(engine, "string(adult) == \"1\" || string(adult) == \"0\"")).isEmpty();
+    }
+
+    /** The fixture has a row whose adult is NULL. Its string is NULL too, not "false". */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void stringOfANullBooleanIsNull(String engine) throws Exception {
+        Set<Long> known = ids(engine, "adult == true || adult == false");
+        assertThat(known).isNotEmpty().isNotEqualTo(everyone(engine));
+        assertThat(ids(engine, "string(adult) == \"true\" || string(adult) == \"false\"")).isEqualTo(known);
+        assertThat(ids(engine, "string(adult && active) == \"true\" || string(adult && active) == \"false\""))
+            .doesNotContainAnyElementsOf(ids(engine, "adult != true && adult != false && active"));
     }
 
     // ===== string length =====
@@ -160,7 +168,7 @@ class DialectSemanticsIntegrationTest {
     static Stream<Arguments> zonedAccessors() {
         return Stream.of("postgresql", "mysql", "duckdb").flatMap(engine ->
             Stream.of("getFullYear", "getMonth", "getDate", "getDayOfMonth", "getHours", "getMinutes", "getSeconds",
-                    "getDayOfWeek")
+                    "getMilliseconds", "getDayOfYear", "getDayOfWeek")
                 .map(accessor -> Arguments.of(engine, accessor)));
     }
 
@@ -196,8 +204,64 @@ class DialectSemanticsIntegrationTest {
             .isInstanceOf(ConversionException.class)
             .hasMessage("Unsupported operation");
         // Without a zone the accessor still runs.
-        if (!List.of("getMilliseconds").contains(accessor)) {
-            ids("sqlite", "created_at." + accessor + "() >= 0");
-        }
+        assertSameRows("sqlite", "created_at." + accessor + "() >= 0", "true");
+    }
+
+    // ===== timestamp accessors: the values of the CEL language definition =====
+
+    private static String all(String zone, int year, int month, int date, int dayOfMonth, int dayOfWeek, int dayOfYear,
+                              int hours, int minutes, int seconds, int milliseconds) {
+        String z = zone == null ? "" : "\"" + zone + "\"";
+        return "created_at.getFullYear(" + z + ") == " + year
+            + " && created_at.getMonth(" + z + ") == " + month
+            + " && created_at.getDate(" + z + ") == " + date
+            + " && created_at.getDayOfMonth(" + z + ") == " + dayOfMonth
+            + " && created_at.getDayOfWeek(" + z + ") == " + dayOfWeek
+            + " && created_at.getDayOfYear(" + z + ") == " + dayOfYear
+            + " && created_at.getHours(" + z + ") == " + hours
+            + " && created_at.getMinutes(" + z + ") == " + minutes
+            + " && created_at.getSeconds(" + z + ") == " + seconds
+            + " && created_at.getMilliseconds(" + z + ") == " + milliseconds;
+    }
+
+    /** Row 23 is Friday 8 March 2024, 15:25:07.123 UTC: the 68th day of a leap year. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void everyAccessorInUtc(String engine) throws Exception {
+        assertThat(ids(engine, all(null, 2024, 2, 8, 7, 5, 67, 15, 25, 7, 123))).containsExactly(23L);
+        // Row 25 is Saturday 31 December 2022, 20:00:00 UTC: the last day of the year.
+        assertThat(ids(engine, all(null, 2022, 11, 31, 30, 6, 364, 20, 0, 0, 0))).containsExactly(25L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "duckdb"})
+    void everyAccessorInAZone(String engine) throws Exception {
+        // In Tokyo row 23 is Saturday 9 March 2024, 00:25:07.123: the day, and the day of the
+        // week, of the month and of the year, have all moved on.
+        assertThat(ids(engine, all("Asia/Tokyo", 2024, 2, 9, 8, 6, 68, 0, 25, 7, 123))).containsExactly(23L);
+        // In Tokyo row 25 is Sunday 1 January 2023, 05:00:00: the year has changed, and every
+        // zero-based accessor is at zero.
+        assertThat(ids(engine, all("Asia/Tokyo", 2023, 0, 1, 0, 0, 0, 5, 0, 0, 0))).containsExactly(25L);
+    }
+
+    /** One fixture row has a fraction of a second; getSeconds drops it on every engine. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void secondsAreWholeAndMillisecondsAreTheFraction(String engine) throws Exception {
+        assertSameRows(engine, "created_at.getSeconds() >= 0 && created_at.getSeconds() <= 59", "true");
+        assertSameRows(engine, "created_at.getMilliseconds() >= 0 && created_at.getMilliseconds() <= 999", "true");
+        assertThat(ids(engine, "created_at.getMilliseconds() > 0")).containsExactly(23L);
+        assertThat(ids(engine, "created_at.getSeconds() == 7 && created_at.getMilliseconds() == 123")).containsExactly(23L);
+    }
+
+    /** An accessor inside arithmetic is parenthesized, so the arithmetic applies to its value. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void accessorsInArithmetic(String engine) throws Exception {
+        assertSameRows(engine, "created_at.getMonth() * 2 == 4", "created_at.getMonth() == 2");
+        assertSameRows(engine, "10 - created_at.getDayOfMonth() == 3", "created_at.getDayOfMonth() == 7");
+        assertSameRows(engine, "created_at.getDayOfWeek() * 3 == 15", "created_at.getDayOfWeek() == 5");
+        assertSameRows(engine, "created_at.getDayOfYear() * 2 == 134", "created_at.getDayOfYear() == 67");
+        assertSameRows(engine, "created_at.getMilliseconds() * 2 == 246", "created_at.getMilliseconds() == 123");
     }
 }

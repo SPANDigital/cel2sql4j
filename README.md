@@ -236,10 +236,32 @@ something else there:
 | CEL | Dialects | SQL | Why |
 |---|---|---|---|
 | `int(adult)` (a `bool`) | PostgreSQL | `CAST(adult AS INTEGER)` | PostgreSQL cannot cast boolean to `BIGINT` |
-| `string(adult)` (a `bool`) | MySQL, SQLite | `CASE WHEN adult THEN 'true' ELSE 'false' END` | They have no boolean type; a cast gives `'1'` or `'0'` |
+| `string(adult)` (a `bool`) | MySQL, SQLite | `CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END` | They have no boolean type; a cast gives `'1'` or `'0'`. NULL stays NULL. A literal, which cannot be NULL, is written `CASE WHEN TRUE THEN 'true' ELSE 'false' END` |
 | `size(name)` (a `string`) | MySQL | `CHAR_LENGTH(name)` | MySQL's `LENGTH` counts bytes; `size()` of a `bytes` value still uses `LENGTH` |
 | `created_at.getHours("Asia/Tokyo")` | MySQL | `EXTRACT(HOUR FROM CONVERT_TZ(created_at, '+00:00', 'Asia/Tokyo'))` | MySQL has no `AT TIME ZONE`. The timestamp is taken as UTC; a named zone needs the server's time zone tables |
 | `created_at.getHours("Asia/Tokyo")` | SQLite | `ConversionException` | SQLite has no time zone data. Every timestamp accessor is refused when given a zone |
+
+**Timestamp accessors** return what the CEL language definition says, whatever the database's
+own field of the same name returns:
+
+| Accessor | Result | PostgreSQL output |
+|---|---|---|
+| `getFullYear()` | the year | `EXTRACT(YEAR FROM created_at)` |
+| `getMonth()` | 0 to 11, 0 for January | `EXTRACT(MONTH FROM created_at) - 1` |
+| `getDate()` | day of the month, 1 to 31 | `EXTRACT(DAY FROM created_at)` |
+| `getDayOfMonth()` | day of the month, 0 to 30 | `EXTRACT(DAY FROM created_at) - 1` |
+| `getDayOfWeek()` | 0 to 6, 0 for Sunday | `EXTRACT(DOW FROM created_at)` |
+| `getDayOfYear()` | 0 to 365 | `EXTRACT(DOY FROM created_at) - 1` |
+| `getHours()`, `getMinutes()` | 0 to 23, 0 to 59 | `EXTRACT(HOUR FROM created_at)` |
+| `getSeconds()` | 0 to 59; a fraction of a second is dropped | `FLOOR(EXTRACT(SECOND FROM created_at))` |
+| `getMilliseconds()` | the milliseconds within the second, 0 to 999 | `FLOOR(EXTRACT(MILLISECONDS FROM created_at)) % 1000` |
+
+Other dialects use their own functions where `EXTRACT` has no such field or counts differently
+(`DAYOFWEEK(x) - 1`, `DAYOFYEAR(x) - 1` and `EXTRACT(MICROSECOND FROM x) DIV 1000` on MySQL, for
+example). Each accessor also takes a time zone name, `created_at.getMonth("Asia/Tokyo")`. An
+accessor used as an operand of an arithmetic operator is parenthesized:
+`created_at.getMonth() + 1` is `(EXTRACT(MONTH FROM created_at) - 1) + 1`. `getMilliseconds()` is
+refused on Spark, whose `EXTRACT` has no millisecond field.
 
 ### Resource Limits
 

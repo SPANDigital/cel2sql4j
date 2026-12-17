@@ -291,6 +291,11 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             w.append(") - 1)");
             return;
         }
+        if ("MILLISECOND".equals(part)) {
+            // Spark's EXTRACT has no millisecond field: its documented fields end at SECOND.
+            throw ConversionException.of("Unsupported operation",
+                    "getMilliseconds() is not supported in Spark");
+        }
         SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
     }
 

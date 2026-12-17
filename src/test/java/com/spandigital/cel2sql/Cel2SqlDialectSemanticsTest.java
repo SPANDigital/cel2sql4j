@@ -99,15 +99,25 @@ class Cel2SqlDialectSemanticsTest {
 
     static Stream<Arguments> boolToString() {
         return Stream.of(
-            // MySQL and SQLite have no boolean type: a cast would give '1' or '0'.
+            // MySQL and SQLite have no boolean type: a cast would give '1' or '0'. A literal
+            // cannot be NULL and takes the short form.
             c("string(true) == \"true\"", "MySQL", MYSQL, "CASE WHEN TRUE THEN 'true' ELSE 'false' END = 'true'"),
-            c("string(adult) == \"true\"", "MySQL", MYSQL, "CASE WHEN adult THEN 'true' ELSE 'false' END = 'true'"),
-            c("string(age > 18) == \"false\"", "MySQL", MYSQL, "CASE WHEN age > 18 THEN 'true' ELSE 'false' END = 'false'"),
-            c("string(adult || active) == \"true\"", "MySQL", MYSQL,
-                "CASE WHEN adult OR active THEN 'true' ELSE 'false' END = 'true'"),
+            c("string(false) == \"false\"", "MySQL", MYSQL, "CASE WHEN FALSE THEN 'true' ELSE 'false' END = 'false'"),
             c("string(true) == \"true\"", "SQLite", SQLITE, "CASE WHEN TRUE THEN 'true' ELSE 'false' END = 'true'"),
-            c("string(adult) == \"true\"", "SQLite", SQLITE, "CASE WHEN adult THEN 'true' ELSE 'false' END = 'true'"),
-            c("string(age > 18) == \"false\"", "SQLite", SQLITE, "CASE WHEN age > 18 THEN 'true' ELSE 'false' END = 'false'"),
+            // Anything else can be NULL, and NULL must stay NULL: there is no ELSE.
+            c("string(adult) == \"true\"", "MySQL", MYSQL,
+                "CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END = 'true'"),
+            c("string(adult) == \"false\"", "MySQL", MYSQL,
+                "CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END = 'false'"),
+            c("string(adult) == \"true\"", "SQLite", SQLITE,
+                "CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END = 'true'"),
+            // The negation is parenthesized where NOT would otherwise bind to part of it.
+            c("string(age > 18) == \"false\"", "MySQL", MYSQL,
+                "CASE WHEN age > 18 THEN 'true' WHEN NOT (age > 18) THEN 'false' END = 'false'"),
+            c("string(adult || active) == \"true\"", "MySQL", MYSQL,
+                "CASE WHEN adult OR active THEN 'true' WHEN NOT (adult OR active) THEN 'false' END = 'true'"),
+            c("string(age > 18) == \"false\"", "SQLite", SQLITE,
+                "CASE WHEN age > 18 THEN 'true' WHEN NOT (age > 18) THEN 'false' END = 'false'"),
             // Other source types are still cast.
             c("string(age) == \"1\"", "MySQL", MYSQL, "CAST(age AS CHAR) = '1'"),
             c("string(age) == \"1\"", "SQLite", SQLITE, "CAST(age AS TEXT) = '1'"),
@@ -165,15 +175,15 @@ class Cel2SqlDialectSemanticsTest {
     /** Every accessor that takes a zone, with the MySQL expression it reads the field with. */
     private static final List<String[]> ZONED_ACCESSORS = List.of(
         new String[] {"getFullYear", "EXTRACT(YEAR FROM %s)"},
-        new String[] {"getMonth", "EXTRACT(MONTH FROM %s)"},
+        new String[] {"getMonth", "EXTRACT(MONTH FROM %s) - 1"},
         new String[] {"getDate", "EXTRACT(DAY FROM %s)"},
-        new String[] {"getDayOfMonth", "EXTRACT(DAY FROM %s)"},
+        new String[] {"getDayOfMonth", "EXTRACT(DAY FROM %s) - 1"},
         new String[] {"getHours", "EXTRACT(HOUR FROM %s)"},
         new String[] {"getMinutes", "EXTRACT(MINUTE FROM %s)"},
         new String[] {"getSeconds", "EXTRACT(SECOND FROM %s)"},
-        new String[] {"getMilliseconds", "EXTRACT(MILLISECOND FROM %s)"},
-        new String[] {"getDayOfYear", "EXTRACT(DOY FROM %s)"},
-        new String[] {"getDayOfWeek", "(DAYOFWEEK(%s) + 5) %% 7"});
+        new String[] {"getMilliseconds", "EXTRACT(MICROSECOND FROM %s) DIV 1000"},
+        new String[] {"getDayOfYear", "DAYOFYEAR(%s) - 1"},
+        new String[] {"getDayOfWeek", "DAYOFWEEK(%s) - 1"});
 
     static Stream<Arguments> zonedAccessors() {
         return ZONED_ACCESSORS.stream().map(a -> Arguments.of(a[0], a[1]));
@@ -227,7 +237,7 @@ class Cel2SqlDialectSemanticsTest {
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "PostgreSQL", PG,
                 "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
             c("created_at.getDayOfWeek(\"Asia/Tokyo\") == 1", "PostgreSQL", PG,
-                "(EXTRACT(DOW FROM created_at AT TIME ZONE 'Asia/Tokyo') + 6) % 7 = 1"),
+                "EXTRACT(DOW FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "DuckDB", DUCKDB,
                 "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "BigQuery", BQ,

@@ -258,7 +258,8 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             }
             w.append(") - 1)");
         } else {
-            SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
+            // BigQuery names the day-of-year field DAYOFYEAR.
+            SqlEmitters.writeStandardExtract(w, "DOY".equals(part) ? "DAYOFYEAR" : part, writeExpr, writeTZ);
         }
     }
 

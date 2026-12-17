@@ -122,32 +122,28 @@ public final class SqlEmitters {
     }
 
     /**
-     * Writes a boolean as its CEL name: {@code CASE WHEN expr THEN 'true' ELSE 'false' END}.
-     * For dialects with no boolean type, where casting a boolean to a string gives
-     * {@code '1'} or {@code '0'}.
+     * Writes a boolean as its CEL name, for dialects with no boolean type, where casting a
+     * boolean to a string gives {@code '1'} or {@code '0'}.
+     *
+     * <p>The general form is
+     * {@code CASE WHEN expr THEN 'true' WHEN NOT expr THEN 'false' END}, which is NULL for a
+     * NULL boolean, as the cast is on a dialect that has a boolean type. When
+     * {@code writeNotExpr} is null the expression is a boolean literal, which cannot be NULL,
+     * and the shorter {@code CASE WHEN expr THEN 'true' ELSE 'false' END} is written.</p>
      */
-    public static void writeBoolNameCase(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+    public static void writeBoolNameCase(StringBuilder w, SqlWriter writeExpr, SqlWriter writeNotExpr)
+            throws ConversionException {
         w.append("CASE WHEN ");
         writeExpr.write();
-        w.append(" THEN 'true' ELSE 'false' END");
+        if (writeNotExpr == null) {
+            w.append(" THEN 'true' ELSE 'false' END");
+            return;
+        }
+        w.append(" THEN 'true' WHEN ");
+        writeNotExpr.write();
+        w.append(" THEN 'false' END");
     }
 
-    /**
-     * Writes a standard {@code EXTRACT}, applying the PostgreSQL/DuckDB
-     * day-of-week remapping {@code (EXTRACT(DOW FROM ...) + 6) % 7} when
-     * {@code part} is {@code "DOW"}. Both engines share this exact convention.
-     */
-    public static void writeExtractWithPostgresDow(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ)
-            throws ConversionException {
-        boolean isDOW = "DOW".equals(part);
-        if (isDOW) {
-            w.append('(');
-        }
-        writeStandardExtract(w, part, writeExpr, writeTZ);
-        if (isDOW) {
-            w.append(" + 6) % 7");
-        }
-    }
 
     /**
      * Writes PostgreSQL/DuckDB arrow-operator JSON field access:

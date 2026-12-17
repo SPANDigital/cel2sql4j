@@ -115,8 +115,9 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     /** MySQL has no boolean type: TRUE is 1, and {@code CAST(TRUE AS CHAR)} is {@code '1'}. */
     @Override
-    public void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        SqlEmitters.writeBoolNameCase(w, writeExpr);
+    public void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr, SqlWriter writeNotExpr)
+            throws ConversionException {
+        SqlEmitters.writeBoolNameCase(w, writeExpr, writeNotExpr);
     }
 
     /** MySQL's {@code LENGTH} counts bytes; {@code CHAR_LENGTH} counts characters. */
@@ -264,13 +265,25 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         // MySQL has no AT TIME ZONE. With a zone, the timestamp is converted first and the
         // field is read from the result.
         SqlWriter writeLocal = writeTZ == null ? writeExpr : () -> writeConvertTZ(w, writeExpr, writeTZ);
-        boolean isDOW = "DOW".equals(part);
-        if (isDOW) {
-            w.append("(DAYOFWEEK(");
-            writeLocal.write();
-            w.append(") + 5) % 7");
-        } else {
-            SqlEmitters.writeStandardExtract(w, part, writeLocal, null);
+        switch (part) {
+            // DAYOFWEEK is 1 for Sunday; CEL has 0 for Sunday.
+            case "DOW" -> {
+                w.append("DAYOFWEEK(");
+                writeLocal.write();
+                w.append(") - 1");
+            }
+            // EXTRACT has no day-of-year field on MySQL.
+            case "DOY" -> {
+                w.append("DAYOFYEAR(");
+                writeLocal.write();
+                w.append(')');
+            }
+            // EXTRACT has no millisecond field on MySQL; MICROSECOND is the fraction of the second.
+            case "MILLISECOND" -> {
+                SqlEmitters.writeStandardExtract(w, "MICROSECOND", writeLocal, null);
+                w.append(" DIV 1000");
+            }
+            default -> SqlEmitters.writeStandardExtract(w, part, writeLocal, null);
         }
     }
 
