@@ -16,7 +16,7 @@ A Java library that converts [CEL (Common Expression Language)](https://cel.dev/
 ## Features
 
 - **6 SQL dialects** &mdash; PostgreSQL, MySQL, SQLite, DuckDB, BigQuery, Apache Spark
-- **Parameterized queries** &mdash; safe placeholder-based output to prevent SQL injection
+- **Parameterized queries** &mdash; literal values become bound parameters instead of SQL text
 - **Index analysis** &mdash; dialect-specific index recommendations for your query patterns
 - **JSON/JSONB support** &mdash; field access, existence checks, array operations
 - **Array comprehensions** &mdash; `all`, `exists`, `exists_one`, `map`, `filter`
@@ -109,7 +109,7 @@ String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(new SparkDialect()));
 
 ### Parameterized Queries
 
-Literal values are replaced with placeholders and returned separately, keeping your queries safe from injection:
+Literal values (strings, numbers, bytes) are replaced with placeholders and returned separately, so they never become SQL text:
 
 ```java
 import com.spandigital.cel2sql.ConvertResult;
@@ -123,6 +123,16 @@ String sql = result.sql();
 List<Object> params = result.parameters();
 // ["alice", 21]
 ```
+
+Not everything is a bound parameter. Booleans and `null` are always inlined, and so are
+the string constants that the database needs as part of the statement: the regex pattern
+of `matches()`, the format string of `format()`, a constant `startsWith()` / `endsWith()`
+argument (written as a `LIKE` pattern) and JSON key names. All of these are written as
+string literals with the dialect's own escaping: quotes everywhere, and backslashes too on
+dialects where a backslash is an escape character inside a quoted string (MySQL, BigQuery,
+Spark). The escaping assumes each database's default settings: MySQL without the
+`NO_BACKSLASH_ESCAPES` SQL mode, Spark without `spark.sql.parser.escapedStringLiterals`,
+and PostgreSQL with `standard_conforming_strings = on`.
 
 ### Index Analysis
 
@@ -148,20 +158,67 @@ for (IndexRecommendation rec : result.recommendations()) {
 
 ### JSON/JSONB Field Schemas
 
-Define schemas to enable JSON field access and type-aware conversions:
+Define schemas to enable JSON field access and type-aware conversions. The schema map is keyed
+by table name; a CEL variable typed as a row of that table (`product`) reaches the column as
+`product.metadata`, and the keys after it are JSON:
 
 ```java
 import com.spandigital.cel2sql.schema.Schema;
 import com.spandigital.cel2sql.schema.FieldSchema;
 
-Schema schema = new Schema(Map.of(
-    "metadata", new FieldSchema("metadata", "jsonb", false, 0, null, true, true, null)
+Schema schema = new Schema(List.of(
+    new FieldSchema("metadata", "jsonb", false, 0, null, true, true, null),
+    new FieldSchema("tags", "jsonb", true, 1, null, true, true, "text")
 ));
 
 String sql = Cel2Sql.convert(ast, opts -> opts
     .withDialect(new PostgresDialect())
-    .withSchemas(Map.of("default", schema)));
+    .withSchemas(Map.of("product", schema)));
 ```
+
+| CEL | PostgreSQL | MySQL | DuckDB |
+|---|---|---|---|
+| `product.metadata.brand == "Acme"` | `product.metadata->>'brand' = 'Acme'` | `product.metadata->>'$.brand' = 'Acme'` | `product.metadata->>'brand' = 'Acme'` |
+| `product.metadata.specs.color == "red"` | `product.metadata->'specs'->>'color' = 'red'` | `product.metadata->>'$.specs.color' = 'red'` | `(product.metadata->'specs'->>'color') = 'red'` |
+| `has(product.metadata.brand)` | `product.metadata ? 'brand'` | `JSON_CONTAINS_PATH(product.metadata, 'one', '$.brand')` | `json_exists(product.metadata, '$.brand')` |
+| `"sale" in product.tags` | `'sale' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.tags)))` | `JSON_OVERLAPS(JSON_ARRAY('sale'), product.tags)` | `EXISTS (SELECT 1 FROM json_each(product.tags) WHERE json_extract_string(value, '$') = 'sale')` |
+
+Only the last step of a nested access is extracted as text; the steps before it stay JSON.
+
+On DuckDB before 2.0 the `->`/`->>` operators bind more loosely than an operator to their left:
+`x AND product.metadata->>'brand' = 'Acme'` is read with `x AND product.metadata` as the left
+operand of `->>`, and `'Acme' = product.metadata->>'brand'` as `('Acme' = product.metadata)->>'brand'`.
+So on DuckDB a JSON access that is an operand of a comparison is parenthesized, except as the left
+operand of a comparison that is the whole condition or a whole parenthesized group:
+
+| CEL | DuckDB |
+|---|---|
+| `product.metadata.brand == "Acme"` | `product.metadata->>'brand' = 'Acme'` |
+| `!(product.metadata.brand == "Acme")` | `NOT (product.metadata->>'brand' = 'Acme')` |
+| `"Acme" == product.metadata.brand` | `'Acme' = (product.metadata->>'brand')` |
+| `product.price > 1.5 && product.metadata.brand == "Acme"` | `product.price > 1.5 AND (product.metadata->>'brand') = 'Acme'` |
+| `product.metadata.brand == "Acme" \|\| product.attributes.size == "M"` | `(product.metadata->>'brand') = 'Acme' OR (product.attributes->>'size') = 'M'` |
+| `product.metadata.variants.exists(v, v.color == "red")` | `EXISTS (SELECT 1 FROM UNNEST(CAST(product.metadata->'variants' AS JSON[])) AS _t(v) WHERE v->>'color' = 'red')` |
+
+The `WHERE` of a comprehension's subquery is a whole condition in this sense.
+
+This applies to `=`, `!=`, `<`, `<=`, `>`, `>=` and `IS NULL`/`IS TRUE`. The element of `in`
+(`IN`, `= ANY`) and an operand of string concatenation are parenthesized wherever they are:
+`(page->>'title') = ANY(['home', 'test'])`, `'x' || (page->>'title')`. On PostgreSQL `->>` and
+`||` have the same precedence, so a JSON access that is the right operand of `||` is
+parenthesized there too. Other dialects read every form correctly and are unchanged.
+
+**Lists and numbers held in JSON.** A list inside a JSON column or variable, or a JSON column the
+schema marks as an array, is read as JSON and its elements as text: `doc.labels.exists(l, l == "x")`
+is `EXISTS (SELECT 1 FROM jsonb_array_elements_text(doc->'labels') AS l WHERE l = 'x')` on
+PostgreSQL, `UNNEST(CAST(doc->'labels' AS VARCHAR[])) AS _t(l)` on DuckDB,
+`UNNEST(JSON_VALUE_ARRAY(...))` on BigQuery and `EXPLODE(from_json(..., 'ARRAY<STRING>'))` on
+Spark; `size(doc.labels)` is `COALESCE(jsonb_array_length(doc->'labels'), 0)`. A JSON value whose
+CEL type is a number (a value of a `map<string,int>` variable) is converted wherever it is
+compared or used in arithmetic: `(m->>'k')::numeric`, `(m->>'$.k') + 0` (MySQL, SQLite, Spark),
+`(m->>'k')::DOUBLE` (DuckDB), `CAST(JSON_VALUE(m, '$.k') AS FLOAT64)` (BigQuery); as an operand of
+`*`, `/` or `%` it is parenthesized. `has()` of a nested key is true when the key holds JSON null
+(`jsonb_extract_path(...) IS NOT NULL` on PostgreSQL).
 
 ### Configuration Options
 
@@ -214,11 +271,65 @@ ConvertResult res = Cel2Sql.convertParameterized(ast, opts -> opts
 | String manipulation | `lowerAscii`, `upperAscii`, `trim`, `charAt`, `indexOf`, `lastIndexOf`, `substring`, `replace`, `reverse`, `split`, `join`, `format` |
 | Type conversion | `bool`, `bytes`, `double`, `int`, `string`, `duration`, `timestamp` |
 | Timestamp extraction | `getFullYear`, `getMonth`, `getDate`, `getDayOfMonth`, `getDayOfYear`, `getDayOfWeek`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds` |
-| Comprehensions | `all`, `exists`, `exists_one`, `map`, `filter` |
+| Comprehensions | `all`, `exists`, `exists_one`, `map`, `filter` (at most three nested; a fourth throws `ConversionException`) |
 
 > **Note on `format()`** &mdash; supported on PostgreSQL (via `FORMAT()`), BigQuery (via `FORMAT()`),
 > SQLite and DuckDB (via `printf()`). MySQL throws because it has no printf-style FORMAT.
 > Only `%s`, `%d`, `%f` specifiers are accepted; format strings are bounded to 1000 characters.
+
+Some conversions are not the plain SQL form on every dialect, because the plain form means
+something else there:
+
+| CEL | Dialects | SQL | Why |
+|---|---|---|---|
+| `int(adult)` (a `bool`) | PostgreSQL | `CAST(adult AS INTEGER)` | PostgreSQL cannot cast boolean to `BIGINT` |
+| `string(adult)` (a `bool`) | MySQL, SQLite | `CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END` | They have no boolean type; a cast gives `'1'` or `'0'`. NULL stays NULL. A literal, which cannot be NULL, is written `CASE WHEN TRUE THEN 'true' ELSE 'false' END` |
+| `size(name)` (a `string`) | MySQL | `CHAR_LENGTH(name)` | MySQL's `LENGTH` counts bytes; `size()` of a `bytes` value still uses `LENGTH` |
+| `size(data)` (a `bytes`) | DuckDB | `octet_length(data)` | DuckDB has no `LENGTH` for a `BLOB` |
+| `size(b"\xc3\xab")` | PostgreSQL, DuckDB | `LENGTH('\xc3ab'::bytea)`, `octet_length('\xC3\xAB'::BLOB)` | An untyped `'\x…'` is text there. A bytes literal is typed only where nothing else types it, the operand of `size()`; compared with a bytes value it stays untyped. With parameters it is a bound `byte[]` |
+| `created_at.getSeconds()` | Spark | `second(created_at)` | Spark's `EXTRACT(SECOND …)` keeps the fraction of a second |
+| `created_at.getHours("Asia/Tokyo")` | MySQL | `EXTRACT(HOUR FROM CONVERT_TZ(created_at, '+00:00', 'Asia/Tokyo'))` | MySQL has no `AT TIME ZONE`. The timestamp is taken as UTC; a named zone needs the server's time zone tables |
+| `created_at.getHours("Asia/Tokyo")` | SQLite | `ConversionException` | SQLite has no time zone data. Every timestamp accessor is refused when given a zone |
+| `tags + string_list` (lists) | MySQL | `JSON_MERGE_PRESERVE(tags, string_list)` | Lists are JSON arrays there, and `\|\|` is logical OR |
+| `name.matches("(?i)^alice$")` | MySQL, BigQuery | `REGEXP_LIKE(name, '^alice$', 'i')`, `REGEXP_CONTAINS(name, '(?i)^alice$')` | MySQL's `REGEXP` follows the column's collation, which may compare case-sensitively; `REGEXP_CONTAINS` has no match option and reads the flag in the pattern |
+| `name.matches(pattern)` (not a literal) | all with regex | `name ~ pattern`, `name REGEXP pattern`, `regexp_matches(name, pattern)`, `REGEXP_CONTAINS(name, pattern)`, `name RLIKE pattern` | The pattern is passed unchanged, with the operator each dialect uses for a literal pattern; it cannot be checked or translated |
+| `name.split(" ")` | MySQL, SQLite | `ConversionException` | Neither has a function that splits a string into an array |
+| `tags + string_list` (lists) | SQLite | `ConversionException` | A list is JSON text there and SQLite has no function that joins two JSON arrays; `\|\|` would join the text, `[1][2,3]` |
+| `name.reverse()`, `name.lastIndexOf(s)` | SQLite | `ConversionException` | SQLite has no `REVERSE` |
+| `name.lastIndexOf("o", 3)` | all but SQLite | `CASE WHEN LENGTH(name) > 3 AND POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 3 + LENGTH('o')))) > 0 THEN LENGTH(SUBSTRING(…)) - POSITION(…) - LENGTH('o') + 1 ELSE -1 END` | The last match that starts at or before the offset, so the prefix searched runs on past it by the length of the substring; an offset at or past the end gives -1, as in CEL |
+| `name.lastIndexOf("o", -1)` | all | `ConversionException` (invalid arguments) | A negative offset is an error in CEL. Up to 0.6.0 it converted, to SQL that selected rows |
+| `name.indexOf("o", 3)` | all | `CASE WHEN POSITION('o' IN SUBSTRING(name, 4)) > 0 THEN POSITION('o' IN SUBSTRING(name, 4)) + 3 - 1 ELSE -1 END` | The first match that starts at or after the offset. A literal offset is folded into the position; any other is `offset + 1` (PostgreSQL: `CAST(offset AS INTEGER) + 1`). An offset at or past the end gives -1 |
+| `name.indexOf("o", -1)` | all | `ConversionException` (invalid arguments) | A negative offset is an error in CEL. Up to 0.7.0 it converted, to SQL that selected rows |
+| `name.substring(size(name) - 2, size(name))` | all | `SUBSTRING(name, LENGTH(name) - 2 + 1, LENGTH(name) - (LENGTH(name) - 2))` (PostgreSQL: each bound `CAST(… AS INTEGER)`) | A start that is not a literal is subtracted whole in the length |
+| `name.indexOf("o")` | SQLite, BigQuery | `INSTR(name, 'o')`, `STRPOS(name, 'o')` inside the `CASE` | Neither has `POSITION(… IN …)` |
+| `name.startsWith(p)` (not a literal) | all | `name LIKE REPLACE(REPLACE(REPLACE(p, '\', '\\'), '%', '\%'), '_', '\_') \|\| '%' ESCAPE …` (`CONCAT(…, '%')` on MySQL) | The prefix's `LIKE` metacharacters are escaped at run time; `POSITION` does not exist on SQLite |
+| `xs.exists(x, …)` | MySQL, SQLite | `JSON_TABLE(xs, '$[*]' COLUMNS(value TEXT PATH '$')) AS x … x.value`, `json_each(xs) AS x … x.value` | The source names the row; the element is its `value` column. On MySQL a `map()` or `filter()` that is the range of another comprehension is a derived table, `(SELECT … AS value FROM … ) AS y`, because `JSON_TABLE` cannot take a subquery that refers to the outer row |
+| `product.items.exists(i, has(i.sku.code))` (a JSON array of objects) | all | `jsonb_array_elements(product.items) AS i … jsonb_extract_path(i, 'sku', 'code') IS NOT NULL` (PostgreSQL), `COLUMNS(value JSON PATH '$')` (MySQL), `UNNEST(CAST(… AS JSON[])) AS _t(i)` (DuckDB) | When a comprehension over a list held in JSON reads a field of its element, the elements are JSON values, and a field of one is read as from a JSON column; otherwise they are text |
+| `product.metadata.labels.exists(l, …)` (`dyn` in a JSON column) | all | `jsonb_array_elements_text(product.metadata->'labels') AS l` | A list reached through a JSON column is read as JSON, as a list-typed one is. On PostgreSQL the `json_`/`jsonb_` functions follow the column, and `has()` of a path in a `json` column is `x->'a'->'b' IS NOT NULL` |
+
+**Timestamp accessors** return what the CEL language definition says, whatever the database's
+own field of the same name returns:
+
+| Accessor | Result | PostgreSQL output |
+|---|---|---|
+| `getFullYear()` | the year | `EXTRACT(YEAR FROM created_at)` |
+| `getMonth()` | 0 to 11, 0 for January | `EXTRACT(MONTH FROM created_at) - 1` |
+| `getDate()` | day of the month, 1 to 31 | `EXTRACT(DAY FROM created_at)` |
+| `getDayOfMonth()` | day of the month, 0 to 30 | `EXTRACT(DAY FROM created_at) - 1` |
+| `getDayOfWeek()` | 0 to 6, 0 for Sunday | `EXTRACT(DOW FROM created_at)` |
+| `getDayOfYear()` | 0 to 365 | `EXTRACT(DOY FROM created_at) - 1` |
+| `getHours()`, `getMinutes()` | 0 to 23, 0 to 59 | `EXTRACT(HOUR FROM created_at)` |
+| `getSeconds()` | 0 to 59; a fraction of a second is dropped | `FLOOR(EXTRACT(SECOND FROM created_at))` |
+| `getMilliseconds()` | the milliseconds within the second, 0 to 999 | `FLOOR(EXTRACT(MILLISECONDS FROM created_at)) % 1000` |
+
+Other dialects use their own functions where `EXTRACT` has no such field or counts differently
+(`DAYOFWEEK(x) - 1`, `DAYOFYEAR(x) - 1` and `EXTRACT(MICROSECOND FROM x) DIV 1000` on MySQL, for
+example). Each accessor also takes a time zone name, `created_at.getMonth("Asia/Tokyo")`. An
+accessor whose SQL is more than one term is parenthesized as an operand of an arithmetic
+operator or of unary minus: `created_at.getMonth() + 1` is `(EXTRACT(MONTH FROM created_at) - 1) + 1`.
+One of a single term is not (`EXTRACT(DOW FROM created_at) * 2`), nor is one already in
+parentheses (`(EXTRACT(DAYOFWEEK FROM created_at) - 1) * 2` on BigQuery). `getMilliseconds()` is
+refused on Spark, whose `EXTRACT` has no millisecond field.
 
 ### Resource Limits
 
@@ -238,7 +349,7 @@ cel2sql4j enforces several caps to keep generated SQL safe and bounded:
 | **PostgreSQL** | `$1, $2` | `~` / `~*` (POSIX) | `ANY()`, `UNNEST()` | `->`, `->>`, `jsonb_` | BTREE, GIN |
 | **MySQL** | `?, ?` | `REGEXP` (ICU) | JSON functions | `->`, `->>`, `JSON_` | BTREE, FULLTEXT |
 | **SQLite** | `?, ?` | Not supported | JSON functions | `->`, `->>`, `json_` | BTREE |
-| **DuckDB** | `$1, $2` | `~` / `~*` (RE2) | `ANY()`, `UNNEST()` | `->`, `->>`, `json_` | ART |
+| **DuckDB** | `$1, $2` | `regexp_matches()` (RE2) | `ANY()`, `UNNEST()` | `->`, `->>`, `json_` | ART |
 | **BigQuery** | `@p1, @p2` | `REGEXP_CONTAINS` | `UNNEST()`, arrays | `JSON_VALUE`, `JSON_QUERY` | CLUSTERING, SEARCH_INDEX |
 | **Apache Spark** | `?, ?` | `RLIKE` (Java regex) | `array()`, `array_contains` | `get_json_object`, `from_json` | storage-specific (none emitted) |
 
@@ -276,6 +387,32 @@ cd cel2sql4j
 ```
 
 **Requirements:** Java 17 or later.
+
+## Conformance suite
+
+cel2sql4j is tested against [cel2sql-conformance](https://github.com/SPANDigital/cel2sql-conformance),
+the test cases it shares with the Go original and the .NET and Python ports. Each case is a CEL
+expression, the SQL it must become on each dialect, and the rows that SQL must select on a real
+database. The suite's `SPEC.md` defines the format and what a runner must do.
+
+| Path | Contents |
+|---|---|
+| `conformance/cases/`, `environments.yaml`, `fixtures/` | A verbatim copy of the suite. Never edited here. |
+| `conformance/VERSION` | The suite tag or commit that copy was taken from. |
+| `conformance/gaps.yaml` | The cases cel2sql4j is known to fail, each with the reason. |
+| `scripts/sync-conformance.sh [ref]` | Replaces the copy with the suite at `ref` (default: the ref in `VERSION`). |
+
+```bash
+./gradlew test --tests "*ConformanceTest*"                 # SQL text, parameters and errors, all dialects
+./gradlew integrationTest --tests "*ConformanceRows*"      # the same, plus rows, on PostgreSQL, MySQL, SQLite and DuckDB
+```
+
+Both are part of `./gradlew build` and `./gradlew integrationTest`, and both print a summary per
+dialect. A case that fails without being listed in `gaps.yaml` fails the build, and so does a
+listed case that passes: to close a gap, fix the library and remove its entry in the same change.
+Listed cases are reported as skipped tests with the reason, never as passes. OpenSearch, which
+cel2sql4j does not implement, and cases that need the SQL date and time types of the Go library
+are skipped and are not gaps.
 
 ## Origin
 

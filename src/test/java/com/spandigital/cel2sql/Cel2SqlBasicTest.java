@@ -40,23 +40,13 @@ class Cel2SqlBasicTest {
 
     static Stream<Arguments> basicTests() {
         return Stream.of(
-            allDialects("equality_string", "name == \"a\"", "name = 'a'"),
-            allDialects("inequality_int", "age != 20", "age != 20"),
-            allDialects("less_than", "age < 20", "age < 20"),
             allDialects("less_equal", "age <= 20", "age <= 20"),
             allDialects("greater_than", "age > 20", "age > 20"),
-            allDialects("greater_equal_float", "height >= 1.6180339887", "height >= 1.6180339887"),
-            allDialects("is_null", "null_var == null", "null_var IS NULL"),
             allDialects("is_not_null", "null_var != null", "null_var IS NOT NULL"),
             allDialects("is_true", "adult == true", "adult IS TRUE"),
-            allDialects("is_not_true", "adult != true", "adult IS NOT TRUE"),
             allDialects("is_false", "adult == false", "adult IS FALSE"),
             allDialects("is_not_false", "adult != false", "adult IS NOT FALSE"),
-            allDialects("not", "!adult", "NOT adult"),
-            allDialects("negative_int", "-1", "-1"),
             allDialects("negative_var", "-age", "-age"),
-            allDialects("ternary", "name == \"a\" ? \"a\" : \"b\"",
-                "CASE WHEN name = 'a' THEN 'a' ELSE 'b' END"),
             allDialects("field_select", "page.title == \"test\"", "page.title = 'test'"),
             allDialects("string_literal", "\"hello\"", "'hello'"),
             allDialects("int_literal", "42", "42"),

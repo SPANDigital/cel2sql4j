@@ -3,6 +3,7 @@ package com.spandigital.cel2sql.dialect;
 import com.spandigital.cel2sql.error.ConversionException;
 
 import java.util.List;
+import java.util.function.BiConsumer;
 import java.util.function.UnaryOperator;
 
 /**
@@ -86,16 +87,22 @@ public final class SqlEmitters {
     }
 
     /**
-     * Writes an infix regex match: {@code target <op> 'pattern'} with the
-     * pattern's single quotes doubled for SQL-string escaping. Used by dialects
-     * whose regex operator is a binary infix token ({@code ~}/{@code ~*},
+     * Writes an infix regex match: {@code target <op> 'pattern'}. Used by
+     * dialects whose regex operator is a binary infix token ({@code ~}/{@code ~*},
      * {@code REGEXP}, {@code RLIKE}).
+     *
+     * <p>The pattern is always inlined, in parameterized mode too, so it is
+     * written through {@code writeLiteral}, the dialect's own
+     * {@link Dialect#writeStringLiteral string-literal writer}. The rules for
+     * quotes and backslashes inside a literal differ between databases, and a
+     * regex pattern is full of backslashes.</p>
      */
-    public static void writeInfixRegex(StringBuilder w, SqlWriter writeTarget, String op, String pattern)
+    public static void writeInfixRegex(StringBuilder w, SqlWriter writeTarget, String op, String pattern,
+                                       BiConsumer<StringBuilder, String> writeLiteral)
             throws ConversionException {
         writeTarget.write();
         w.append(op);
-        w.append('\'').append(pattern.replace("'", "''")).append('\'');
+        writeLiteral.accept(w, pattern);
     }
 
     /**
@@ -115,21 +122,28 @@ public final class SqlEmitters {
     }
 
     /**
-     * Writes a standard {@code EXTRACT}, applying the PostgreSQL/DuckDB
-     * day-of-week remapping {@code (EXTRACT(DOW FROM ...) + 6) % 7} when
-     * {@code part} is {@code "DOW"}. Both engines share this exact convention.
+     * Writes a boolean as its CEL name, for dialects with no boolean type, where casting a
+     * boolean to a string gives {@code '1'} or {@code '0'}.
+     *
+     * <p>The general form is
+     * {@code CASE WHEN expr THEN 'true' WHEN NOT expr THEN 'false' END}, which is NULL for a
+     * NULL boolean, as the cast is on a dialect that has a boolean type. When
+     * {@code writeNotExpr} is null the expression is a boolean literal, which cannot be NULL,
+     * and the shorter {@code CASE WHEN expr THEN 'true' ELSE 'false' END} is written.</p>
      */
-    public static void writeExtractWithPostgresDow(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ)
+    public static void writeBoolNameCase(StringBuilder w, SqlWriter writeExpr, SqlWriter writeNotExpr)
             throws ConversionException {
-        boolean isDOW = "DOW".equals(part);
-        if (isDOW) {
-            w.append('(');
+        w.append("CASE WHEN ");
+        writeExpr.write();
+        if (writeNotExpr == null) {
+            w.append(" THEN 'true' ELSE 'false' END");
+            return;
         }
-        writeStandardExtract(w, part, writeExpr, writeTZ);
-        if (isDOW) {
-            w.append(" + 6) % 7");
-        }
+        w.append(" THEN 'true' WHEN ");
+        writeNotExpr.write();
+        w.append(" THEN 'false' END");
     }
+
 
     /**
      * Writes PostgreSQL/DuckDB arrow-operator JSON field access:

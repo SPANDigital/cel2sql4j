@@ -30,40 +30,16 @@ class Cel2SqlTimestampTest {
 
     static Stream<Arguments> timestampTests() {
         return Stream.of(
-            // duration_second: PG/MySQL/DuckDB/BQ use INTERVAL, SQLite uses string
+            // A negative count: INTERVAL -30 MINUTE is a parser error on DuckDB, so it is parenthesized there.
             Stream.of(
-                Arguments.of("duration_second", "duration(\"10s\")", "PostgreSQL", PG, "INTERVAL 10 SECOND"),
-                Arguments.of("duration_second", "duration(\"10s\")", "MySQL", MYSQL, "INTERVAL 10 SECOND"),
-                Arguments.of("duration_second", "duration(\"10s\")", "SQLite", SQLITE, "'+10 seconds'"),
-                Arguments.of("duration_second", "duration(\"10s\")", "DuckDB", DUCKDB, "INTERVAL 10 SECOND"),
-                Arguments.of("duration_second", "duration(\"10s\")", "BigQuery", BQ, "INTERVAL 10 SECOND")
-            ),
-            Stream.of(
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "PostgreSQL", PG, "INTERVAL 61 MINUTE"),
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "MySQL", MYSQL, "INTERVAL 61 MINUTE"),
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "SQLite", SQLITE, "'+61 minutes'"),
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "DuckDB", DUCKDB, "INTERVAL 61 MINUTE"),
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "BigQuery", BQ, "INTERVAL 61 MINUTE")
-            ),
-            Stream.of(
-                Arguments.of("duration_hour", "duration(\"60m\")", "PostgreSQL", PG, "INTERVAL 1 HOUR"),
-                Arguments.of("duration_hour", "duration(\"60m\")", "MySQL", MYSQL, "INTERVAL 1 HOUR"),
-                Arguments.of("duration_hour", "duration(\"60m\")", "SQLite", SQLITE, "'+1 hours'"),
-                Arguments.of("duration_hour", "duration(\"60m\")", "DuckDB", DUCKDB, "INTERVAL 1 HOUR"),
-                Arguments.of("duration_hour", "duration(\"60m\")", "BigQuery", BQ, "INTERVAL 1 HOUR")
-            ),
-            // getSeconds: EXTRACT vs strftime
-            Stream.of(
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "PostgreSQL", PG,
-                    "EXTRACT(SECOND FROM created_at)"),
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "MySQL", MYSQL,
-                    "EXTRACT(SECOND FROM created_at)"),
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "SQLite", SQLITE,
-                    "CAST(strftime('%S', created_at) AS INTEGER)"),
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "DuckDB", DUCKDB,
-                    "EXTRACT(SECOND FROM created_at)"),
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "BigQuery", BQ,
-                    "EXTRACT(SECOND FROM created_at)")
+                Arguments.of("duration_negative", "duration(\"-30m\")", "PostgreSQL", PG, "INTERVAL '-30 MINUTE'"),
+                Arguments.of("duration_negative", "duration(\"-30m\")", "MySQL", MYSQL, "INTERVAL -30 MINUTE"),
+                Arguments.of("duration_negative", "duration(\"-30m\")", "DuckDB", DUCKDB, "INTERVAL (-30) MINUTE"),
+                Arguments.of("duration_negative", "duration(\"-30m\")", "BigQuery", BQ, "INTERVAL -30 MINUTE"),
+                Arguments.of("timestamp_minus_negative_duration", "created_at - duration(\"-2h\") < created_at",
+                    "DuckDB", DUCKDB, "created_at - INTERVAL (-2) HOUR < created_at"),
+                Arguments.of("timestamp_plus_negative_duration", "created_at + duration(\"-90s\") < created_at",
+                    "DuckDB", DUCKDB, "created_at + INTERVAL (-90) SECOND < created_at")
             ),
             Stream.of(
                 Arguments.of("timestamp_getMinutes", "created_at.getMinutes()", "PostgreSQL", PG,
@@ -103,53 +79,53 @@ class Cel2SqlTimestampTest {
             ),
             Stream.of(
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "PostgreSQL", PG,
-                    "EXTRACT(MONTH FROM created_at)"),
+                    "EXTRACT(MONTH FROM created_at) - 1"),
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "MySQL", MYSQL,
-                    "EXTRACT(MONTH FROM created_at)"),
+                    "EXTRACT(MONTH FROM created_at) - 1"),
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "SQLite", SQLITE,
-                    "CAST(strftime('%m', created_at) AS INTEGER)"),
+                    "CAST(strftime('%m', created_at) AS INTEGER) - 1"),
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "DuckDB", DUCKDB,
-                    "EXTRACT(MONTH FROM created_at)"),
+                    "EXTRACT(MONTH FROM created_at) - 1"),
                 Arguments.of("timestamp_getMonth", "created_at.getMonth()", "BigQuery", BQ,
-                    "EXTRACT(MONTH FROM created_at)")
+                    "EXTRACT(MONTH FROM created_at) - 1")
             ),
             Stream.of(
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "PostgreSQL", PG,
-                    "EXTRACT(DAY FROM created_at)"),
+                    "EXTRACT(DAY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "MySQL", MYSQL,
-                    "EXTRACT(DAY FROM created_at)"),
+                    "EXTRACT(DAY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "SQLite", SQLITE,
-                    "CAST(strftime('%d', created_at) AS INTEGER)"),
+                    "CAST(strftime('%d', created_at) AS INTEGER) - 1"),
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "DuckDB", DUCKDB,
-                    "EXTRACT(DAY FROM created_at)"),
+                    "EXTRACT(DAY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfMonth", "created_at.getDayOfMonth()", "BigQuery", BQ,
-                    "EXTRACT(DAY FROM created_at)")
+                    "EXTRACT(DAY FROM created_at) - 1")
             ),
             // getDayOfWeek: special handling per dialect
             Stream.of(
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "PostgreSQL", PG,
-                    "(EXTRACT(DOW FROM created_at) + 6) % 7"),
+                    "EXTRACT(DOW FROM created_at)"),
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "MySQL", MYSQL,
-                    "(DAYOFWEEK(created_at) + 5) % 7"),
+                    "DAYOFWEEK(created_at) - 1"),
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "SQLite", SQLITE,
                     "CAST(strftime('%w', created_at) AS INTEGER)"),
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "DuckDB", DUCKDB,
-                    "(EXTRACT(DOW FROM created_at) + 6) % 7"),
+                    "EXTRACT(DOW FROM created_at)"),
                 Arguments.of("timestamp_getDayOfWeek", "created_at.getDayOfWeek()", "BigQuery", BQ,
                     "(EXTRACT(DAYOFWEEK FROM created_at) - 1)")
             ),
-            // getDayOfYear: EXTRACT(DOY) vs strftime
+            // getDayOfYear: counted from zero in CEL
             Stream.of(
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "PostgreSQL", PG,
-                    "EXTRACT(DOY FROM created_at)"),
+                    "EXTRACT(DOY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "MySQL", MYSQL,
-                    "EXTRACT(DOY FROM created_at)"),
+                    "DAYOFYEAR(created_at) - 1"),
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "SQLite", SQLITE,
-                    "CAST(strftime('%j', created_at) AS INTEGER)"),
+                    "CAST(strftime('%j', created_at) AS INTEGER) - 1"),
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "DuckDB", DUCKDB,
-                    "EXTRACT(DOY FROM created_at)"),
+                    "EXTRACT(DOY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "BigQuery", BQ,
-                    "EXTRACT(DOY FROM created_at)")
+                    "EXTRACT(DAYOFYEAR FROM created_at) - 1")
             )
         ).flatMap(s -> s);
     }

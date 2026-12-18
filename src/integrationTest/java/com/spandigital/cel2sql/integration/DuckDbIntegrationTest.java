@@ -18,6 +18,9 @@ class DuckDbIntegrationTest extends AbstractDialectIntegrationTest {
     static void setUp() throws SQLException {
         connection = DriverManager.getConnection("jdbc:duckdb:");
         try (var stmt = connection.createStatement()) {
+            // created_at is compared with TIMESTAMPTZ values, which DuckDB reads in the
+            // session time zone. Pin it so results do not depend on the machine's zone.
+            stmt.execute("SET TimeZone = 'UTC'");
             stmt.execute("""
                 CREATE TABLE test_data (
                     id INTEGER PRIMARY KEY,
