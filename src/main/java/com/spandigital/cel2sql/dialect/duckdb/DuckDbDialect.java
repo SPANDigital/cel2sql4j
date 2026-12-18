@@ -98,6 +98,16 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
     }
 
     @Override
+    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        w.append("regexp_matches(");
+        writeTarget.write();
+        w.append(", ");
+        writePattern.write();
+        w.append(')');
+    }
+
+    @Override
     public void writeLikeEscape(StringBuilder w) {
         w.append(" ESCAPE '\\'");
     }
@@ -202,6 +212,25 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
             w.append(')');
         } else {
             Dialect.super.writeJSONPathAccess(w, writeBase, path, isFinal);
+        }
+    }
+
+    /**
+     * A single-step access is parenthesized too: before 2.0, {@code ->} and {@code ->>} bind
+     * more loosely than an operator to their left, so DuckDB 1.x reads
+     * {@code age > 30 AND page->>'title' = 'test'} with {@code age > 30 AND page} as the left
+     * operand of {@code ->>}, and {@code 'test' = page->>'title'} as
+     * {@code ('test' = page)->>'title'}. A chain of two or more steps is parenthesized already.
+     */
+    @Override
+    public void writeJSONComparisonOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.size() == 1) {
+            w.append('(');
+            writeJSONPathAccess(w, writeBase, path, isFinal);
+            w.append(')');
+        } else {
+            writeJSONPathAccess(w, writeBase, path, isFinal);
         }
     }
 

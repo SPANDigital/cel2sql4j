@@ -99,6 +99,14 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     }
 
     @Override
+    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" RLIKE ");
+        writePattern.write();
+    }
+
+    @Override
     public void writeLikeEscape(StringBuilder w) {
         w.append(" ESCAPE '\\\\'");
     }

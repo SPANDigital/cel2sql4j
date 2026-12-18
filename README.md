@@ -185,10 +185,22 @@ String sql = Cel2Sql.convert(ast, opts -> opts
 
 Only the last step of a nested access is extracted as text; the steps before it stay JSON.
 
-On DuckDB before 2.0 the `->`/`->>` operators bind more loosely than `AND`, `OR` and the
-comparison operators to their left, so a JSON access that is not the first operand of a
-condition (`x AND product.metadata->>'brand' = 'Acme'`) is read wrongly there. Put such access
-first, or check the SQL on your DuckDB version.
+On DuckDB before 2.0 the `->`/`->>` operators bind more loosely than an operator to their left:
+`x AND product.metadata->>'brand' = 'Acme'` is read with `x AND product.metadata` as the left
+operand of `->>`, and `'Acme' = product.metadata->>'brand'` as `('Acme' = product.metadata)->>'brand'`.
+So on DuckDB a JSON access that is an operand of a comparison is parenthesized, except as the left
+operand of a comparison that is the whole condition or a whole parenthesized group:
+
+| CEL | DuckDB |
+|---|---|
+| `product.metadata.brand == "Acme"` | `product.metadata->>'brand' = 'Acme'` |
+| `!(product.metadata.brand == "Acme")` | `NOT (product.metadata->>'brand' = 'Acme')` |
+| `"Acme" == product.metadata.brand` | `'Acme' = (product.metadata->>'brand')` |
+| `product.price > 1.5 && product.metadata.brand == "Acme"` | `product.price > 1.5 AND (product.metadata->>'brand') = 'Acme'` |
+| `product.metadata.brand == "Acme" \|\| product.attributes.size == "M"` | `(product.metadata->>'brand') = 'Acme' OR (product.attributes->>'size') = 'M'` |
+
+This applies to `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS NULL`/`IS TRUE`, `IN` and `= ANY`. Other
+dialects read every form correctly and are unchanged.
 
 ### Configuration Options
 
@@ -260,6 +272,10 @@ something else there:
 | `created_at.getSeconds()` | Spark | `second(created_at)` | Spark's `EXTRACT(SECOND …)` keeps the fraction of a second |
 | `created_at.getHours("Asia/Tokyo")` | MySQL | `EXTRACT(HOUR FROM CONVERT_TZ(created_at, '+00:00', 'Asia/Tokyo'))` | MySQL has no `AT TIME ZONE`. The timestamp is taken as UTC; a named zone needs the server's time zone tables |
 | `created_at.getHours("Asia/Tokyo")` | SQLite | `ConversionException` | SQLite has no time zone data. Every timestamp accessor is refused when given a zone |
+| `tags + string_list` (lists) | MySQL | `JSON_MERGE_PRESERVE(tags, string_list)` | Lists are JSON arrays there, and `\|\|` is logical OR |
+| `name.matches("(?i)^alice$")` | MySQL, BigQuery | `REGEXP_LIKE(name, '^alice$', 'i')`, `REGEXP_CONTAINS(name, '(?i)^alice$')` | MySQL's `REGEXP` follows the column's collation, which may compare case-sensitively; `REGEXP_CONTAINS` has no match option and reads the flag in the pattern |
+| `name.matches(pattern)` (not a literal) | all with regex | `name ~ pattern`, `name REGEXP pattern`, `regexp_matches(name, pattern)`, `REGEXP_CONTAINS(name, pattern)`, `name RLIKE pattern` | The pattern is passed unchanged, with the operator each dialect uses for a literal pattern; it cannot be checked or translated |
+| `name.split(" ")` | MySQL, SQLite | `ConversionException` | Neither has a function that splits a string into an array |
 
 **Timestamp accessors** return what the CEL language definition says, whatever the database's
 own field of the same name returns:

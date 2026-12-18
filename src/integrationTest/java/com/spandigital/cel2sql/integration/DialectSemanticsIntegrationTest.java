@@ -36,7 +36,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Runs, on real databases, the conversions whose SQL differs by dialect because the plain form
  * means something else there: booleans cast to int and to string, the length of a string in
  * characters, timestamp accessors that take a time zone, regular expressions, negative
- * intervals, and access into the JSON columns of a row-typed variable.
+ * intervals, list concatenation, split(), JSON access after an operator, and access into the JSON
+ * columns of a row-typed variable.
  *
  * <p>The table is the conformance suite's {@code people} fixture. Most checks compare two
  * conditions that CEL defines to select the same rows, so they do not depend on its contents.</p>
@@ -58,12 +59,14 @@ class DialectSemanticsIntegrationTest {
 
     private static ConformanceEngines engines;
     private static Environments.Built env;
+    private static Environments.Built extEnv;
     private static Environments.Built productEnv;
 
     @BeforeAll
     static void setUp() throws Exception {
         Suite suite = Suite.load(Suite.defaultDir());
         env = Environments.build("default", suite.environments().get("default"), false);
+        extEnv = Environments.build("default", suite.environments().get("default"), true);
         productEnv = Environments.build("product", suite.environments().get("product"), false);
         engines = new ConformanceEngines(suite);
         engines.add("postgresql", DriverManager.getConnection(
@@ -385,11 +388,82 @@ class DialectSemanticsIntegrationTest {
         assertSameRows(engine, "matches(name, \"^[0-9]+$\")", "name.matches(\"^[0-9]+$\")");
     }
 
-    /** (?i): DuckDB before 2.0 has no ~* operator. */
+    /**
+     * (?i): DuckDB before 2.0 has no ~* operator, and on MySQL REGEXP follows the column's
+     * collation, which compares case-sensitively in the fixture, so the flag must be kept.
+     */
     @ParameterizedTest
-    @ValueSource(strings = {"postgresql", "duckdb"})
+    @ValueSource(strings = {"postgresql", "mysql", "duckdb"})
     void caseInsensitiveMatch(String engine) throws Exception {
         assertSameRows(engine, "name.matches(\"(?i)A\")", "name.matches(\"a\") || name.matches(\"A\")");
+        assertThat(ids(engine, "name.matches(\"(?i)^alice$\")")).containsExactly(1L);
+        assertThat(ids(engine, "name.matches(\"^alice$\")")).isEmpty();
+    }
+
+    /**
+     * A pattern that is a column is passed to the engine with the dialect's own operator:
+     * name ~ pattern is a syntax error on MySQL and must match the whole string on DuckDB before 2.0.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "duckdb"})
+    void patternFromAColumn(String engine) throws Exception {
+        assertThat(ids(engine, "name.matches(pattern)")).containsExactly(1L, 3L);
+        assertSameRows(engine, "matches(name, pattern)", "name.matches(pattern)");
+    }
+
+    // ===== list concatenation =====
+
+    /** On MySQL || is logical OR; the JSON arrays are joined with JSON_MERGE_PRESERVE. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "duckdb"})
+    void listConcatenation(String engine) throws Exception {
+        assertSameRows(engine, "age in [17] + [45]", "age == 17 || age == 45");
+        assertSameRows(engine, "\"unique\" in tags + string_list", "\"unique\" in tags || \"unique\" in string_list");
+        assertSameRows(engine, "1 in [1] + [2, 3]", "true");
+        assertSameRows(engine, "size(tags + string_list) == size(tags) + size(string_list)", "true");
+    }
+
+    // ===== split() =====
+
+    private static Set<Long> extIds(String engine, String cel) throws Exception {
+        String sql = Cel2Sql.convert(extEnv.compiler().compile(cel).getAst(), extEnv.options(DIALECTS.get(engine)));
+        return new TreeSet<>(engines.queryIds(engine, "SELECT id FROM people WHERE " + sql, null));
+    }
+
+    /** MySQL has no function that splits a string into an array, so split() is refused there. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void split(String engine) throws Exception {
+        String cel = "name.split(\" \").size() == 3";
+        if (engine.equals("mysql") || engine.equals("sqlite")) {
+            assertThatThrownBy(() -> extIds(engine, cel))
+                .isInstanceOf(ConversionException.class)
+                .hasMessage("Unsupported operation");
+        } else {
+            assertThat(extIds(engine, cel)).containsExactly(17L, 21L);
+        }
+    }
+
+    // ===== JSON access as an operand of a comparison =====
+
+    /**
+     * DuckDB before 2.0 reads age > 30 AND page->>'title' = 'test' with age > 30 AND page as the
+     * left operand of ->>, and 'test' = page->>'title' as ('test' = page)->>'title'.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void jsonAccessAfterAnOperator(String engine) throws Exception {
+        assertSameRows(engine, "age > 30 && page.title == \"test\"", "page.title == \"test\" && age > 30");
+        assertSameRows(engine, "\"test\" == page.title", "page.title == \"test\"");
+        assertThat(ids(engine, "page.title == \"test\" || page.title == \"about\"")).containsExactly(3L, 17L);
+        assertSameRows(engine, "age > 30 && page.title in [\"test\", \"about\"]",
+            "page.title in [\"test\", \"about\"] && age > 30");
+        assertSameRows(engine, "age > 30 && page[\"title\"] == \"test\"", "page.title == \"test\" && age > 30");
+        assertSameRows(engine, "!(page.title == \"test\" || age > 100)", "!(page.title == \"test\")");
+        assertThat(productIds(engine, "product.price > 1.5 && product.metadata.brand == \"Acme\"")).containsExactly(1L);
+        assertThat(productIds(engine, "\"Acme\" == product.metadata.brand")).containsExactly(1L);
+        assertThat(productIds(engine, "product.metadata.brand == \"Acme\" || product.attributes.size == \"M\""))
+            .containsExactly(1L, 2L);
     }
 
     // ===== intervals =====

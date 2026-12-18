@@ -76,7 +76,35 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
+        if (caseInsensitive) {
+            // REGEXP follows the column's collation, which may compare case-sensitively;
+            // match type 'i' ignores case whatever the collation.
+            w.append("REGEXP_LIKE(");
+            writeTarget.write();
+            w.append(", ");
+            writeStringLiteral(w, pattern);
+            w.append(", 'i')");
+            return;
+        }
         SqlEmitters.writeInfixRegex(w, writeTarget, " REGEXP ", pattern, this::writeStringLiteral);
+    }
+
+    @Override
+    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" REGEXP ");
+        writePattern.write();
+    }
+
+    /** {@code ||} is logical OR on MySQL; lists are JSON arrays, joined by {@code JSON_MERGE_PRESERVE}. */
+    @Override
+    public void writeListConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        w.append("JSON_MERGE_PRESERVE(");
+        writeLHS.write();
+        w.append(", ");
+        writeRHS.write();
+        w.append(')');
     }
 
     @Override
@@ -342,16 +370,19 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(") > 0");
     }
 
+    /**
+     * MySQL has no function that splits a string into an array. {@code JSON_ARRAY(str)} ignores
+     * the delimiter, and building JSON text by replacing the delimiter breaks when it occurs
+     * inside an escape that {@code JSON_QUOTE} writes, so split() is refused.
+     */
     @Override
     public void writeSplit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim) throws ConversionException {
-        w.append("JSON_ARRAY(");
-        writeStr.write();
-        w.append(')');
+        throw ConversionException.of("Unsupported operation", "string split is not supported in MySQL");
     }
 
     @Override
     public void writeSplitWithLimit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim, long limit) throws ConversionException {
-        writeSplit(w, writeStr, writeDelim);
+        throw ConversionException.of("Unsupported operation", "string split is not supported in MySQL");
     }
 
     @Override

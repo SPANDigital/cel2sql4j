@@ -65,8 +65,38 @@ public interface Dialect {
         writeRHS.write();
     }
 
-    /** Writes a regex match expression. */
+    /**
+     * Writes CEL's list concatenation {@code lhs + rhs}. The default is the infix operator
+     * {@code lhs || rhs}, which joins native arrays. A dialect that stores lists as JSON, or
+     * where {@code ||} means something else, overrides it: on MySQL {@code ||} is logical OR,
+     * so lists are joined with {@code JSON_MERGE_PRESERVE(lhs, rhs)}.
+     */
+    default void writeListConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        writeLHS.write();
+        w.append(" || ");
+        writeRHS.write();
+    }
+
+    /**
+     * Writes a regex match against a literal pattern, already converted by
+     * {@link #convertRegex}. {@code caseInsensitive} is true when the CEL pattern began with
+     * {@code (?i)}, which {@code convertRegex} removed from {@code pattern}: the dialect must
+     * make the match ignore case, by an operator, a match option or by putting the flag back.
+     */
     void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException;
+
+    /**
+     * Writes a regex match whose pattern is an expression, such as a column, not a literal.
+     * The pattern cannot be checked or translated, so it is passed to the engine unchanged,
+     * with the same operator or function the dialect uses for a literal pattern. The default
+     * is PostgreSQL's {@code target ~ pattern}; every other dialect overrides it.
+     */
+    default void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" ~ ");
+        writePattern.write();
+    }
 
     /** Writes the LIKE escape clause. */
     void writeLikeEscape(StringBuilder w);
@@ -162,6 +192,26 @@ public interface Dialect {
             throw new IllegalArgumentException("a JSON path needs at least one key");
         }
         writeJSONPathStep(this, w, writeBase, path, path.size(), isFinal);
+    }
+
+    /**
+     * Writes a JSON access, as {@link #writeJSONPathAccess} does, that is an operand of a
+     * comparison ({@code =}, {@code !=}, {@code <}, {@code <=}, {@code >}, {@code >=},
+     * {@code IS [NOT] NULL/TRUE/FALSE}, {@code IN}, {@code = ANY}) in a place where something
+     * may precede it in the same expression. The converter calls
+     * {@link #writeJSONPathAccess} instead in the two places where nothing can: the left
+     * operand of a comparison that is the whole condition, or the whole of a parenthesized
+     * group, as the operand of {@code NOT} is.
+     *
+     * <p>The default is {@link #writeJSONPathAccess}. DuckDB overrides it: before 2.0 its
+     * {@code ->} and {@code ->>} bind more loosely than an operator to their left, so
+     * {@code age > 30 AND page->>'title' = 'test'} and {@code 'test' = page->>'title'} are
+     * misread there, and a single-step access is parenthesized (cel2sql-conformance SPEC.md,
+     * "JSON access on DuckDB").</p>
+     */
+    default void writeJSONComparisonOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        writeJSONPathAccess(w, writeBase, path, isFinal);
     }
 
     private static void writeJSONPathStep(Dialect dialect, StringBuilder w, SqlWriter writeBase, List<String> path,

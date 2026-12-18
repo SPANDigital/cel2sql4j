@@ -84,7 +84,19 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         // the literal writer: a regex is full of backslashes, and BigQuery reads
         // a backslash inside a quoted string as an escape character.
         w.append(", ");
-        writeStringLiteral(w, pattern);
+        // REGEXP_CONTAINS has no match option; RE2 reads the (?i) flag that convertRegex
+        // removed, so it is put back.
+        writeStringLiteral(w, caseInsensitive ? "(?i)" + pattern : pattern);
+        w.append(')');
+    }
+
+    @Override
+    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        w.append("REGEXP_CONTAINS(");
+        writeTarget.write();
+        w.append(", ");
+        writePattern.write();
         w.append(')');
     }
 
