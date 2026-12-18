@@ -86,50 +86,18 @@ class Cel2SqlJsonColumnTest {
     }
 
     static Stream<Arguments> jsonColumns() {
-        String field = "product.metadata.brand == \"Acme\"";
-        String nested = "product.metadata.specs.color == \"red\"";
         String deeper = "product.metadata.a.b.c == \"x\"";
-        String member = "\"electronics\" in product.tags";
-        String has = "has(product.metadata.brand)";
         String size = "size(product.tags) > 1";
         String plain = "product.name == \"Widget\"";
         String json = "product.attributes.size == \"L\"";
         return Stream.of(
-            Arguments.of(field, PG, "product.metadata->>'brand' = 'Acme'"),
-            Arguments.of(field, MYSQL, "product.metadata->>'$.brand' = 'Acme'"),
-            Arguments.of(field, SQLITE, "json_extract(product.metadata, '$.brand') = 'Acme'"),
-            Arguments.of(field, DUCKDB, "product.metadata->>'brand' = 'Acme'"),
-            Arguments.of(field, BQ, "JSON_VALUE(product.metadata, '$.brand') = 'Acme'"),
-            Arguments.of(field, SPARK, "get_json_object(product.metadata, '$.brand') = 'Acme'"),
-
+            // Field, nested, membership and has() are in the conformance suite (json/json_*).
             // Only the last step is a text extraction. MySQL allows -> only after a column, so
             // the path is one; DuckDB 2.0 needs the chain in parentheses.
-            Arguments.of(nested, PG, "product.metadata->'specs'->>'color' = 'red'"),
-            Arguments.of(nested, MYSQL, "product.metadata->>'$.specs.color' = 'red'"),
-            Arguments.of(nested, SQLITE, "json_extract(json_extract(product.metadata, '$.specs'), '$.color') = 'red'"),
-            Arguments.of(nested, DUCKDB, "(product.metadata->'specs'->>'color') = 'red'"),
-            Arguments.of(nested, BQ, "JSON_VALUE(JSON_QUERY(product.metadata, '$.specs'), '$.color') = 'red'"),
-            Arguments.of(nested, SPARK, "get_json_object(get_json_object(product.metadata, '$.specs'), '$.color') = 'red'"),
             Arguments.of(deeper, PG, "product.metadata->'a'->'b'->>'c' = 'x'"),
             Arguments.of(deeper, MYSQL, "product.metadata->>'$.a.b.c' = 'x'"),
             Arguments.of(deeper, DUCKDB, "(product.metadata->'a'->'b'->>'c') = 'x'"),
             Arguments.of(deeper, BQ, "JSON_VALUE(JSON_QUERY(JSON_QUERY(product.metadata, '$.a'), '$.b'), '$.c') = 'x'"),
-
-            Arguments.of(member, PG, "'electronics' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.tags)))"),
-            Arguments.of(member, MYSQL, "JSON_OVERLAPS(JSON_ARRAY('electronics'), product.tags)"),
-            Arguments.of(member, SQLITE, "EXISTS (SELECT 1 FROM json_each(product.tags) WHERE value = 'electronics')"),
-            // DuckDB's json_each value is JSON: compared with a string it parses the string as JSON.
-            Arguments.of(member, DUCKDB,
-                "EXISTS (SELECT 1 FROM json_each(product.tags) WHERE json_extract_string(value, '$') = 'electronics')"),
-            Arguments.of(member, BQ, "'electronics' IN UNNEST(JSON_VALUE_ARRAY(product.tags))"),
-            Arguments.of(member, SPARK, "array_contains(from_json(product.tags, 'ARRAY<STRING>'), 'electronics')"),
-
-            Arguments.of(has, PG, "product.metadata ? 'brand'"),
-            Arguments.of(has, MYSQL, "JSON_CONTAINS_PATH(product.metadata, 'one', '$.brand')"),
-            Arguments.of(has, SQLITE, "json_type(product.metadata, '$.brand') IS NOT NULL"),
-            Arguments.of(has, DUCKDB, "json_exists(product.metadata, '$.brand')"),
-            Arguments.of(has, BQ, "JSON_VALUE(product.metadata, '$.brand') IS NOT NULL"),
-            Arguments.of(has, SPARK, "get_json_object(product.metadata, '$.brand') IS NOT NULL"),
 
             Arguments.of(size, PG, "COALESCE(jsonb_array_length(product.tags), 0) > 1"),
             Arguments.of(size, MYSQL, "COALESCE(JSON_LENGTH(product.tags), 0) > 1"),

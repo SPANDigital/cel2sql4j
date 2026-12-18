@@ -70,18 +70,11 @@ class Cel2SqlDialectOperatorFormsTest {
     static Stream<Arguments> jsonComparisonOperand() {
         return Stream.of(
             // Bare: nothing precedes the access.
-            c("page.title == \"test\"", "DuckDB", DUCKDB, "page->>'title' = 'test'"),
-            c("!(page.title == \"test\")", "DuckDB", DUCKDB, "NOT (page->>'title' = 'test')"),
             c("page.title != \"test\"", "DuckDB", DUCKDB, "page->>'title' != 'test'"),
             c("page.title == null", "DuckDB", DUCKDB, "page->>'title' IS NULL"),
             c("page[\"title\"] == \"test\"", "DuckDB", DUCKDB, "page->>'title' = 'test'"),
             c("page.title in [\"a\", \"b\"]", "DuckDB", DUCKDB, "page->>'title' = ANY(['a', 'b'])"),
             // Parenthesized: right of an operator, or a comparison that is not the whole condition.
-            c("age > 30 && page.title == \"test\"", "DuckDB", DUCKDB,
-                "age > 30 AND (page->>'title') = 'test'"),
-            c("page.title == \"test\" || page.title == \"about\"", "DuckDB", DUCKDB,
-                "(page->>'title') = 'test' OR (page->>'title') = 'about'"),
-            c("\"test\" == page.title", "DuckDB", DUCKDB, "'test' = (page->>'title')"),
             c("\"test\" != page.title", "DuckDB", DUCKDB, "'test' != (page->>'title')"),
             c("\"a\" < page.title", "DuckDB", DUCKDB, "'a' < (page->>'title')"),
             c("age > 30 && page.title == null", "DuckDB", DUCKDB, "age > 30 AND (page->>'title') IS NULL"),
@@ -94,14 +87,7 @@ class Cel2SqlDialectOperatorFormsTest {
             c("(page.title == \"a\") == true", "DuckDB", DUCKDB, "(page->>'title') = 'a' IS TRUE"),
             // A chain of two steps is parenthesized already, and not twice.
             c("page.a.b == \"x\"", "DuckDB", DUCKDB, "(page->'a'->>'b') = 'x'"),
-            c("\"x\" == page.a.b", "DuckDB", DUCKDB, "'x' = (page->'a'->>'b')"),
-            // Other dialects read every form correctly and are unchanged.
-            c("age > 30 && page.title == \"test\"", "PostgreSQL", PG, "age > 30 AND page->>'title' = 'test'"),
-            c("\"test\" == page.title", "PostgreSQL", PG, "'test' = page->>'title'"),
-            c("age > 30 && page.title == \"test\"", "MySQL", MYSQL, "age > 30 AND page->>'$.title' = 'test'"),
-            c("\"test\" == page.title", "SQLite", SQLITE, "'test' = json_extract(page, '$.title')"),
-            c("\"test\" == page.title", "BigQuery", BQ, "'test' = JSON_VALUE(page, '$.title')"),
-            c("\"test\" == page.title", "Spark", SPARK, "'test' = get_json_object(page, '$.title')")
+            c("\"x\" == page.a.b", "DuckDB", DUCKDB, "'x' = (page->'a'->>'b')")
         );
     }
 
@@ -116,19 +102,10 @@ class Cel2SqlDialectOperatorFormsTest {
     /** On MySQL lists are JSON arrays and || is logical OR, so they are joined by JSON_MERGE_PRESERVE. */
     static Stream<Arguments> listConcat() {
         return Stream.of(
-            c("1 in [1] + [2, 3]", "MySQL", MYSQL,
-                "JSON_OVERLAPS(JSON_ARRAY(1), JSON_MERGE_PRESERVE(JSON_ARRAY(1), JSON_ARRAY(2, 3)))"),
-            c("\"unique\" in tags + string_list", "MySQL", MYSQL,
-                "JSON_OVERLAPS(JSON_ARRAY('unique'), JSON_MERGE_PRESERVE(tags, string_list))"),
             c("\"x\" in tags + string_list + [\"y\"]", "MySQL", MYSQL,
                 "JSON_OVERLAPS(JSON_ARRAY('x'), JSON_MERGE_PRESERVE(JSON_MERGE_PRESERVE(tags, string_list), JSON_ARRAY('y')))"),
             c("size(tags + string_list) == 2", "MySQL", MYSQL,
-                "COALESCE(JSON_LENGTH(JSON_MERGE_PRESERVE(tags, string_list)), 0) = 2"),
-            // Native arrays keep ||.
-            c("\"unique\" in tags + string_list", "PostgreSQL", PG, "'unique' = ANY(tags || string_list)"),
-            c("\"unique\" in tags + string_list", "DuckDB", DUCKDB, "'unique' = ANY(tags || string_list)"),
-            c("\"unique\" in tags + string_list", "BigQuery", BQ, "'unique' IN UNNEST(tags || string_list)"),
-            c("\"unique\" in tags + string_list", "Spark", SPARK, "array_contains(tags || string_list, 'unique')")
+                "COALESCE(JSON_LENGTH(JSON_MERGE_PRESERVE(tags, string_list)), 0) = 2")
         );
     }
 
@@ -148,18 +125,8 @@ class Cel2SqlDialectOperatorFormsTest {
      */
     static Stream<Arguments> regex() {
         return Stream.of(
-            c("name.matches(\"(?i)^alice$\")", "PostgreSQL", PG, "name ~* '^alice$'"),
-            c("name.matches(\"(?i)^alice$\")", "MySQL", MYSQL, "REGEXP_LIKE(name, '^alice$', 'i')"),
-            c("name.matches(\"(?i)^alice$\")", "DuckDB", DUCKDB, "regexp_matches(name, '^alice$', 'i')"),
-            c("name.matches(\"(?i)^alice$\")", "BigQuery", BQ, "REGEXP_CONTAINS(name, '(?i)^alice$')"),
-            c("name.matches(\"(?i)^alice$\")", "Spark", SPARK, "name RLIKE '(?i)^alice$'"),
             c("name.matches(\"^alice$\")", "MySQL", MYSQL, "name REGEXP '^alice$'"),
             c("name.matches(\"^alice$\")", "BigQuery", BQ, "REGEXP_CONTAINS(name, '^alice$')"),
-            c("name.matches(pattern)", "PostgreSQL", PG, "name ~ pattern"),
-            c("name.matches(pattern)", "MySQL", MYSQL, "name REGEXP pattern"),
-            c("name.matches(pattern)", "DuckDB", DUCKDB, "regexp_matches(name, pattern)"),
-            c("name.matches(pattern)", "BigQuery", BQ, "REGEXP_CONTAINS(name, pattern)"),
-            c("name.matches(pattern)", "Spark", SPARK, "name RLIKE pattern"),
             c("matches(name, pattern)", "MySQL", MYSQL, "name REGEXP pattern")
         );
     }

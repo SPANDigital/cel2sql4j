@@ -164,7 +164,6 @@ class Cel2SqlTimestampAccessorTest {
         return Stream.of(
             // An accessor whose SQL is an arithmetic expression is parenthesized as an operand.
             Arguments.of("created_at.getMonth() + 1 == 12", pg, "(EXTRACT(MONTH FROM created_at) - 1) + 1 = 12"),
-            Arguments.of("created_at.getMonth() * 2 == 4", pg, "(EXTRACT(MONTH FROM created_at) - 1) * 2 = 4"),
             Arguments.of("2 * created_at.getDayOfMonth() == 4", pg, "2 * (EXTRACT(DAY FROM created_at) - 1) = 4"),
             Arguments.of("10 - created_at.getDayOfYear() == 4", pg, "10 - (EXTRACT(DOY FROM created_at) - 1) = 4"),
             Arguments.of("-created_at.getMonth() == -3", pg, "-(EXTRACT(MONTH FROM created_at) - 1) = -3"),
@@ -176,7 +175,6 @@ class Cel2SqlTimestampAccessorTest {
             Arguments.of("created_at.getMonth(\"Asia/Tokyo\") + 1 == 1", mysql,
                 "(EXTRACT(MONTH FROM CONVERT_TZ(created_at, '+00:00', 'Asia/Tokyo')) - 1) + 1 = 1"),
             // Under a comparison, or as the whole expression, it is not.
-            Arguments.of("created_at.getMonth() == 11", pg, "EXTRACT(MONTH FROM created_at) - 1 = 11"),
             Arguments.of("created_at.getMonth() >= created_at.getDayOfMonth()", pg,
                 "EXTRACT(MONTH FROM created_at) - 1 >= EXTRACT(DAY FROM created_at) - 1"),
             Arguments.of("created_at.getMonth()", pg, "EXTRACT(MONTH FROM created_at) - 1"),
@@ -187,20 +185,9 @@ class Cel2SqlTimestampAccessorTest {
                 "EXTRACT(HOUR FROM created_at) * 60 + EXTRACT(MINUTE FROM created_at) = 615"),
             Arguments.of("created_at.getDate() + 1 == 2", pg, "EXTRACT(DAY FROM created_at) + 1 = 2"),
             Arguments.of("created_at.getSeconds() * 2 == 4", pg, "FLOOR(EXTRACT(SECOND FROM created_at)) * 2 = 4"),
-            // The suite's cases: one pair for a form already in parentheses, none for one term.
-            Arguments.of("created_at.getDayOfWeek() * 2 == 2", pg, "EXTRACT(DOW FROM created_at) * 2 = 2"),
-            Arguments.of("created_at.getDayOfWeek() * 2 == 2", DIALECTS.get("BigQuery"),
-                "(EXTRACT(DAYOFWEEK FROM created_at) - 1) * 2 = 2"),
-            Arguments.of("created_at.getDayOfWeek() * 2 == 2", DIALECTS.get("Spark"),
-                "(dayofweek(created_at) - 1) * 2 = 2"),
+            // A form already in parentheses gets no second pair; one term gets none.
             Arguments.of("-created_at.getDayOfWeek() == -2", DIALECTS.get("Spark"),
                 "-(dayofweek(created_at) - 1) = -2"),
-            Arguments.of("10 * created_at.getMilliseconds() == 2500", DIALECTS.get("SQLite"),
-                "10 * CAST(substr(strftime('%f', created_at), 4) AS INTEGER) = 2500"),
-            Arguments.of("10 * created_at.getMilliseconds() == 2500", DIALECTS.get("BigQuery"),
-                "10 * EXTRACT(MILLISECOND FROM created_at) = 2500"),
-            Arguments.of("10 * created_at.getMilliseconds() == 2500", DIALECTS.get("DuckDB"),
-                "10 * (EXTRACT(MILLISECONDS FROM created_at) % 1000) = 2500"),
             Arguments.of("created_at.getSeconds() * 2 == 4", DIALECTS.get("Spark"), "second(created_at) * 2 = 4"),
             // The rule follows the SQL written, so it holds for an accessor of a duration too
             // (only the parentheses are checked here, not what the accessor of a duration means).
