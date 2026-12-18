@@ -276,4 +276,34 @@ class Cel2SqlJsonColumnTest {
     void jsonLists(String cel, Dialect dialect, String expected) throws Exception {
         assertThat(convert(cel, dialect)).isEqualTo(expected);
     }
+
+    // On DuckDB the WHERE of a comprehension's subquery is a whole condition (conformance SPEC.md,
+    // "JSON access on DuckDB"): a single-step access that begins it is bare, as at the top level.
+    // exists() is in the suite (json/json_dyn_list_objects_exists); these are the other
+    // comprehensions, and the places inside that WHERE where the access is still parenthesized:
+    // a comparison that is an operand of AND is not the whole condition, as at the top level.
+
+    static Stream<Arguments> duckDbComprehensionWhere() {
+        String src = "UNNEST(CAST(product.items AS JSON[])) AS _t(i)";
+        return Stream.of(
+            Arguments.of("product.items.exists_one(i, i.color == \"red\")",
+                "(SELECT COUNT(*) FROM " + src + " WHERE i->>'color' = 'red') = 1"),
+            Arguments.of("product.items.all(i, i.color == \"red\")",
+                "NOT EXISTS (SELECT 1 FROM " + src + " WHERE NOT (i->>'color' = 'red'))"),
+            Arguments.of("size(product.items.filter(i, i.color == \"red\")) > 0",
+                "COALESCE(array_length(ARRAY(SELECT i FROM " + src + " WHERE i->>'color' = 'red')), 0) > 0"),
+            Arguments.of("product.items.exists(i, i.color == \"red\" && i.size == \"M\")",
+                "EXISTS (SELECT 1 FROM " + src + " WHERE (i->>'color') = 'red' AND (i->>'size') = 'M')"),
+            Arguments.of("product.items.exists(i, \"red\" == i.color)",
+                "EXISTS (SELECT 1 FROM " + src + " WHERE 'red' = (i->>'color'))"),
+            // The condition outside the subquery is unchanged.
+            Arguments.of("product.name == \"a\" && product.items.exists(i, i.color == \"red\")",
+                "product.name = 'a' AND EXISTS (SELECT 1 FROM " + src + " WHERE i->>'color' = 'red')"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("duckDbComprehensionWhere")
+    void duckDbComprehensionWhereIsAWholeCondition(String cel, String expected) throws Exception {
+        assertThat(convert(cel, DUCKDB)).isEqualTo(expected);
+    }
 }

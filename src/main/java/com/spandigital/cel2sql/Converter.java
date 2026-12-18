@@ -1607,14 +1607,28 @@ class Converter {
             position.write();
             str.append(" - 1 ELSE -1 END");
         } else {
-            // indexOf(substr, offset)
+            // indexOf(substr, offset): the first match that starts at or after offset, found in
+            // SUBSTRING(str, offset + 1), with the offset added back. A literal offset is folded
+            // into the position, as substring() folds a literal start; a negative one is an error
+            // in CEL, so conversion fails rather than emit SQL that finds matches CEL never does.
             CelExpr offset = call.args().get(1);
+            boolean literalOffset = offset.getKind() == Kind.CONSTANT
+                    && offset.constant().getKind() == CelConstant.Kind.INT64_VALUE;
+            if (literalOffset && offset.constant().int64Value() < 0) {
+                throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                        "indexOf() offset must not be negative: " + offset.constant().int64Value());
+            }
             SqlWriter position = () -> dialect.writeStringPosition(str, () -> visit(needle), () -> {
                 str.append("SUBSTRING(");
                 visit(target);
                 str.append(", ");
-                dialect.writeSubstringIntArg(str, () -> visit(offset));
-                str.append(" + 1)");
+                if (literalOffset) {
+                    str.append(offset.constant().int64Value() + 1);
+                } else {
+                    dialect.writeSubstringIntArg(str, () -> visit(offset));
+                    str.append(" + 1");
+                }
+                str.append(')');
             });
             str.append("CASE WHEN ");
             position.write();
@@ -2531,7 +2545,7 @@ class Converter {
         dialect.writeComprehensionNotExists(str, () -> {
             writeComprehensionSource(iterRange, iterVar);
             str.append(" WHERE NOT (");
-            visitWithElement(iterVar, predicate);
+            visitConditionWithElement(iterVar, predicate);
             str.append(')');
         });
     }
@@ -2548,7 +2562,7 @@ class Converter {
         dialect.writeComprehensionExists(str, () -> {
             writeComprehensionSource(iterRange, iterVar);
             str.append(" WHERE ");
-            visitWithElement(iterVar, predicate);
+            visitConditionWithElement(iterVar, predicate);
         });
     }
 
@@ -2564,7 +2578,7 @@ class Converter {
         str.append("(SELECT COUNT(*) FROM ");
         writeComprehensionSource(iterRange, iterVar);
         str.append(" WHERE ");
-        visitWithElement(iterVar, predicate);
+        visitConditionWithElement(iterVar, predicate);
         str.append(") = 1");
     }
 
@@ -2600,8 +2614,24 @@ class Converter {
         str.append(" FROM ");
         writeComprehensionSource(iterRange, iterVar);
         str.append(" WHERE ");
-        visitWithElement(iterVar, predicate);
+        visitConditionWithElement(iterVar, predicate);
         str.append(')');
+    }
+
+    /**
+     * Writes the predicate of a comprehension, the condition of the {@code WHERE} of its
+     * subquery, as {@link #visitWithElement} does. That condition is a whole expression
+     * ({@link #wholeExpr}): nothing precedes its first token, so a JSON access that begins it is
+     * left bare on DuckDB, {@code ... AS _t(v) WHERE v->>'color' = 'red'}.
+     */
+    private void visitConditionWithElement(String iterVar, CelExpr predicate) throws ConversionException {
+        CelExpr outer = wholeExpr;
+        wholeExpr = predicate;
+        try {
+            visitWithElement(iterVar, predicate);
+        } finally {
+            wholeExpr = outer;
+        }
     }
 
     /**
@@ -2681,7 +2711,7 @@ class Converter {
         writeComprehensionSource(inner.iterRange(), inner.iterVar());
         if (kind == ComprehensionKind.FILTER) {
             str.append(" WHERE ");
-            visitWithElement(inner.iterVar(), extractFilterPredicate(inner.loopStep()));
+            visitConditionWithElement(inner.iterVar(), extractFilterPredicate(inner.loopStep()));
         }
         str.append(')');
     }
