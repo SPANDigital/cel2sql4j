@@ -432,6 +432,59 @@ class DialectSemanticsIntegrationTest {
         }
     }
 
+    // ===== SUBSTRING start and length =====
+
+    private static Set<Long> extIdsParameterized(String engine, String cel) throws Exception {
+        ConvertResult result = Cel2Sql.convertParameterized(extEnv.compiler().compile(cel).getAst(),
+            extEnv.options(DIALECTS.get(engine)));
+        try {
+            return new TreeSet<>(engines.queryIds(engine, "SELECT id FROM people WHERE " + result.sql(),
+                result.parameters()));
+        } catch (SQLException e) {
+            throw new AssertionError("CEL '" + cel + "' -> " + result.sql() + " failed on " + engine + ": "
+                + e.getMessage(), e);
+        }
+    }
+
+    private static Set<Long> extIdsChecked(String engine, String cel) throws Exception {
+        try {
+            return extIds(engine, cel);
+        } catch (SQLException e) {
+            throw new AssertionError("CEL '" + cel + "' failed on " + engine + ": " + e.getMessage(), e);
+        }
+    }
+
+    static Stream<Arguments> substringIntArgs() {
+        return Stream.of(
+            Arguments.of("name.indexOf(\"o\", 2) == 3", Set.of(3L, 26L)),
+            Arguments.of("name.lastIndexOf(\"o\", 2) == 1", Set.of(2L, 14L, 20L, 22L)),
+            Arguments.of("name.substring(1, size(name)) == \"ob\"", Set.of(2L)),
+            Arguments.of("name.substring(age - 16) == \"ob\"", Set.of(2L)),
+            Arguments.of("name.charAt(age - 16) == \"o\"", Set.of(2L)),
+            Arguments.of("name.indexOf(\"o\", age - 16) == 1", Set.of(2L)));
+    }
+
+    /**
+     * PostgreSQL has SUBSTRING(text, integer [, integer]) only, and no implicit conversion from
+     * bigint, which is what a bound long parameter (setLong) and the BIGINT age column are: a
+     * start or length that is not an integer literal is cast to INTEGER there. The other engines
+     * run the same conditions, inline and bound, to the same rows.
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("substringIntArgs")
+    void substringIntArgs(String cel, Set<Long> expected) throws Exception {
+        for (String engine : new String[] {"postgresql", "mysql", "sqlite", "duckdb"}) {
+            if (engine.equals("sqlite") && cel.contains("lastIndexOf")) {
+                continue; // SQLite has no REVERSE; lastIndexOf is refused there.
+            }
+            Set<Long> inline = extIdsChecked(engine, cel);
+            assertThat(extIdsParameterized(engine, cel)).as("'%s' bound on %s", cel, engine).isEqualTo(inline);
+            if (!engine.equals("mysql")) { // MySQL compares case-insensitively: 'O' matches "o".
+                assertThat(inline).as("'%s' on %s", cel, engine).isEqualTo(expected);
+            }
+        }
+    }
+
     // ===== JSON access as an operand of a comparison =====
 
     /**

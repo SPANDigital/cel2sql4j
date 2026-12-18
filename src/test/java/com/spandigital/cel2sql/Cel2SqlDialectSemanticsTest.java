@@ -319,6 +319,103 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
     }
 
+    // ===== SUBSTRING start and length =====
+
+    private static ConvertResult convertParameterized(String cel, Dialect dialect) throws Exception {
+        return Cel2Sql.convertParameterized(COMPILER.compile(cel).getAst(),
+            ConvertOptions.defaults().withDialect(dialect));
+    }
+
+    /**
+     * PostgreSQL's SUBSTRING takes integer and has no bigint overload; JDBC binds a CEL int with
+     * setLong (int8), so a start or length that is not an integer literal is cast to INTEGER.
+     * Integer literals are written as they were.
+     */
+    static Stream<Arguments> postgresSubstringIntArgsParameterized() {
+        return Stream.of(
+            Arguments.of("name.indexOf(\"o\", 2) == 3",
+                "CASE WHEN POSITION($1 IN SUBSTRING(name, CAST($2 AS INTEGER) + 1)) > 0"
+                    + " THEN POSITION($3 IN SUBSTRING(name, CAST($4 AS INTEGER) + 1)) + $5 - 1 ELSE -1 END = $6"),
+            Arguments.of("name.lastIndexOf(\"o\", 2) == 1",
+                "CASE WHEN POSITION(REVERSE($1) IN REVERSE(SUBSTRING(name, 1, CAST($2 AS INTEGER)))) > 0"
+                    + " THEN $3 - POSITION(REVERSE($4) IN REVERSE(SUBSTRING(name, 1, CAST($5 AS INTEGER))))"
+                    + " - LENGTH($6) + 1 ELSE -1 END = $7"),
+            Arguments.of("name.substring(1, size(name)) == \"ob\"",
+                "SUBSTRING(name, 2, CAST(LENGTH(name) AS INTEGER) - CAST($1 AS INTEGER)) = $2"),
+            Arguments.of("name.substring(age - 44) == \"ob\"",
+                "SUBSTRING(name, CAST(age - $1 AS INTEGER) + 1) = $2"),
+            Arguments.of("name.charAt(age - 44) == \"o\"",
+                "SUBSTRING(name, CAST(age - $1 AS INTEGER) + 1, 1) = $2"),
+            Arguments.of("name.substring(1, 3) == \"ob\"", "SUBSTRING(name, 2, 2) = $1"),
+            Arguments.of("name.charAt(1) == \"o\"", "SUBSTRING(name, 2, 1) = $1"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("postgresSubstringIntArgsParameterized")
+    void postgresCastsBoundSubstringArgsToInteger(String cel, String expected) throws Exception {
+        ConvertResult result = convertParameterized(cel, PG);
+        assertThat(result.sql()).isEqualTo(expected);
+        assertThat(result.parameters()).filteredOn(p -> !(p instanceof String)).allMatch(p -> p instanceof Long);
+    }
+
+    static Stream<Arguments> postgresSubstringIntArgsInline() {
+        return Stream.of(
+            Arguments.of("name.indexOf(\"o\", 2) == 3",
+                "CASE WHEN POSITION('o' IN SUBSTRING(name, 2 + 1)) > 0"
+                    + " THEN POSITION('o' IN SUBSTRING(name, 2 + 1)) + 2 - 1 ELSE -1 END = 3"),
+            Arguments.of("name.lastIndexOf(\"o\", 2) == 1",
+                "CASE WHEN POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 2))) > 0"
+                    + " THEN 2 - POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 2))) - LENGTH('o') + 1 ELSE -1 END = 1"),
+            Arguments.of("name.substring(1, 3) == \"ob\"", "SUBSTRING(name, 2, 2) = 'ob'"),
+            Arguments.of("name.charAt(1) == \"o\"", "SUBSTRING(name, 2, 1) = 'o'"),
+            // A column may be BIGINT, so anything but an integer literal is cast inline too.
+            Arguments.of("name.charAt(age) == \"o\"", "SUBSTRING(name, CAST(age AS INTEGER) + 1, 1) = 'o'"),
+            Arguments.of("name.substring(1, size(name)) == \"ob\"",
+                "SUBSTRING(name, 2, CAST(LENGTH(name) AS INTEGER) - 1) = 'ob'"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("postgresSubstringIntArgsInline")
+    void postgresInlineSubstringArgs(String cel, String expected) throws Exception {
+        assertThat(convert(cel, PG)).isEqualTo(expected);
+    }
+
+    /** The other dialects take a bigint start and length, and are written as before. */
+    static Stream<Arguments> otherDialectsSubstringIntArgs() {
+        return Stream.of(
+            c("name.indexOf(\"o\", 2) == 3", "MySQL", MYSQL,
+                "CASE WHEN POSITION(? IN SUBSTRING(name, ? + 1)) > 0 THEN POSITION(? IN SUBSTRING(name, ? + 1)) + ? - 1 ELSE -1 END = ?"),
+            c("name.indexOf(\"o\", 2) == 3", "SQLite", SQLITE,
+                "CASE WHEN INSTR(SUBSTRING(name, ? + 1), ?) > 0 THEN INSTR(SUBSTRING(name, ? + 1), ?) + ? - 1 ELSE -1 END = ?"),
+            c("name.indexOf(\"o\", 2) == 3", "DuckDB", DUCKDB,
+                "CASE WHEN POSITION($1 IN SUBSTRING(name, $2 + 1)) > 0 THEN POSITION($3 IN SUBSTRING(name, $4 + 1)) + $5 - 1 ELSE -1 END = $6"),
+            c("name.indexOf(\"o\", 2) == 3", "BigQuery", BQ,
+                "CASE WHEN STRPOS(SUBSTRING(name, @p1 + 1), @p2) > 0 THEN STRPOS(SUBSTRING(name, @p3 + 1), @p4) + @p5 - 1 ELSE -1 END = @p6"),
+            c("name.indexOf(\"o\", 2) == 3", "Spark", SPARK,
+                "CASE WHEN POSITION(? IN SUBSTRING(name, ? + 1)) > 0 THEN POSITION(? IN SUBSTRING(name, ? + 1)) + ? - 1 ELSE -1 END = ?"),
+            c("name.lastIndexOf(\"o\", 2) == 1", "MySQL", MYSQL,
+                "CASE WHEN POSITION(REVERSE(?) IN REVERSE(SUBSTRING(name, 1, ?))) > 0"
+                    + " THEN ? - POSITION(REVERSE(?) IN REVERSE(SUBSTRING(name, 1, ?))) - CHAR_LENGTH(?) + 1 ELSE -1 END = ?"),
+            c("name.lastIndexOf(\"o\", 2) == 1", "DuckDB", DUCKDB,
+                "CASE WHEN POSITION(REVERSE($1) IN REVERSE(SUBSTRING(name, 1, $2))) > 0"
+                    + " THEN $3 - POSITION(REVERSE($4) IN REVERSE(SUBSTRING(name, 1, $5))) - LENGTH($6) + 1 ELSE -1 END = $7"),
+            c("name.substring(1, size(name)) == \"ob\"", "MySQL", MYSQL, "SUBSTRING(name, 2, CHAR_LENGTH(name) - ?) = ?"),
+            c("name.substring(1, size(name)) == \"ob\"", "DuckDB", DUCKDB, "SUBSTRING(name, 2, LENGTH(name) - $1) = $2"),
+            c("name.charAt(age - 44) == \"o\"", "MySQL", MYSQL, "SUBSTRING(name, age - ? + 1, 1) = ?"),
+            c("name.charAt(age - 44) == \"o\"", "SQLite", SQLITE, "SUBSTRING(name, age - ? + 1, 1) = ?"),
+            c("name.charAt(age - 44) == \"o\"", "DuckDB", DUCKDB, "SUBSTRING(name, age - $1 + 1, 1) = $2"),
+            c("name.charAt(age - 44) == \"o\"", "BigQuery", BQ, "SUBSTRING(name, age - @p1 + 1, 1) = @p2"),
+            c("name.charAt(age - 44) == \"o\"", "Spark", SPARK, "SUBSTRING(name, age - ? + 1, 1) = ?"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("otherDialectsSubstringIntArgs")
+    void otherDialectsKeepBoundSubstringArgs(String cel, String dialectName, Dialect dialect, String expected)
+            throws Exception {
+        assertThat(convertParameterized(cel, dialect).sql()).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s] inline", cel, dialectName).doesNotContain("CAST(");
+    }
+
     /** SQLite has no REVERSE, so lastIndexOf, which reverses both strings, is refused like reverse(). */
     @Test
     void sqliteRefusesLastIndexOf() {

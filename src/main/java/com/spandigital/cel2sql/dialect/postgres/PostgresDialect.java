@@ -332,6 +332,26 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append(") > 0");
     }
 
+    /**
+     * Writes a start or a length of {@code SUBSTRING}, which PostgreSQL declares only for
+     * {@code integer}: {@code SUBSTRING(text, bigint)} does not exist, and bigint does not
+     * convert to integer implicitly. An integer literal is written as it is; anything else (a
+     * bound parameter, which JDBC's {@code setLong} sends as bigint, a BIGINT column, an
+     * expression over either) is cast, {@code CAST(x AS INTEGER)}. A value beyond the integer
+     * range fails with "integer out of range", where CEL would fail on an index beyond the string.
+     */
+    @Override
+    public void writeSubstringIntArg(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        int start = w.length();
+        writeExpr.write();
+        String value = w.substring(start);
+        if (INTEGER_LITERAL.matcher(value).matches()) {
+            return;
+        }
+        w.setLength(start);
+        w.append("CAST(").append(value).append(" AS INTEGER)");
+    }
+
     @Override
     public void writeSplit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim) throws ConversionException {
         SqlEmitters.writeBinaryCall(w, "STRING_TO_ARRAY", writeStr, writeDelim);

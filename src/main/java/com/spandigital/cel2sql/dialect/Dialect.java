@@ -167,6 +167,18 @@ public interface Dialect {
         w.append(')');
     }
 
+    /**
+     * Writes a CEL int that becomes a start or a length of {@code SUBSTRING}: the operand of
+     * {@code charAt()}, the operands of {@code substring()} and the offsets of {@code indexOf()}
+     * and {@code lastIndexOf()}. The default writes it as it is. PostgreSQL's {@code SUBSTRING}
+     * takes {@code integer} and has no {@code bigint} overload, so it casts anything but an
+     * integer literal: a bound {@code long} parameter, which JDBC sends as {@code int8}, a
+     * {@code BIGINT} column, or an expression over either.
+     */
+    default void writeSubstringIntArg(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        writeExpr.write();
+    }
+
     /** Writes an array membership test. */
     void writeArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException;
 
