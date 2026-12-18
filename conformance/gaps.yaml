@@ -12,16 +12,17 @@
 # does not implement (opensearch) are skipped by the runner and are not listed.
 #
 # Every reason quotes output observed when the suite was run against
-# cel2sql4j on PostgreSQL 16.12, MySQL 8.0.45, SQLite 3.53.2 and DuckDB 1.5.5.
-# BigQuery and Spark output is compared as text only.
+# cel2sql4j on PostgreSQL 16.12 and 17.8, MySQL 8.0.46 and 8.4.13, SQLite and
+# DuckDB 1.4.5, 1.5.6 and 2.0.0. BigQuery and Spark output is compared as text
+# only, against their documentation.
 #
-# Every entry is a difference in text only: the SQL is valid and, where it can
-# be run, selects the expected rows on every engine version the suite's SPEC.md
-# lists (PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite, DuckDB 1.4.5, 1.5.6
-# and 2.0.0), checked by running it on each. The real defects that suite v0.4.0
-# exposed (DuckDB JSON access precedence, MySQL list concatenation, regex flags
-# and column patterns, MySQL split) are fixed, and their entries removed.
-#
+# A reason begins "Text only" when the SQL is valid and, where it can be run,
+# selects the expected rows on every engine version the suite's SPEC.md lists
+# (PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and
+# 2.0.0), checked by running it on each. It begins "Real defect" when the SQL
+# fails or selects the wrong rows, or the library converts where the suite
+# expects an error. The entries for suite v0.5.0 were added when it was synced.
+
 # This file belongs to this repository. scripts/sync-conformance.sh never
 # touches it.
 
@@ -111,6 +112,222 @@
     Text only, same shape as comprehensions/all; the rows check selects the expected rows:
     'good_suffix' IN (SELECT value FROM json_each((SELECT json_group_array(x || '_suffix') FROM (SELECT value AS x FROM json_each(string_list)) AS _t))).
 
+- id: comprehensions/all_int_list
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite. MySQL:
+    (SELECT COUNT(*) FROM (SELECT value AS s FROM JSON_TABLE(scores, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE NOT (s >= 60)) = 0.
+    SQLite: NOT EXISTS (SELECT 1 FROM (SELECT value AS s FROM json_each(scores)) AS _t WHERE NOT (s >= 60)).
+
+- id: comprehensions/exists_outer_column
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite. SQLite:
+    EXISTS (SELECT 1 FROM (SELECT value AS s FROM json_each(scores)) AS _t WHERE s < age * 3).
+
+- id: comprehensions/exists_literal_list
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite. SQLite:
+    EXISTS (SELECT 1 FROM (SELECT value AS a FROM json_each(json_array(17, 45))) AS _t WHERE a = age).
+
+- id: comprehensions/exists_one_literal_list
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite. SQLite:
+    (SELECT COUNT(*) FROM (SELECT value AS x FROM json_each(json_array(10, 20, 30))) AS _t WHERE x > age) = 1.
+
+- id: comprehensions/all_literal_list_string_column
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all. The rows check selects the expected rows on
+    SQLite; the suite excepts MySQL from it (JSON_TABLE collation, SPEC.md "Tested engines").
+    SQLite: NOT EXISTS (SELECT 1 FROM (SELECT value AS x FROM json_each(json_array('a', 'b'))) AS _t WHERE NOT (x != name)).
+
+- id: comprehensions/exists_starts_with_element
+  dialects: [postgresql, mysql, duckdb, spark]
+  reason: >-
+    Text only. startsWith with a prefix that is not a literal is POSITION(p IN name) = 1, where
+    the suite expects name LIKE <p with %, _ and \ escaped by REPLACE> || '%' ESCAPE ...
+    (CONCAT(...) on MySQL, in the shape of comprehensions/all). The rows checks select the
+    expected rows on PostgreSQL 16 and 17 and DuckDB 1.4.5, 1.5.6 and 2.0.0; the suite excepts
+    MySQL from them. Spark cannot be run here; it has POSITION(substr IN str).
+
+- id: comprehensions/exists_starts_with_element
+  dialects: [sqlite, bigquery]
+  reason: >-
+    Real defect. EXISTS (SELECT 1 FROM (SELECT value AS p FROM json_each(json_array('5_', 'Al'))) AS _t WHERE POSITION(p IN name) = 1)
+    fails on SQLite, which has no POSITION ("no such table: name"). BigQuery has no
+    POSITION(... IN ...) either (STRPOS), so POSITION(p IN name) = 1 does not run there.
+
+- id: comprehensions/map_then_exists
+  dialects: [mysql]
+  reason: >-
+    Real defect. The map() is an array that JSON_TABLE unnests:
+    (SELECT COUNT(*) FROM (SELECT value AS y FROM JSON_TABLE((SELECT JSON_ARRAYAGG(CONCAT(x, '!')) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t), '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE y = 'good!') > 0
+    fails on MySQL 8.0 and 8.4: "Unknown column 'string_list' in 'a table function argument'".
+
+- id: comprehensions/map_then_exists
+  dialects: [sqlite]
+  reason: >-
+    Text only, same shape as comprehensions/all; the rows check selects the expected rows:
+    EXISTS (SELECT 1 FROM (SELECT value AS y FROM json_each((SELECT json_group_array(x || '!') FROM (SELECT value AS x FROM json_each(string_list)) AS _t))) AS _t WHERE y = 'good!').
+
+- id: comprehensions/filter_then_exists
+  dialects: [mysql]
+  reason: >-
+    Real defect, as comprehensions/map_then_exists:
+    (SELECT COUNT(*) FROM (SELECT value AS y FROM JSON_TABLE((SELECT JSON_ARRAYAGG(x) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE x != 'bad'), '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE y = 'good') > 0
+    fails on MySQL 8.0 and 8.4: "Unknown column 'string_list' in 'a table function argument'".
+
+- id: comprehensions/filter_then_exists
+  dialects: [sqlite]
+  reason: >-
+    Text only, same shape as comprehensions/all; the rows check selects the expected rows:
+    EXISTS (SELECT 1 FROM (SELECT value AS y FROM json_each((SELECT json_group_array(x) FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x != 'bad'))) AS _t WHERE y = 'good').
+
+- id: comprehensions/nested_exists
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite. SQLite:
+    EXISTS (SELECT 1 FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE EXISTS (SELECT 1 FROM (SELECT value AS y FROM json_each(string_list)) AS _t WHERE x != y)).
+
+- id: comprehensions/nesting_at_limit
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all, three levels deep; the rows checks select the
+    expected rows on MySQL 8.0 and 8.4 and on SQLite.
+
+- id: comprehensions/nesting_over_limit
+  reason: >-
+    Real defect. Four nested comprehensions convert, where the suite expects limit-exceeded:
+    the library's limit is 5, not 3. PostgreSQL:
+    EXISTS (SELECT 1 FROM UNNEST(string_list) AS a WHERE EXISTS (SELECT 1 FROM UNNEST(string_list) AS b WHERE EXISTS (SELECT 1 FROM UNNEST(string_list) AS c WHERE EXISTS (SELECT 1 FROM UNNEST(string_list) AS d WHERE a = d)))).
+
+- id: comprehensions/exists_negated
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite. SQLite:
+    NOT EXISTS (SELECT 1 FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x = 'a').
+
+# ----- json -----
+
+- id: json/json_has_nested_field
+  dialects: [postgresql]
+  reason: >-
+    Real defect. jsonb_extract_path_text(product.metadata, 'specs', 'color') IS NOT NULL is NULL
+    where the key holds JSON null: PostgreSQL 16 and 17 select [1, 2], the suite expects [1, 2, 5].
+
+- id: json/json_string_concat_left
+  dialects: [postgresql, duckdb]
+  reason: >-
+    Real defect. 'x' || page->>'title' = 'xhome' is read as ('x' || page)->>'title': PostgreSQL 16
+    and 17 fail with "invalid input syntax for type json", DuckDB 1.4.5, 1.5.6 and 2.0.0 with
+    "Malformed JSON ... Input: "x{"title":"home"}"".
+
+- id: json/json_string_concat_right
+  dialects: [duckdb]
+  reason: >-
+    Text only. page->>'title' || '!' = 'about!', where the suite expects the access in
+    parentheses; the rows check selects the expected rows on DuckDB 1.4.5, 1.5.6 and 2.0.0.
+
+- id: json/json_in_list
+  dialects: [duckdb]
+  reason: >-
+    Text only. page->>'title' = ANY(['home', 'test']), where the suite expects the access in
+    parentheses; the rows check selects the expected rows on DuckDB 1.4.5, 1.5.6 and 2.0.0.
+
+- id: json/json_int_comparison
+  dialects: [bigquery]
+  reason: >-
+    Real defect. (JSON_VALUE(string_int_map, '$.two'))::FLOAT64 > 1: BigQuery has no :: cast, so
+    this is a syntax error there; the suite expects CAST(... AS FLOAT64).
+
+- id: json/json_int_arithmetic
+  dialects: [postgresql, duckdb, bigquery]
+  reason: >-
+    Real defect. A JSON number in arithmetic is not converted: string_int_map->>'one' + 1 = 2
+    fails on PostgreSQL 16 and 17 ("invalid input syntax for type integer: "one"", read as
+    ->>('one' + 1)) and on DuckDB 1.4.5, 1.5.6 and 2.0.0 ("Could not choose a best candidate
+    function for the function call "+(STRING_LITERAL, INTEGER_LITERAL)""). BigQuery:
+    JSON_VALUE(string_int_map, '$.one') + 1 = 2, and BigQuery has no + for STRING and INT64.
+
+- id: json/json_int_arithmetic
+  dialects: [mysql, sqlite, spark]
+  reason: >-
+    Text only. string_int_map->>'$.one' + 1 = 2 on MySQL, json_extract(string_int_map, '$.one') + 1 = 2
+    on SQLite and get_json_object(string_int_map, '$.one') + 1 = 2 on Spark, where the suite
+    expects the value converted with + 0 first. The rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite; Spark converts a string operand of + to a number.
+
+- id: json/json_int_compared_with_expression
+  dialects: [bigquery]
+  reason: >-
+    Real defect. COALESCE(ARRAY_LENGTH(string_list), 0) = (JSON_VALUE(string_int_map, '$.one'))::FLOAT64:
+    BigQuery has no :: cast. (The COALESCE is the text-only difference of arrays/size_list.)
+
+- id: json/json_list_exists
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: >-
+    Real defect. A comprehension over a list held in JSON unnests the JSON value:
+    EXISTS (SELECT 1 FROM UNNEST(doc->'labels') AS l WHERE l = 'x') fails on PostgreSQL 16 and 17
+    ("function unnest(jsonb) does not exist") and on DuckDB 1.4.5, 1.5.6 and 2.0.0 ("UNNEST
+    requires a single list as input"). BigQuery: UNNEST(JSON_QUERY(doc, '$.labels')), and
+    UNNEST takes an array, not a JSON string; Spark: EXPLODE(get_json_object(doc, '$.labels')),
+    and EXPLODE takes an array or map, not a string.
+
+- id: json/json_list_exists
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite. MySQL also reads the list with doc->'$.labels' where the
+    suite has doc->>'$.labels':
+    (SELECT COUNT(*) FROM (SELECT value AS l FROM JSON_TABLE(doc->'$.labels', '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE l = 'x') > 0.
+
+- id: json/json_list_size
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: >-
+    Real defect. size() of a list held in JSON is the array length of a JSON value:
+    COALESCE(ARRAY_LENGTH(doc->'labels', 1), 0) = 2 fails on PostgreSQL 16 and 17 ("function
+    array_length(jsonb, integer) does not exist"), COALESCE(array_length(doc->'labels'), 0) = 2
+    on DuckDB 1.4.5, 1.5.6 and 2.0.0 ("No function matches ... 'array_length(JSON)'"). BigQuery:
+    ARRAY_LENGTH(JSON_QUERY(doc, '$.labels')) of a string; Spark: size(get_json_object(...)) of a
+    string.
+
+- id: json/json_array_exists
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: >-
+    Real defect, as json/json_list_exists, over the JSON array column product.tags:
+    EXISTS (SELECT 1 FROM UNNEST(product.tags) AS t WHERE t LIKE 'elec%' ESCAPE E'\\') fails on
+    PostgreSQL 16 and 17 ("function unnest(jsonb) does not exist"), and the DuckDB form on
+    1.4.5, 1.5.6 and 2.0.0 ("UNNEST requires a single list as input"). BigQuery UNNEST and Spark
+    EXPLODE are given the JSON column itself.
+
+- id: json/json_array_exists
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite.
+
+- id: json/json_array_all
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: >-
+    Real defect, as json/json_array_exists:
+    NOT EXISTS (SELECT 1 FROM UNNEST(product.tags) AS t WHERE NOT (t != 'toys')) fails on
+    PostgreSQL 16 and 17 and on DuckDB 1.4.5, 1.5.6 and 2.0.0.
+
+- id: json/json_array_all
+  dialects: [mysql, sqlite]
+  reason: >-
+    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
+    MySQL 8.0 and 8.4 and on SQLite.
+
 # ----- operators -----
 
 - id: operators/modulo
@@ -121,3 +338,37 @@
     MySQL 8.0 and 8.4, SQLite and DuckDB 1.4.5, 1.5.6 and 2.0.0. Spark cannot be run here; its
     documentation defines expr1 % expr2 as the remainder, the same as MOD. (BigQuery, which has
     no % operator, gets MOD(5, 3).)
+
+- id: operators/list_concat_in
+  dialects: [sqlite]
+  reason: >-
+    Real defect. The suite expects unsupported-dialect-feature on SQLite (SPEC.md, "Lists on
+    SQLite"); the library converts: 1 IN (SELECT value FROM json_each(json_array(1) || json_array(2, 3))),
+    where || joins the JSON text into [1][2,3].
+
+- id: operators/list_concat_literals_membership
+  dialects: [sqlite]
+  reason: >-
+    Real defect, as operators/list_concat_in:
+    age IN (SELECT value FROM json_each(json_array(17) || json_array(45))).
+
+- id: operators/list_concat_columns_in
+  dialects: [sqlite]
+  reason: >-
+    Real defect, as operators/list_concat_in:
+    'unique' IN (SELECT value FROM json_each(tags || string_list)).
+
+# ----- strings -----
+
+- id: strings/index_of
+  dialects: [sqlite, bigquery]
+  reason: >-
+    Real defect. CASE WHEN POSITION('o' IN name) > 0 THEN POSITION('o' IN name) - 1 ELSE -1 END = 1
+    fails on SQLite, which has no POSITION ("no such table: name"); BigQuery has no
+    POSITION(... IN ...) either. The suite expects INSTR(name, 'o') and STRPOS(name, 'o').
+
+- id: strings/reverse
+  dialects: [sqlite]
+  reason: >-
+    Real defect. The suite expects unsupported-dialect-feature on SQLite, which has no REVERSE;
+    the library converts: REVERSE(name) = 'boB'.
