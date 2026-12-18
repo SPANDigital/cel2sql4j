@@ -29,15 +29,25 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      # Includes the text checks of the shared conformance suite (conformance/).
       - name: Build and test
         run: ./gradlew build
+
+      - name: Conformance summary
+        if: always()
+        run: |
+          if [ -f build/reports/conformance/test.txt ]; then
+            { echo '```'; cat build/reports/conformance/test.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: test-results-java-${{ matrix.java }}
-          path: build/reports/tests/test/
+          path: |
+            build/reports/tests/test/
+            build/reports/conformance/
           retention-days: 14
 
   integration-test:
@@ -57,13 +67,46 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      # Includes the rows checks of the shared conformance suite, on all four engines.
       - name: Run integration tests
         run: ./gradlew integrationTest
+
+      - name: Conformance summary
+        if: always()
+        run: |
+          if [ -f build/reports/conformance/integrationTest.txt ]; then
+            { echo '```'; cat build/reports/conformance/integrationTest.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload integration test results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: integration-test-results
-          path: build/reports/tests/integrationTest/
+          path: |
+            build/reports/tests/integrationTest/
+            build/reports/conformance/
           retention-days: 14
+
+  # The copy of the conformance suite under conformance/ must be exactly the
+  # suite at the ref in conformance/VERSION: cases are changed in the suite's
+  # own repository, never here. gaps.yaml is this repository's and is not synced.
+  conformance-pin:
+    name: Conformance suite is pinned verbatim
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Sync the suite at the pinned ref
+        run: scripts/sync-conformance.sh
+
+      - name: Check that nothing changed
+        run: |
+          status=$(git status --porcelain -- conformance)
+          if [ -n "$status" ]; then
+            echo "conformance/ differs from the suite at $(cat conformance/VERSION):"
+            echo "$status"
+            git diff -- conformance
+            exit 1
+          fi

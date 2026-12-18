@@ -28,22 +28,17 @@ class Cel2SqlSparkTest {
             // Comparisons + boolean/null inlining behave the same as other dialects.
             Arguments.of("string_eq",       "name == \"Alice\"",         "name = 'Alice'"),
             Arguments.of("int_gt",          "age > 21",                  "age > 21"),
-            Arguments.of("bool_true",       "active == true",            "active IS TRUE"),
-            Arguments.of("null_check",      "null_var == null",          "null_var IS NULL"),
             Arguments.of("and_logic",       "age > 18 && active",        "age > 18 AND active"),
             Arguments.of("or_logic",        "name == \"a\" || name == \"b\"", "name = 'a' OR name = 'b'"),
 
             // String functions: concat() / RLIKE / LOCATE / LIKE.
             Arguments.of("concat",          "name + \"_x\"",             "concat(name, '_x')"),
             Arguments.of("contains",        "name.contains(\"li\")",     "LOCATE('li', name) > 0"),
-            Arguments.of("starts_with",     "name.startsWith(\"a\")",    "name LIKE 'a%' ESCAPE '\\\\'"),
             Arguments.of("ends_with",       "name.endsWith(\"e\")",      "name LIKE '%e' ESCAPE '\\\\'"),
             Arguments.of("regex_match",     "name.matches(\"^a.*z$\")",  "name RLIKE '^a.*z$'"),
 
-            // Arrays: array literal / array_contains / COALESCE(size).
-            Arguments.of("array_literal",   "[1, 2, 3][0] == 1",         "array(1, 2, 3)[0] = 1"),
+            // Arrays: array_contains / COALESCE(size).
             Arguments.of("array_membership","\"x\" in tags",             "array_contains(tags, 'x')"),
-            Arguments.of("array_size",      "size(string_list)",         "COALESCE(size(string_list), 0)"),
             Arguments.of("array_size_method","string_list.size()",       "COALESCE(size(string_list), 0)"),
 
             // Timestamps: EXTRACT(... FROM ts), with the dayofweek -1 adjustment.
@@ -146,9 +141,6 @@ class Cel2SqlSparkTest {
 
     static Stream<Arguments> sparkInListTests() {
         return Stream.of(
-            Arguments.of("string_in_literal",
-                    "name in [\"a\", \"b\", \"c\"]",
-                    "array_contains(array('a', 'b', 'c'), name)"),
             Arguments.of("int_in_literal",
                     "age in [1, 2, 3]",
                     "array_contains(array(1, 2, 3), age)")

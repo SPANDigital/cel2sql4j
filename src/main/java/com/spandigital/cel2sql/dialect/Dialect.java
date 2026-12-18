@@ -23,8 +23,25 @@ public interface Dialect {
     /** Writes a string literal in the dialect's syntax. */
     void writeStringLiteral(StringBuilder w, String value);
 
-    /** Writes a byte array literal in the dialect's syntax. */
+    /**
+     * Writes a byte array literal in the dialect's syntax. The literal may be binary only where
+     * something else gives it a type, such as a comparison with a bytes value: on PostgreSQL and
+     * DuckDB an untyped {@code '\x...'} is text. See {@link #writeTypedBytesLiteral}.
+     */
     void writeBytesLiteral(StringBuilder w, byte[] value) throws ConversionException;
+
+    /**
+     * Writes a byte array literal that is a binary value by itself, for a place where nothing
+     * else gives the literal its type. The converter uses it for the operand of {@code size()}
+     * only; everywhere else it writes {@link #writeBytesLiteral}.
+     *
+     * <p>The default is {@link #writeBytesLiteral}, which is right for a dialect whose bytes
+     * literal is binary by itself ({@code X'...'}, {@code b"..."}). PostgreSQL writes
+     * {@code '\x...'::bytea} and DuckDB {@code '\xHH\xHH'::BLOB}.</p>
+     */
+    default void writeTypedBytesLiteral(StringBuilder w, byte[] value) throws ConversionException {
+        writeBytesLiteral(w, value);
+    }
 
     /**
      * Writes a parameter placeholder.
@@ -37,11 +54,144 @@ public interface Dialect {
     /** Writes a string concatenation expression. */
     void writeStringConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException;
 
-    /** Writes a regex match expression. */
+    /**
+     * Writes CEL's {@code lhs % rhs}, the remainder of an integer division whose sign follows
+     * the dividend. The default is the infix operator {@code lhs % rhs}. A dialect without that
+     * operator, such as BigQuery, overrides it with {@code MOD(lhs, rhs)}.
+     */
+    default void writeModulo(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        writeLHS.write();
+        w.append(" % ");
+        writeRHS.write();
+    }
+
+    /**
+     * Writes CEL's list concatenation {@code lhs + rhs}. The default is the infix operator
+     * {@code lhs || rhs}, which joins native arrays. A dialect that stores lists as JSON, or
+     * where {@code ||} means something else, overrides it: on MySQL {@code ||} is logical OR,
+     * so lists are joined with {@code JSON_MERGE_PRESERVE(lhs, rhs)}.
+     */
+    default void writeListConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        writeLHS.write();
+        w.append(" || ");
+        writeRHS.write();
+    }
+
+    /**
+     * Writes a regex match against a literal pattern, already converted by
+     * {@link #convertRegex}. {@code caseInsensitive} is true when the CEL pattern began with
+     * {@code (?i)}, which {@code convertRegex} removed from {@code pattern}: the dialect must
+     * make the match ignore case, by an operator, a match option or by putting the flag back.
+     */
     void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException;
+
+    /**
+     * Writes a regex match whose pattern is an expression, such as a column, not a literal.
+     * The pattern cannot be checked or translated, so it is passed to the engine unchanged,
+     * with the same operator or function the dialect uses for a literal pattern. The default
+     * is PostgreSQL's {@code target ~ pattern}; every other dialect overrides it.
+     */
+    default void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" ~ ");
+        writePattern.write();
+    }
 
     /** Writes the LIKE escape clause. */
     void writeLikeEscape(StringBuilder w);
+
+    /**
+     * Writes CEL's {@code target.startsWith(prefix)} where the prefix is an expression, not a
+     * literal: a {@code LIKE} whose pattern escapes the LIKE metacharacters of the prefix at run
+     * time and appends {@code %}. The default is
+     * {@code target LIKE REPLACE(REPLACE(REPLACE(prefix, '\', '\\'), '%', '\%'), '_', '\_') || '%'}
+     * followed by {@link #writeLikeEscape}, with every literal written by
+     * {@link #writeStringLiteral}. A dialect where {@code ||} does not join strings overrides it:
+     * MySQL writes {@code CONCAT(<escaped prefix>, '%')}.
+     */
+    default void writeStartsWithExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePrefix)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" LIKE ");
+        writeEscapedLikePrefix(w, writePrefix);
+        w.append(" || ");
+        writeStringLiteral(w, "%");
+        writeLikeEscape(w);
+    }
+
+    /**
+     * Writes {@code REPLACE(REPLACE(REPLACE(prefix, '\', '\\'), '%', '\%'), '_', '\_')}, the
+     * prefix with the LIKE metacharacters escaped by a backslash, for
+     * {@link #writeStartsWithExpression}.
+     */
+    default void writeEscapedLikePrefix(StringBuilder w, SqlWriter writePrefix) throws ConversionException {
+        w.append("REPLACE(REPLACE(REPLACE(");
+        writePrefix.write();
+        w.append(", ");
+        writeStringLiteral(w, "\\");
+        w.append(", ");
+        writeStringLiteral(w, "\\\\");
+        w.append("), ");
+        writeStringLiteral(w, "%");
+        w.append(", ");
+        writeStringLiteral(w, "\\%");
+        w.append("), ");
+        writeStringLiteral(w, "_");
+        w.append(", ");
+        writeStringLiteral(w, "\\_");
+        w.append(')');
+    }
+
+    /**
+     * Writes the 1-based position of {@code needle} in {@code haystack}, 0 when it is absent.
+     * The default is {@code POSITION(needle IN haystack)}. SQLite has no {@code POSITION} and
+     * writes {@code INSTR(haystack, needle)}; BigQuery writes {@code STRPOS(haystack, needle)}.
+     */
+    default void writeStringPosition(StringBuilder w, SqlWriter writeNeedle, SqlWriter writeHaystack)
+            throws ConversionException {
+        w.append("POSITION(");
+        writeNeedle.write();
+        w.append(" IN ");
+        writeHaystack.write();
+        w.append(')');
+    }
+
+    /**
+     * Writes the reverse of a string: {@code REVERSE(x)}, the default. SQLite has no such
+     * function and refuses it.
+     */
+    default void writeReverse(StringBuilder w, SqlWriter writeStr) throws ConversionException {
+        w.append("REVERSE(");
+        writeStr.write();
+        w.append(')');
+    }
+
+    /**
+     * Writes a CEL int that becomes a start or a length of {@code SUBSTRING}: the operand of
+     * {@code charAt()}, the operands of {@code substring()} and the offsets of {@code indexOf()}
+     * and {@code lastIndexOf()}. The default writes it as it is. PostgreSQL's {@code SUBSTRING}
+     * takes {@code integer} and has no {@code bigint} overload, so it casts anything but an
+     * integer literal: a bound {@code long} parameter, which JDBC sends as {@code int8}, a
+     * {@code BIGINT} column, or an expression over either.
+     */
+    default void writeSubstringIntArg(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        writeExpr.write();
+    }
+
+    /**
+     * Writes the start of {@code substring(start, end)} where it is subtracted in the length,
+     * {@code end - start}, when the start is not a literal. It must be subtracted whole, so the
+     * default writes {@link #writeSubstringIntArg} in parentheses:
+     * {@code LENGTH(name) - (LENGTH(name) - 2)}. PostgreSQL overrides it with
+     * {@link #writeSubstringIntArg} alone, whose {@code CAST(x AS INTEGER)} already keeps it in
+     * one piece.
+     */
+    default void writeSubstringIntSubtrahend(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append('(');
+        writeSubstringIntArg(w, writeExpr);
+        w.append(')');
+    }
 
     /** Writes an array membership test. */
     void writeArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException;
@@ -51,6 +201,21 @@ public interface Dialect {
     /** Writes a cast to numeric type. */
     void writeCastToNumeric(StringBuilder w);
 
+    /**
+     * Writes a JSON value whose CEL type is a number as a number: the extracted text that
+     * {@code writeValue} writes, converted wherever it appears (compared with a literal or an
+     * expression, or an operand of arithmetic). The default is {@code (value)} followed by
+     * {@link #writeCastToNumeric}: {@code (x->>'k')::numeric}, {@code (x->>'$.k') + 0}.
+     * BigQuery, which has no {@code ::} cast, writes {@code CAST(value AS FLOAT64)}
+     * (cel2sql-conformance SPEC.md, "JSON numbers").
+     */
+    default void writeJSONNumber(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append('(');
+        writeValue.write();
+        w.append(')');
+        writeCastToNumeric(w);
+    }
+
     /** Writes a type name for CAST expressions. */
     void writeTypeName(StringBuilder w, String celTypeName);
 
@@ -59,6 +224,40 @@ public interface Dialect {
 
     /** Writes a cast to timestamp type. */
     void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException;
+
+    /**
+     * Writes the conversion of a boolean expression to an integer: CEL {@code int(bool)}.
+     * The default is {@code CAST(expr AS <int type>)}. A dialect overrides it when its
+     * integer type cannot be cast from a boolean.
+     */
+    default void writeBoolToIntCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("CAST(");
+        writeExpr.write();
+        w.append(" AS ");
+        writeTypeName(w, "int");
+        w.append(')');
+    }
+
+    /**
+     * Writes the conversion of a boolean expression to a string: CEL {@code string(bool)},
+     * which is {@code "true"} or {@code "false"}, and NULL for a NULL boolean. The default is
+     * {@code CAST(expr AS <string type>)}. A dialect whose booleans are the integers 1 and 0
+     * overrides it, because the cast would give {@code '1'} or {@code '0'}; see
+     * {@link SqlEmitters#writeBoolNameCase}.
+     *
+     * @param writeExpr    writes the boolean expression
+     * @param writeNotExpr writes its negation, {@code NOT expr}, with parentheses where the
+     *                     expression needs them; null when the expression is a boolean literal,
+     *                     which cannot be NULL
+     */
+    default void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr, SqlWriter writeNotExpr)
+            throws ConversionException {
+        w.append("CAST(");
+        writeExpr.write();
+        w.append(" AS ");
+        writeTypeName(w, "string");
+        w.append(')');
+    }
 
     // --- Arrays ---
 
@@ -85,6 +284,69 @@ public interface Dialect {
     /** Writes JSON field access. */
     void writeJSONFieldAccess(StringBuilder w, SqlWriter writeBase, String fieldName, boolean isFinal) throws ConversionException;
 
+    /**
+     * Writes access to a value inside a JSON column or variable: {@code path} holds the keys
+     * from the JSON value that {@code writeBase} writes down to the field, at least one.
+     * {@code isFinal} asks for the last step as text; every earlier step must yield JSON.
+     *
+     * <p>The default chains {@link #writeJSONFieldAccess} once per key, with {@code isFinal}
+     * false for all but the last. A dialect whose JSON operators cannot be chained, or whose
+     * chain needs parentheses, overrides it.</p>
+     */
+    default void writeJSONPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException("a JSON path needs at least one key");
+        }
+        writeJSONPathStep(this, w, writeBase, path, path.size(), isFinal);
+    }
+
+    /**
+     * Writes a JSON access, as {@link #writeJSONPathAccess} does, that is an operand of a
+     * comparison ({@code =}, {@code !=}, {@code <}, {@code <=}, {@code >}, {@code >=},
+     * {@code IS [NOT] NULL/TRUE/FALSE}, {@code IN}, {@code = ANY}) in a place where something
+     * may precede it in the same expression. The converter calls
+     * {@link #writeJSONPathAccess} instead in the two places where nothing can: the left
+     * operand of a comparison that is the whole condition, or the whole of a parenthesized
+     * group, as the operand of {@code NOT} is.
+     *
+     * <p>The default is {@link #writeJSONPathAccess}. DuckDB overrides it: before 2.0 its
+     * {@code ->} and {@code ->>} bind more loosely than an operator to their left, so
+     * {@code age > 30 AND page->>'title' = 'test'} and {@code 'test' = page->>'title'} are
+     * misread there, and a single-step access is parenthesized (cel2sql-conformance SPEC.md,
+     * "JSON access on DuckDB").</p>
+     */
+    default void writeJSONComparisonOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        writeJSONPathAccess(w, writeBase, path, isFinal);
+    }
+
+    /**
+     * Writes a JSON access, as {@link #writeJSONPathAccess} does, that is an operand of string
+     * concatenation. The default is {@link #writeJSONPathAccess}. PostgreSQL overrides it:
+     * {@code ->>} and {@code ||} have the same precedence there and associate to the left, so
+     * {@code 'x' || page->>'title'} is {@code ('x' || page)->>'title'}, and the right operand
+     * is parenthesized. DuckDB writes {@link #writeJSONComparisonOperand}, because before 2.0
+     * its {@code ->>} binds more loosely than an operator on either side.
+     *
+     * @param leftOperand true for the left operand of the concatenation
+     */
+    default void writeJSONConcatOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal,
+                                        boolean leftOperand) throws ConversionException {
+        writeJSONPathAccess(w, writeBase, path, isFinal);
+    }
+
+    private static void writeJSONPathStep(Dialect dialect, StringBuilder w, SqlWriter writeBase, List<String> path,
+                                          int length, boolean isFinal) throws ConversionException {
+        if (length == 1) {
+            dialect.writeJSONFieldAccess(w, writeBase, path.get(0), isFinal);
+            return;
+        }
+        dialect.writeJSONFieldAccess(w,
+                () -> writeJSONPathStep(dialect, w, writeBase, path, length - 1, false),
+                path.get(length - 1), isFinal);
+    }
+
     /** Writes a JSON key existence check. */
     void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException;
 
@@ -96,6 +358,21 @@ public interface Dialect {
 
     /** Writes a JSON path extraction function. */
     void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException;
+
+    /**
+     * Writes the presence test of a path of two or more keys in a JSON value, {@code has(x.a.b)},
+     * knowing whether the value is {@code jsonb}. The default ignores {@code isJSONB} and calls
+     * {@link #writeJSONExtractPath(StringBuilder, List, SqlWriter)}. PostgreSQL overrides it:
+     * {@code json} has no {@code jsonb_extract_path}, so there it is a chain of {@code ->},
+     * {@code x->'a'->'b' IS NOT NULL}.
+     *
+     * @param isJSONB whether the value is {@code jsonb} rather than {@code json}, where the
+     *                dialect tells them apart
+     */
+    default void writeJSONExtractPath(StringBuilder w, boolean isJSONB, List<String> pathSegments,
+                                      SqlWriter writeRoot) throws ConversionException {
+        writeJSONExtractPath(w, pathSegments, writeRoot);
+    }
 
     /** Writes a JSON array membership test for the IN operator. */
     void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException;
@@ -111,8 +388,75 @@ public interface Dialect {
     /** Writes an INTERVAL expression from a variable. */
     void writeInterval(StringBuilder w, SqlWriter writeValue, String unit) throws ConversionException;
 
-    /** Writes a timestamp field extraction expression. */
+    /**
+     * Writes the length of a string in characters: CEL {@code size(string)}. The default is
+     * {@code LENGTH(expr)}. A dialect whose {@code LENGTH} counts bytes overrides it. It is
+     * not used for {@code bytes} values, whose size is their length in bytes: see
+     * {@link #writeBytesLength}.
+     */
+    default void writeStringLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("LENGTH(");
+        writeExpr.write();
+        w.append(')');
+    }
+
+    /**
+     * Writes the length of a bytes value in bytes: CEL {@code size(bytes)}, chosen by the
+     * checked CEL type of the operand. The default is {@code LENGTH(expr)}, which counts the
+     * bytes of a binary value on PostgreSQL, MySQL, SQLite, BigQuery and Spark. DuckDB, which
+     * has no {@code LENGTH} for a {@code BLOB}, writes {@code octet_length(expr)}.
+     */
+    default void writeBytesLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("LENGTH(");
+        writeExpr.write();
+        w.append(')');
+    }
+
+    /**
+     * Writes the extraction of one field of a timestamp. {@code writeTZ} is null, or writes the
+     * time zone the field is to be read in; a dialect that cannot convert between time zones
+     * throws rather than ignore it.
+     *
+     * <p>{@code part} is one of the names below, and the expression written must have exactly
+     * this value, whatever the database's own field of that name returns. A dialect that
+     * cannot express a part throws.</p>
+     * <ul>
+     *   <li>{@code YEAR}: the year</li>
+     *   <li>{@code MONTH}: 1 to 12</li>
+     *   <li>{@code DAY}: day of the month, 1 to 31</li>
+     *   <li>{@code DOY}: day of the year, 1 to 366</li>
+     *   <li>{@code DOW}: day of the week, 0 for Sunday to 6 for Saturday</li>
+     *   <li>{@code HOUR}, {@code MINUTE}: 0 to 23, 0 to 59</li>
+     *   <li>{@code SECOND}: 0 to 59, a whole number: a fraction of a second is dropped</li>
+     *   <li>{@code MILLISECOND}: the milliseconds within the second, 0 to 999</li>
+     * </ul>
+     *
+     * <p>The converter subtracts one from {@code MONTH}, {@code DAY} and {@code DOY} for the CEL
+     * accessors that count from zero ({@code getMonth}, {@code getDayOfMonth},
+     * {@code getDayOfYear}). When the accessor is an operand of {@code + - * / %} or unary
+     * minus, the converter puts it in parentheses if, and only if, its SQL is more than one
+     * term: if {@link #isCompoundExtract} says so for {@code part}, or a {@code - 1} was
+     * appended. So the expression written here need not be parenthesized, and one that is
+     * (BigQuery's {@code (EXTRACT(DAYOFWEEK FROM x) - 1)}) gets no second pair.</p>
+     */
     void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException;
+
+    /**
+     * Reports whether the SQL that {@link #writeExtract} writes for {@code part}, with or
+     * without a time zone, has an operator at its top level, outside every pair of parentheses:
+     * {@code DAYOFWEEK(x) - 1} or {@code EXTRACT(MILLISECONDS FROM x) % 1000} does;
+     * {@code EXTRACT(DOW FROM x)}, {@code FLOOR(EXTRACT(SECOND FROM x))} and
+     * {@code (EXTRACT(DAYOFWEEK FROM x) - 1)} do not. The converter parenthesizes such an
+     * accessor as an operand of an arithmetic operator, and no other.
+     *
+     * <p>The default answers true for {@code DOW} and {@code MILLISECOND}, the parts the
+     * converter parenthesized before this method existed, so a dialect that does not override
+     * it keeps its output. Every built-in dialect overrides it with the shape of its own
+     * forms.</p>
+     */
+    default boolean isCompoundExtract(String part) {
+        return "DOW".equals(part) || "MILLISECOND".equals(part);
+    }
 
     /** Writes timestamp arithmetic. */
     void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException;
@@ -177,6 +521,80 @@ public interface Dialect {
         w.append("NOT EXISTS (SELECT 1 FROM ");
         writeBody.write();
         w.append(')');
+    }
+
+    /**
+     * Writes a reference to the element of a comprehension, the variable that
+     * {@link #writeComprehensionSource} named {@code iterVar}. The default is the bare name,
+     * which is right where the source yields the element as a column of that name
+     * ({@code UNNEST(x) AS iterVar}). MySQL and SQLite name the row of a table function
+     * ({@code JSON_TABLE(...) AS x}, {@code json_each(...) AS x}), so the element is its
+     * {@code value} column: {@code x.value}.
+     */
+    default void writeComprehensionElement(StringBuilder w, String iterVar) {
+        w.append(iterVar);
+    }
+
+    /**
+     * Writes the source of a comprehension over an array held in JSON (a JSON column, or a value
+     * inside a JSON column or variable), with each element as text, named {@code iterVar} as
+     * {@link #writeComprehensionSource} names it. The default is
+     * {@link #writeJSONArrayElements} with {@code asText} followed by {@code AS iterVar}:
+     * {@code jsonb_array_elements_text(x) AS iterVar} on PostgreSQL. DuckDB overrides it for its
+     * column alias, {@code UNNEST(CAST(x AS VARCHAR[])) AS _t(iterVar)}.
+     *
+     * @param isJSONB whether the value is {@code jsonb} rather than {@code json}, where the
+     *                dialect tells them apart
+     */
+    default void writeJSONArrayComprehensionSource(StringBuilder w, SqlWriter writeArray, boolean isJSONB,
+                                                   String iterVar) throws ConversionException {
+        writeJSONArrayElements(w, isJSONB, true, writeArray);
+        w.append(" AS ").append(iterVar);
+    }
+
+    /**
+     * Writes the source of a comprehension over an array held in JSON, as
+     * {@link #writeJSONArrayComprehensionSource(StringBuilder, SqlWriter, boolean, String)} does
+     * when {@code asText} is true. When it is false each element is a JSON value, as for an
+     * array of objects whose fields the comprehension reads ({@code items.exists(i, has(i.sku))}):
+     * the default is {@link #writeJSONArrayElements} without {@code asText} followed by
+     * {@code AS iterVar}, {@code jsonb_array_elements(x) AS iterVar} on PostgreSQL.
+     *
+     * @param isJSONB whether the value is {@code jsonb} rather than {@code json}, where the
+     *                dialect tells them apart
+     * @param asText  whether each element is given as text rather than as JSON
+     */
+    default void writeJSONArrayComprehensionSource(StringBuilder w, SqlWriter writeArray, boolean isJSONB,
+                                                   boolean asText, String iterVar) throws ConversionException {
+        if (asText) {
+            writeJSONArrayComprehensionSource(w, writeArray, isJSONB, iterVar);
+            return;
+        }
+        writeJSONArrayElements(w, isJSONB, false, writeArray);
+        w.append(" AS ").append(iterVar);
+    }
+
+    /**
+     * Whether the array that a comprehension over a list held in JSON ranges over is read with
+     * its last step as text ({@code doc->>'$.labels'}) rather than as JSON
+     * ({@code doc->'$.labels'}). The default is false. MySQL answers true: {@code JSON_TABLE}
+     * takes the text of a JSON array as well as the JSON value, and the text is the form the
+     * conformance suite expects there.
+     */
+    default boolean readsJSONArrayComprehensionRangeAsText() {
+        return false;
+    }
+
+    /**
+     * Whether a {@code map()} or {@code filter()} that is the range of another comprehension is
+     * written as a derived table, {@code (SELECT <element> AS value FROM <source> [WHERE ...]) AS y},
+     * instead of an array the outer comprehension unnests. The default is false. MySQL answers
+     * true: {@code JSON_TABLE} cannot take a subquery that refers to a column of the outer query
+     * ("Unknown column ... in 'a table function argument'"), and the outer comprehension refers
+     * to the rows of the derived table by {@link #writeComprehensionElement}, {@code y.value}.
+     */
+    default boolean writesComprehensionRangeAsDerivedTable() {
+        return false;
     }
 
     /** Writes the prefix before the transform expression in an array-building subquery. */

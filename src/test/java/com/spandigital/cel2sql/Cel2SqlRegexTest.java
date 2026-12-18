@@ -29,35 +29,15 @@ class Cel2SqlRegexTest {
 
     static Stream<Arguments> regexTests() {
         return Stream.of(
-            // simple_match: regex operator syntax differs per dialect
-            Arguments.of("simple_match", "name.matches(\"a+\")", "PostgreSQL", PG,
-                "name ~ 'a+'"),
-            Arguments.of("simple_match", "name.matches(\"a+\")", "MySQL", MYSQL,
-                "name REGEXP 'a+'"),
-            Arguments.of("simple_match", "name.matches(\"a+\")", "DuckDB", DUCKDB,
-                "name ~ 'a+'"),
-            Arguments.of("simple_match", "name.matches(\"a+\")", "BigQuery", BQ,
-                "REGEXP_CONTAINS(name, 'a+')"),
+            // case_insensitive: DuckDB before 2.0 has no ~* operator; regexp_matches takes the 'i' option
+            Arguments.of("case_insensitive", "name.matches(\"(?i)abc\")", "PostgreSQL", PG,
+                "name ~* 'abc'"),
+            Arguments.of("case_insensitive", "name.matches(\"(?i)abc\")", "DuckDB", DUCKDB,
+                "regexp_matches(name, 'abc', 'i')"),
 
-            // word_boundary: PG converts \b to \y, others keep \b
-            Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "PostgreSQL", PG,
-                "name ~ '\\ytest\\y'"),
-            Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "MySQL", MYSQL,
-                "name REGEXP '\\btest\\b'"),
-            Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "DuckDB", DUCKDB,
-                "name ~ '\\btest\\b'"),
-            Arguments.of("word_boundary", "name.matches(\"\\\\btest\\\\b\")", "BigQuery", BQ,
-                "REGEXP_CONTAINS(name, '\\btest\\b')"),
-
-            // digit_class: PG converts \d to [[:digit:]], others keep \d
-            Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "PostgreSQL", PG,
-                "name ~ '[[:digit:]]{3}-[[:digit:]]{4}'"),
-            Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "MySQL", MYSQL,
-                "name REGEXP '\\d{3}-\\d{4}'"),
-            Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "DuckDB", DUCKDB,
-                "name ~ '\\d{3}-\\d{4}'"),
-            Arguments.of("digit_class", "name.matches(\"\\\\d{3}-\\\\d{4}\")", "BigQuery", BQ,
-                "REGEXP_CONTAINS(name, '\\d{3}-\\d{4}')")
+            // CEL's function form matches(string, pattern) is the member form, inside a condition
+            Arguments.of("function_style_in_condition", "age > 1 && matches(name, \"a\")", "DuckDB", DUCKDB,
+                "age > 1 AND regexp_matches(name, 'a')")
         );
     }
 

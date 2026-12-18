@@ -14,6 +14,7 @@ import com.spandigital.cel2sql.error.ConversionException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * PostgreSQL dialect implementation.
@@ -22,6 +23,9 @@ import java.util.Set;
  * <p>Ported from the Go {@code dialect/postgres/postgres.go} implementation.</p>
  */
 public final class PostgresDialect implements Dialect, IndexAdvisor {
+
+    /** An optionally signed run of digits, as the converter writes an integer constant. */
+    private static final Pattern INTEGER_LITERAL = Pattern.compile("-?[0-9]+");
 
     public PostgresDialect() {
     }
@@ -46,6 +50,16 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append('\'');
     }
 
+    /**
+     * {@code '\x...'::bytea}. An untyped {@code '\x...'} is text unless something, such as a
+     * comparison with a bytea, gives it a type, and {@code LENGTH} of it counts characters.
+     */
+    @Override
+    public void writeTypedBytesLiteral(StringBuilder w, byte[] value) {
+        writeBytesLiteral(w, value);
+        w.append("::bytea");
+    }
+
     @Override
     public void writeParamPlaceholder(StringBuilder w, int paramIndex) {
         w.append('$').append(paramIndex);
@@ -62,7 +76,7 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
-        SqlEmitters.writeInfixRegex(w, writeTarget, caseInsensitive ? " ~* " : " ~ ", pattern);
+        SqlEmitters.writeInfixRegex(w, writeTarget, caseInsensitive ? " ~* " : " ~ ", pattern, this::writeStringLiteral);
     }
 
     @Override
@@ -96,6 +110,18 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
             case "uint" -> w.append("BIGINT");
             default -> w.append(celTypeName.toUpperCase());
         }
+    }
+
+    /**
+     * PostgreSQL casts boolean to integer but not to bigint ("cannot cast type boolean to
+     * bigint"), so {@code int(bool)} is {@code CAST(expr AS INTEGER)}. The result is 0 or 1,
+     * and compares and combines with bigint values as usual.
+     */
+    @Override
+    public void writeBoolToIntCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("CAST(");
+        writeExpr.write();
+        w.append(" AS INTEGER)");
     }
 
     @Override
@@ -159,6 +185,23 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         SqlEmitters.writeArrowJsonAccess(w, writeBase, fieldName, isFinal, PostgresDialect::escapeJSONFieldName);
     }
 
+    /**
+     * {@code ->>} and {@code ||} have the same precedence and associate to the left, so a JSON
+     * access that is the right operand of {@code ||} is parenthesized:
+     * {@code 'x' || (page->>'title')}, not {@code ('x' || page)->>'title'}.
+     */
+    @Override
+    public void writeJSONConcatOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal,
+                                       boolean leftOperand) throws ConversionException {
+        if (leftOperand) {
+            writeJSONPathAccess(w, writeBase, path, isFinal);
+            return;
+        }
+        w.append('(');
+        writeJSONPathAccess(w, writeBase, path, isFinal);
+        w.append(')');
+    }
+
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         writeBase.write();
@@ -190,12 +233,34 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
-        w.append("jsonb_extract_path_text(");
+        // Not jsonb_extract_path_text: it gives SQL NULL for a key whose value is JSON null,
+        // and such a key is present. jsonb_extract_path gives the JSON value null.
+        w.append("jsonb_extract_path(");
         writeRoot.write();
         for (String segment : pathSegments) {
             w.append(", '").append(escapeJSONFieldName(segment)).append('\'');
         }
         w.append(") IS NOT NULL");
+    }
+
+    /**
+     * On {@code jsonb}, {@link #writeJSONExtractPath(StringBuilder, List, SqlWriter)}. {@code json}
+     * has no {@code jsonb_extract_path} ("function jsonb_extract_path(json, ...) does not exist"),
+     * so on it the path is a chain of {@code ->}, {@code x->'a'->'b' IS NOT NULL}: {@code ->} gives
+     * the JSON value null for a key whose value is null, which is present.
+     */
+    @Override
+    public void writeJSONExtractPath(StringBuilder w, boolean isJSONB, List<String> pathSegments,
+                                     SqlWriter writeRoot) throws ConversionException {
+        if (isJSONB) {
+            writeJSONExtractPath(w, pathSegments, writeRoot);
+            return;
+        }
+        writeRoot.write();
+        for (String segment : pathSegments) {
+            w.append("->'").append(escapeJSONFieldName(segment)).append('\'');
+        }
+        w.append(" IS NOT NULL");
     }
 
     @Override
@@ -218,19 +283,55 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeDuration(StringBuilder w, long value, String unit) {
-        w.append("INTERVAL ").append(value).append(' ').append(unit);
+        // PostgreSQL requires the quantity and unit to be quoted. The unquoted
+        // form INTERVAL 1 HOUR, which MySQL and others accept, is a syntax error.
+        w.append("INTERVAL '").append(value).append(' ').append(unit).append('\'');
     }
 
+    /**
+     * Writes a PostgreSQL interval from a quantity and a unit.
+     *
+     * <p>PostgreSQL has no {@code INTERVAL expr UNIT} form. A whole-number
+     * quantity is written as {@code INTERVAL 'n UNIT'}; any other expression is
+     * multiplied by a one-unit interval, {@code (expr) * INTERVAL '1 UNIT'}.</p>
+     */
     @Override
     public void writeInterval(StringBuilder w, SqlWriter writeValue, String unit) throws ConversionException {
-        w.append("INTERVAL ");
+        int start = w.length();
         writeValue.write();
-        w.append(' ').append(unit);
+        String quantity = w.substring(start);
+        w.setLength(start);
+        if (INTEGER_LITERAL.matcher(quantity).matches()) {
+            w.append("INTERVAL '").append(quantity).append(' ').append(unit).append('\'');
+        } else {
+            w.append('(').append(quantity).append(") * INTERVAL '1 ").append(unit).append('\'');
+        }
+    }
+
+    /** Only {@code FLOOR(EXTRACT(MILLISECONDS FROM x)) % 1000} has an operator at its top level. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return "MILLISECOND".equals(part);
     }
 
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
-        SqlEmitters.writeExtractWithPostgresDow(w, part, writeExpr, writeTZ);
+        switch (part) {
+            // EXTRACT(SECOND ...) keeps the fraction of a second: 7.123.
+            case "SECOND" -> {
+                w.append("FLOOR(");
+                SqlEmitters.writeStandardExtract(w, "SECOND", writeExpr, writeTZ);
+                w.append(')');
+            }
+            // EXTRACT(MILLISECONDS ...) is the seconds and their fraction, in milliseconds: 7123.
+            case "MILLISECOND" -> {
+                w.append("FLOOR(");
+                SqlEmitters.writeStandardExtract(w, "MILLISECONDS", writeExpr, writeTZ);
+                w.append(") % 1000");
+            }
+            // EXTRACT(DOW ...) is 0 for Sunday, as in CEL.
+            default -> SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
+        }
     }
 
     @Override
@@ -249,6 +350,32 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append(" IN ");
         writeHaystack.write();
         w.append(") > 0");
+    }
+
+    /**
+     * Writes a start or a length of {@code SUBSTRING}, which PostgreSQL declares only for
+     * {@code integer}: {@code SUBSTRING(text, bigint)} does not exist, and bigint does not
+     * convert to integer implicitly. An integer literal is written as it is; anything else (a
+     * bound parameter, which JDBC's {@code setLong} sends as bigint, a BIGINT column, an
+     * expression over either) is cast, {@code CAST(x AS INTEGER)}. A value beyond the integer
+     * range fails with "integer out of range", where CEL would fail on an index beyond the string.
+     */
+    @Override
+    public void writeSubstringIntArg(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        int start = w.length();
+        writeExpr.write();
+        String value = w.substring(start);
+        if (INTEGER_LITERAL.matcher(value).matches()) {
+            return;
+        }
+        w.setLength(start);
+        w.append("CAST(").append(value).append(" AS INTEGER)");
+    }
+
+    /** {@link #writeSubstringIntArg} alone: {@code CAST(x AS INTEGER)} keeps the start in one piece. */
+    @Override
+    public void writeSubstringIntSubtrahend(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        writeSubstringIntArg(w, writeExpr);
     }
 
     @Override

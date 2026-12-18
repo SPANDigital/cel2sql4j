@@ -35,8 +35,20 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeStringLiteral(StringBuilder w, String value) {
-        String escaped = value.replace("'", "''");
-        w.append('\'').append(escaped).append('\'');
+        w.append('\'').append(escapeStringLiteral(value)).append('\'');
+    }
+
+    /**
+     * Escapes a value for use inside a single-quoted MySQL string literal.
+     *
+     * <p>MySQL treats a backslash inside a quoted string as an escape character
+     * unless the {@code NO_BACKSLASH_ESCAPES} SQL mode is enabled, which it is
+     * not by default. A value ending in a backslash would otherwise swallow the
+     * quote that follows it and let the rest of the value run on as SQL, so
+     * backslashes are doubled before the quote itself is escaped.</p>
+     */
+    static String escapeStringLiteral(String value) {
+        return value.replace("\\", "\\\\").replace("'", "''");
     }
 
     @Override
@@ -64,12 +76,53 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
-        SqlEmitters.writeInfixRegex(w, writeTarget, " REGEXP ", pattern);
+        if (caseInsensitive) {
+            // REGEXP follows the column's collation, which may compare case-sensitively;
+            // match type 'i' ignores case whatever the collation.
+            w.append("REGEXP_LIKE(");
+            writeTarget.write();
+            w.append(", ");
+            writeStringLiteral(w, pattern);
+            w.append(", 'i')");
+            return;
+        }
+        SqlEmitters.writeInfixRegex(w, writeTarget, " REGEXP ", pattern, this::writeStringLiteral);
+    }
+
+    @Override
+    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" REGEXP ");
+        writePattern.write();
+    }
+
+    /** {@code ||} is logical OR on MySQL; lists are JSON arrays, joined by {@code JSON_MERGE_PRESERVE}. */
+    @Override
+    public void writeListConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        w.append("JSON_MERGE_PRESERVE(");
+        writeLHS.write();
+        w.append(", ");
+        writeRHS.write();
+        w.append(')');
     }
 
     @Override
     public void writeLikeEscape(StringBuilder w) {
         w.append(" ESCAPE '\\\\'");
+    }
+
+    /** {@code ||} is logical OR on MySQL: the pattern is {@code CONCAT(<escaped prefix>, '%')}. */
+    @Override
+    public void writeStartsWithExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePrefix)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" LIKE CONCAT(");
+        writeEscapedLikePrefix(w, writePrefix);
+        w.append(", ");
+        writeStringLiteral(w, "%");
+        w.append(')');
+        writeLikeEscape(w);
     }
 
     @Override
@@ -99,6 +152,21 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
             case "uint" -> w.append("UNSIGNED");
             default -> w.append(celTypeName.toUpperCase());
         }
+    }
+
+    /** MySQL has no boolean type: TRUE is 1, and {@code CAST(TRUE AS CHAR)} is {@code '1'}. */
+    @Override
+    public void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr, SqlWriter writeNotExpr)
+            throws ConversionException {
+        SqlEmitters.writeBoolNameCase(w, writeExpr, writeNotExpr);
+    }
+
+    /** MySQL's {@code LENGTH} counts bytes; {@code CHAR_LENGTH} counts characters. */
+    @Override
+    public void writeStringLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("CHAR_LENGTH(");
+        writeExpr.write();
+        w.append(')');
     }
 
     @Override
@@ -168,6 +236,24 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /**
+     * MySQL allows {@code ->} and {@code ->>} only directly after a column, so a nested access
+     * is one path: {@code col->>'$.a.b'}.
+     */
+    @Override
+    public void writeJSONPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException("a JSON path needs at least one key");
+        }
+        writeBase.write();
+        w.append(isFinal ? "->>'$" : "->'$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('\'');
+    }
+
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         String escapedField = escapeJSONFieldName(fieldName);
@@ -178,9 +264,10 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException {
+        // A TEXT column is NULL for an element that is an object; a JSON column keeps it.
         w.append("JSON_TABLE(");
         writeExpr.write();
-        w.append(", '$[*]' COLUMNS(value TEXT PATH '$'))");
+        w.append(asText ? ", '$[*]' COLUMNS(value TEXT PATH '$'))" : ", '$[*]' COLUMNS(value JSON PATH '$'))");
     }
 
     @Override
@@ -233,20 +320,50 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(' ').append(unit);
     }
 
+    /** {@code DAYOFWEEK(x) - 1} and {@code EXTRACT(MICROSECOND FROM x) DIV 1000} have an operator at their top level. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return "DOW".equals(part) || "MILLISECOND".equals(part);
+    }
+
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
-        boolean isDOW = "DOW".equals(part);
-        if (isDOW) {
-            w.append("(DAYOFWEEK(");
-            writeExpr.write();
-            if (writeTZ != null) {
-                w.append(" AT TIME ZONE ");
-                writeTZ.write();
+        // MySQL has no AT TIME ZONE. With a zone, the timestamp is converted first and the
+        // field is read from the result.
+        SqlWriter writeLocal = writeTZ == null ? writeExpr : () -> writeConvertTZ(w, writeExpr, writeTZ);
+        switch (part) {
+            // DAYOFWEEK is 1 for Sunday; CEL has 0 for Sunday.
+            case "DOW" -> {
+                w.append("DAYOFWEEK(");
+                writeLocal.write();
+                w.append(") - 1");
             }
-            w.append(") + 5) % 7");
-        } else {
-            SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
+            // EXTRACT has no day-of-year field on MySQL.
+            case "DOY" -> {
+                w.append("DAYOFYEAR(");
+                writeLocal.write();
+                w.append(')');
+            }
+            // EXTRACT has no millisecond field on MySQL; MICROSECOND is the fraction of the second.
+            case "MILLISECOND" -> {
+                SqlEmitters.writeStandardExtract(w, "MICROSECOND", writeLocal, null);
+                w.append(" DIV 1000");
+            }
+            default -> SqlEmitters.writeStandardExtract(w, part, writeLocal, null);
         }
+    }
+
+    /**
+     * Writes {@code CONVERT_TZ(expr, '+00:00', tz)}: the timestamp, taken as UTC, in the zone
+     * {@code tz}. A named zone needs the server's time zone tables; without them CONVERT_TZ
+     * returns NULL.
+     */
+    private static void writeConvertTZ(StringBuilder w, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
+        w.append("CONVERT_TZ(");
+        writeExpr.write();
+        w.append(", '+00:00', ");
+        writeTZ.write();
+        w.append(')');
     }
 
     @Override
@@ -267,16 +384,19 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(") > 0");
     }
 
+    /**
+     * MySQL has no function that splits a string into an array. {@code JSON_ARRAY(str)} ignores
+     * the delimiter, and building JSON text by replacing the delimiter breaks when it occurs
+     * inside an escape that {@code JSON_QUOTE} writes, so split() is refused.
+     */
     @Override
     public void writeSplit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim) throws ConversionException {
-        w.append("JSON_ARRAY(");
-        writeStr.write();
-        w.append(')');
+        throw ConversionException.of("Unsupported operation", "string split is not supported in MySQL");
     }
 
     @Override
     public void writeSplitWithLimit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim, long limit) throws ConversionException {
-        writeSplit(w, writeStr, writeDelim);
+        throw ConversionException.of("Unsupported operation", "string split is not supported in MySQL");
     }
 
     @Override
@@ -305,13 +425,25 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(", '$[*]' COLUMNS(value TEXT PATH '$'))");
     }
 
+    /** The source is {@code JSON_TABLE(...) AS x}, a row whose {@code value} column is the element. */
     @Override
-    public void writeComprehensionSource(StringBuilder w, SqlWriter writeSource, String iterVar) throws ConversionException {
-        // JSON_TABLE is table-valued, so the value column is renamed to iterVar
-        // through a derived table (JSON_TABLE itself requires an alias).
-        w.append("(SELECT value AS ").append(iterVar).append(" FROM ");
-        writeUnnest(w, writeSource);
-        w.append(" AS jt) AS _t");
+    public void writeComprehensionElement(StringBuilder w, String iterVar) {
+        w.append(iterVar).append(".value");
+    }
+
+    /**
+     * True: JSON_TABLE cannot take a subquery that refers to a column of the outer query, so a
+     * map() or filter() that is the range of another comprehension is a derived table.
+     */
+    @Override
+    public boolean writesComprehensionRangeAsDerivedTable() {
+        return true;
+    }
+
+    /** True: {@code JSON_TABLE(doc->>'$.labels', ...)}, the form the conformance suite expects. */
+    @Override
+    public boolean readsJSONArrayComprehensionRangeAsText() {
+        return true;
     }
 
     @Override
@@ -432,7 +564,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     // --- Internal helpers ---
 
     private static String escapeJSONFieldName(String fieldName) {
-        return fieldName.replace("'", "''");
+        return escapeStringLiteral(fieldName);
     }
 
     private static String sanitizeIndexName(String column) {
