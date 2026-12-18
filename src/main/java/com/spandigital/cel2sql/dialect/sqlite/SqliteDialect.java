@@ -70,6 +70,32 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(" ESCAPE '\\'");
     }
 
+    /**
+     * Refused: a list is JSON text on SQLite, and SQLite has no function that joins two JSON
+     * arrays; {@code ||} joins their text, {@code [1][2,3]}, which is not JSON.
+     */
+    @Override
+    public void writeListConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        throw ConversionException.of("Unsupported operation", "list concatenation is not supported in SQLite");
+    }
+
+    /** SQLite has no {@code POSITION}: {@code INSTR(haystack, needle)}. */
+    @Override
+    public void writeStringPosition(StringBuilder w, SqlWriter writeNeedle, SqlWriter writeHaystack)
+            throws ConversionException {
+        w.append("INSTR(");
+        writeHaystack.write();
+        w.append(", ");
+        writeNeedle.write();
+        w.append(')');
+    }
+
+    /** Refused: SQLite has no function that reverses a string. */
+    @Override
+    public void writeReverse(StringBuilder w, SqlWriter writeStr) throws ConversionException {
+        throw ConversionException.of("Unsupported operation", "string reverse is not supported in SQLite");
+    }
+
     @Override
     public void writeArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
         writeElem.write();
@@ -96,6 +122,13 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             case "uint" -> w.append("INTEGER");
             default -> w.append(celTypeName.toUpperCase());
         }
+    }
+
+    /** SQLite has no boolean type: TRUE is 1, and {@code CAST(TRUE AS TEXT)} is {@code '1'}. */
+    @Override
+    public void writeBoolToStringCast(StringBuilder w, SqlWriter writeExpr, SqlWriter writeNotExpr)
+            throws ConversionException {
+        SqlEmitters.writeBoolNameCase(w, writeExpr, writeNotExpr);
     }
 
     @Override
@@ -213,8 +246,27 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append("||' ").append(unit.toLowerCase()).append("s'");
     }
 
+    /** Every form is one {@code CAST(... AS INTEGER)}. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return false;
+    }
+
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
+        if (writeTZ != null) {
+            // SQLite has no time zone data. Ignoring the zone would return the UTC field.
+            throw ConversionException.of("Unsupported operation",
+                    "timestamp accessors with a time zone are not supported in SQLite");
+        }
+        if ("MILLISECOND".equals(part)) {
+            // strftime('%f') is the seconds with three decimals, "07.123": the digits after the
+            // point are the milliseconds.
+            w.append("CAST(substr(strftime('%f', ");
+            writeExpr.write();
+            w.append("), 4) AS INTEGER)");
+            return;
+        }
         String format = switch (part) {
             case "YEAR" -> "%Y";
             case "MONTH" -> "%m";
@@ -224,7 +276,6 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             case "SECOND" -> "%S";
             case "DOY" -> "%j";
             case "DOW" -> "%w";
-            case "MILLISECONDS" -> "%f";
             default -> throw ConversionException.of("Unsupported operation",
                     "unsupported extract part: " + part);
         };
@@ -235,16 +286,38 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException {
+        // SQLite has no interval type: a duration is a datetime() modifier such
+        // as '+1 hours', and subtracting one means writing the modifier with the
+        // opposite sign. Prefixing the modifier with another sign does not work,
+        // because '-+1 hours' is not a valid modifier and makes datetime()
+        // return NULL.
         w.append("datetime(");
         writeTS.write();
         w.append(", ");
+        int start = w.length();
+        writeDur.write();
         if ("-".equals(op)) {
-            w.append("'-'||");
-            writeDur.write();
-        } else {
-            writeDur.write();
+            negateModifier(w, start);
         }
         w.append(')');
+    }
+
+    /**
+     * Flips the sign of the datetime() modifier that begins at offset
+     * {@code start} in {@code w}. Modifiers are written by {@link #writeDuration}
+     * and {@link #writeInterval}, which both open with a quote followed by an
+     * explicit sign.
+     */
+    private static void negateModifier(StringBuilder w, int start) {
+        if (w.length() < start + 2 || w.charAt(start) != '\'') {
+            return;
+        }
+        char sign = w.charAt(start + 1);
+        if (sign == '+') {
+            w.setCharAt(start + 1, '-');
+        } else if (sign == '-') {
+            w.setCharAt(start + 1, '+');
+        }
     }
 
     // --- String Functions ---
@@ -294,11 +367,10 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /** The source is {@code json_each(...) AS x}, a row whose {@code value} column is the element. */
     @Override
-    public void writeComprehensionSource(StringBuilder w, SqlWriter writeSource, String iterVar) throws ConversionException {
-        w.append("(SELECT value AS ").append(iterVar).append(" FROM ");
-        writeUnnest(w, writeSource);
-        w.append(") AS _t");
+    public void writeComprehensionElement(StringBuilder w, String iterVar) {
+        w.append(iterVar).append(".value");
     }
 
     @Override

@@ -1,0 +1,496 @@
+package com.spandigital.cel2sql;
+
+import com.spandigital.cel2sql.dialect.Dialect;
+import com.spandigital.cel2sql.dialect.bigquery.BigQueryDialect;
+import com.spandigital.cel2sql.dialect.duckdb.DuckDbDialect;
+import com.spandigital.cel2sql.dialect.mysql.MySqlDialect;
+import com.spandigital.cel2sql.dialect.postgres.PostgresDialect;
+import com.spandigital.cel2sql.dialect.spark.SparkDialect;
+import com.spandigital.cel2sql.dialect.sqlite.SqliteDialect;
+import com.spandigital.cel2sql.error.ConversionException;
+import dev.cel.common.CelFunctionDecl;
+import dev.cel.common.CelOverloadDecl;
+import dev.cel.common.types.ListType;
+import dev.cel.common.types.SimpleType;
+import dev.cel.compiler.CelCompiler;
+import dev.cel.compiler.CelCompilerFactory;
+import dev.cel.extensions.CelExtensions;
+import dev.cel.parser.CelStandardMacro;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import java.util.List;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Conversions where a dialect's SQL does not mean what the plain form would suggest:
+ * booleans cast to int and to string, the length of a string in characters, and timestamp
+ * accessors that take a time zone.
+ */
+class Cel2SqlDialectSemanticsTest {
+
+    private static final Dialect PG = new PostgresDialect();
+    private static final Dialect MYSQL = new MySqlDialect();
+    private static final Dialect SQLITE = new SqliteDialect();
+    private static final Dialect DUCKDB = new DuckDbDialect();
+    private static final Dialect BQ = new BigQueryDialect();
+    private static final Dialect SPARK = new SparkDialect();
+
+    /** Variables of each type involved, the strings extension, and the cast int(bool). */
+    private static final CelCompiler COMPILER = CelCompilerFactory.standardCelCompilerBuilder()
+        .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
+        .addVar("name", SimpleType.STRING)
+        .addVar("suffix", SimpleType.STRING)
+        .addVar("age", SimpleType.INT)
+        .addVar("height", SimpleType.DOUBLE)
+        .addVar("adult", SimpleType.BOOL)
+        .addVar("active", SimpleType.BOOL)
+        .addVar("data", SimpleType.BYTES)
+        .addVar("tags", ListType.create(SimpleType.STRING))
+        .addVar("created_at", SimpleType.TIMESTAMP)
+        .addVar("zone", SimpleType.STRING)
+        .addLibraries(CelExtensions.strings())
+        .addFunctionDeclarations(CelFunctionDecl.newFunctionDeclaration("int",
+            CelOverloadDecl.newGlobalOverload("int_from_bool", SimpleType.INT, SimpleType.BOOL)))
+        .build();
+
+    private static String convert(String cel, Dialect dialect) throws Exception {
+        return Cel2Sql.convert(COMPILER.compile(cel).getAst(), ConvertOptions.defaults().withDialect(dialect));
+    }
+
+    private static Arguments c(String cel, String dialectName, Dialect dialect, String sql) {
+        return Arguments.of(cel, dialectName, dialect, sql);
+    }
+
+    // ===== int(bool) =====
+
+    static Stream<Arguments> boolToInt() {
+        return Stream.of(
+            // PostgreSQL cannot cast boolean to bigint; it can to integer.
+            c("int(age > 18) == 1", "PostgreSQL", PG, "CAST(age > 18 AS INTEGER) = 1"),
+            c("int(adult && active) == 0", "PostgreSQL", PG, "CAST(adult AND active AS INTEGER) = 0"),
+            c("int(adult) + age > 18", "PostgreSQL", PG, "CAST(adult AS INTEGER) + age > 18"),
+            // Every other source type keeps the 64-bit type on PostgreSQL.
+            c("int(name) == 1", "PostgreSQL", PG, "CAST(name AS BIGINT) = 1"),
+            c("int(\"42\") == 42", "PostgreSQL", PG, "CAST('42' AS BIGINT) = 42"),
+            c("int(height) == 1", "PostgreSQL", PG, "CAST(height AS BIGINT) = 1"),
+            c("int(created_at) > 0", "PostgreSQL", PG, "EXTRACT(EPOCH FROM created_at)::bigint > 0"),
+            // The other dialects cast a boolean to their integer type as before.
+            c("int(adult) == 1", "Spark", SPARK, "CAST(adult AS BIGINT) = 1"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("boolToInt")
+    void boolToInt(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    // ===== string(bool) =====
+
+    static Stream<Arguments> boolToString() {
+        return Stream.of(
+            // MySQL and SQLite have no boolean type: a cast would give '1' or '0'. A literal
+            // cannot be NULL and takes the short form.
+            c("string(false) == \"false\"", "MySQL", MYSQL, "CASE WHEN FALSE THEN 'true' ELSE 'false' END = 'false'"),
+            // Anything else can be NULL, and NULL must stay NULL: there is no ELSE.
+            c("string(adult) == \"true\"", "MySQL", MYSQL,
+                "CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END = 'true'"),
+            c("string(adult) == \"true\"", "SQLite", SQLITE,
+                "CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END = 'true'"),
+            // The negation is parenthesized where NOT would otherwise bind to part of it.
+            c("string(age > 18) == \"false\"", "MySQL", MYSQL,
+                "CASE WHEN age > 18 THEN 'true' WHEN NOT (age > 18) THEN 'false' END = 'false'"),
+            c("string(adult || active) == \"true\"", "MySQL", MYSQL,
+                "CASE WHEN adult OR active THEN 'true' WHEN NOT (adult OR active) THEN 'false' END = 'true'"),
+            c("string(age > 18) == \"false\"", "SQLite", SQLITE,
+                "CASE WHEN age > 18 THEN 'true' WHEN NOT (age > 18) THEN 'false' END = 'false'"),
+            // Other source types are still cast.
+            c("string(age) == \"1\"", "MySQL", MYSQL, "CAST(age AS CHAR) = '1'"),
+            c("string(age) == \"1\"", "SQLite", SQLITE, "CAST(age AS TEXT) = '1'"),
+            // Dialects with a boolean type cast it to 'true' or 'false' themselves.
+            c("string(adult) == \"true\"", "PostgreSQL", PG, "CAST(adult AS TEXT) = 'true'"),
+            c("string(adult) == \"true\"", "DuckDB", DUCKDB, "CAST(adult AS VARCHAR) = 'true'"),
+            c("string(adult) == \"true\"", "BigQuery", BQ, "CAST(adult AS STRING) = 'true'"),
+            c("string(adult) == \"true\"", "Spark", SPARK, "CAST(adult AS STRING) = 'true'"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("boolToString")
+    void boolToString(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    // ===== size(string) and size(bytes) =====
+
+    static Stream<Arguments> stringLength() {
+        return Stream.of(
+            // MySQL's LENGTH counts bytes, so a string is measured with CHAR_LENGTH.
+            c("size(\"test\") == 4", "MySQL", MYSQL, "CHAR_LENGTH('test') = 4"),
+            c("name.size() == 3", "MySQL", MYSQL, "CHAR_LENGTH(name) = 3"),
+            c("size(name + suffix) == 3", "MySQL", MYSQL, "CHAR_LENGTH(CONCAT(name, suffix)) = 3"),
+            // The size of a bytes value is its length in bytes, which LENGTH gives.
+            c("data.size() == 4", "MySQL", MYSQL, "LENGTH(data) = 4"),
+            c("size(b\"abc\") == 3", "MySQL", MYSQL, "LENGTH(X'616263') = 3"),
+            // A list is not a string.
+            c("size(tags) == 1", "MySQL", MYSQL, "COALESCE(JSON_LENGTH(tags), 0) = 1"),
+            // The same length is used wherever a string's length is computed.
+            c("name.endsWith(suffix)", "MySQL", MYSQL, "RIGHT(name, CHAR_LENGTH(suffix)) = suffix"),
+            c("name.lastIndexOf(suffix) == 1", "MySQL", MYSQL,
+                "CASE WHEN POSITION(REVERSE(suffix) IN REVERSE(name)) > 0 THEN CHAR_LENGTH(name)"
+                    + " - POSITION(REVERSE(suffix) IN REVERSE(name)) - CHAR_LENGTH(suffix) + 1 ELSE -1 END = 1"),
+            // Elsewhere LENGTH already counts characters.
+            c("name.endsWith(suffix)", "PostgreSQL", PG, "RIGHT(name, LENGTH(suffix)) = suffix"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("stringLength")
+    void stringLength(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    // ===== size(bytes) =====
+
+    /** The literals measured below: their CEL source and the bytes they hold. */
+    private static final String UTF8 = "b\"\\xc3\\xab\"";       // ë in UTF-8, two bytes
+    private static final String UTF8_TEXT = "b\"ë\"";             // the same bytes, written as text
+    private static final String ESCAPES = "b\"'\\\\\\x00\"";     // a quote, a backslash and a zero byte
+
+    static Stream<Arguments> bytesLength() {
+        return Stream.of(
+            // A bytes column: LENGTH counts its bytes, except on DuckDB, which has no LENGTH for a
+            // BLOB and counts them with octet_length.
+            c("data.size() == 4", "DuckDB", DUCKDB, "octet_length(data) = 4"),
+            // A bytes literal, which nothing else gives a type, is written as a binary value.
+            c(UTF8 + ".size() == 2", "PostgreSQL", PG, "LENGTH('\\xc3ab'::bytea) = 2"),
+            // Text in a bytes literal is its UTF-8 encoding.
+            c("size(" + UTF8_TEXT + ") == 2", "PostgreSQL", PG, "LENGTH('\\xc3ab'::bytea) = 2"),
+            c("size(" + UTF8_TEXT + ") == 2", "DuckDB", DUCKDB, "octet_length('\\xC3\\xAB'::BLOB) = 2"),
+            // Every byte is escaped: a quote, a backslash and a zero byte never reach the SQL as such.
+            c("size(" + ESCAPES + ") == 3", "PostgreSQL", PG, "LENGTH('\\x275c00'::bytea) = 3"),
+            c("size(" + ESCAPES + ") == 3", "MySQL", MYSQL, "LENGTH(X'275c00') = 3"),
+            c("size(" + ESCAPES + ") == 3", "SQLite", SQLITE, "LENGTH(X'275c00') = 3"),
+            c("size(" + ESCAPES + ") == 3", "DuckDB", DUCKDB, "octet_length('\\x27\\x5C\\x00'::BLOB) = 3"),
+            c("size(" + ESCAPES + ") == 3", "BigQuery", BQ, "LENGTH(b\"\\047\\134\\000\") = 3"),
+            c("size(" + ESCAPES + ") == 3", "Spark", SPARK, "LENGTH(X'275C00') = 3"),
+            c("size(b\"\") == 0", "PostgreSQL", PG, "LENGTH('\\x'::bytea) = 0"),
+            c("size(b\"\") == 0", "DuckDB", DUCKDB, "octet_length(''::BLOB) = 0"),
+            // Elsewhere the literal is untyped and takes the other operand's type.
+            c("data == b\"ab\"", "PostgreSQL", PG, "data = '\\x6162'"),
+            c("data == b\"ab\"", "DuckDB", DUCKDB, "data = '\\x6162'"),
+            // The size of a bytes cast is measured as any other bytes value.
+            c("size(bytes(name)) == 3", "DuckDB", DUCKDB, "octet_length(CAST(name AS BLOB)) = 3"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("bytesLength")
+    void bytesLength(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    static Stream<Arguments> bytesLengthParameterized() {
+        return Stream.of(
+            c("size(" + UTF8 + ") == 2", "PostgreSQL", PG, "LENGTH($1) = $2"),
+            c("size(" + UTF8 + ") == 2", "MySQL", MYSQL, "LENGTH(?) = ?"),
+            c("size(" + UTF8 + ") == 2", "SQLite", SQLITE, "LENGTH(?) = ?"),
+            c("size(" + UTF8 + ") == 2", "DuckDB", DUCKDB, "octet_length($1) = $2"),
+            c("size(" + UTF8 + ") == 2", "BigQuery", BQ, "LENGTH(@p1) = @p2"),
+            c("size(" + UTF8 + ") == 2", "Spark", SPARK, "LENGTH(?) = ?"));
+    }
+
+    /** With parameters, the literal is a bound byte array, which the driver sends as binary. */
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("bytesLengthParameterized")
+    void bytesLengthParameterized(String cel, String dialectName, Dialect dialect, String expected)
+            throws Exception {
+        ConvertResult result = Cel2Sql.convertParameterized(COMPILER.compile(cel).getAst(),
+            ConvertOptions.defaults().withDialect(dialect));
+        assertThat(result.sql()).isEqualTo(expected);
+        assertThat(result.parameters()).hasSize(2);
+        assertThat((byte[]) result.parameters().get(0)).containsExactly((byte) 0xc3, (byte) 0xab);
+        assertThat(result.parameters().get(1)).isEqualTo(2L);
+    }
+
+    // ===== timestamp accessors with a time zone =====
+
+    /** Every accessor that takes a zone, with the MySQL expression it reads the field with. */
+    private static final List<String[]> ZONED_ACCESSORS = List.of(
+        new String[] {"getFullYear", "EXTRACT(YEAR FROM %s)"},
+        new String[] {"getMonth", "EXTRACT(MONTH FROM %s) - 1"},
+        new String[] {"getDate", "EXTRACT(DAY FROM %s)"},
+        new String[] {"getDayOfMonth", "EXTRACT(DAY FROM %s) - 1"},
+        new String[] {"getHours", "EXTRACT(HOUR FROM %s)"},
+        new String[] {"getMinutes", "EXTRACT(MINUTE FROM %s)"},
+        new String[] {"getSeconds", "EXTRACT(SECOND FROM %s)"},
+        new String[] {"getMilliseconds", "EXTRACT(MICROSECOND FROM %s) DIV 1000"},
+        new String[] {"getDayOfYear", "DAYOFYEAR(%s) - 1"},
+        new String[] {"getDayOfWeek", "DAYOFWEEK(%s) - 1"});
+
+    static Stream<Arguments> zonedAccessors() {
+        return ZONED_ACCESSORS.stream().map(a -> Arguments.of(a[0], a[1]));
+    }
+
+    @ParameterizedTest(name = "{0} [MySQL]")
+    @MethodSource("zonedAccessors")
+    void mysqlConvertsTheZoneBeforeReadingTheField(String accessor, String field) throws Exception {
+        // MySQL has no AT TIME ZONE.
+        assertThat(convert("created_at." + accessor + "(\"Asia/Tokyo\")", MYSQL))
+            .isEqualTo(String.format(field, "CONVERT_TZ(created_at, '+00:00', 'Asia/Tokyo')"));
+        // The zone may be any string expression.
+        assertThat(convert("created_at." + accessor + "(zone)", MYSQL))
+            .isEqualTo(String.format(field, "CONVERT_TZ(created_at, '+00:00', zone)"));
+        // Without a zone nothing changes.
+        assertThat(convert("created_at." + accessor + "()", MYSQL)).isEqualTo(String.format(field, "created_at"));
+    }
+
+    @ParameterizedTest(name = "{0} [MySQL, parameterized]")
+    @MethodSource("zonedAccessors")
+    void mysqlZoneIsAParameter(String accessor, String field) throws Exception {
+        ConvertResult result = Cel2Sql.convertParameterized(
+            COMPILER.compile("created_at." + accessor + "(\"Asia/Tokyo\")").getAst(),
+            ConvertOptions.defaults().withDialect(MYSQL));
+        assertThat(result.sql()).isEqualTo(String.format(field, "CONVERT_TZ(created_at, '+00:00', ?)"));
+        assertThat(result.parameters()).containsExactly("Asia/Tokyo");
+    }
+
+    @ParameterizedTest(name = "{0} [SQLite]")
+    @MethodSource("zonedAccessors")
+    void sqliteRefusesAZone(String accessor, String field) throws Exception {
+        // SQLite has no time zone data: ignoring the zone would return the UTC field.
+        for (String zone : List.of("\"Asia/Tokyo\"", "zone")) {
+            var ast = COMPILER.compile("created_at." + accessor + "(" + zone + ") == 1").getAst();
+            assertThatThrownBy(() -> Cel2Sql.convert(ast, ConvertOptions.defaults().withDialect(SQLITE)))
+                .isInstanceOf(ConversionException.class)
+                .hasMessage("Unsupported operation")
+                .satisfies(e -> assertThat(((ConversionException) e).getInternalDetails())
+                    .isEqualTo("timestamp accessors with a time zone are not supported in SQLite"));
+            assertThatThrownBy(() -> Cel2Sql.convertParameterized(ast, ConvertOptions.defaults().withDialect(SQLITE)))
+                .isInstanceOf(ConversionException.class)
+                .hasMessage("Unsupported operation");
+        }
+    }
+
+    static Stream<Arguments> zoneElsewhere() {
+        return Stream.of(
+            // SQLite without a zone is unchanged.
+            c("created_at.getHours() == 1", "SQLite", SQLITE, "CAST(strftime('%H', created_at) AS INTEGER) = 1"),
+            // Dialects with AT TIME ZONE are unchanged.
+            c("created_at.getHours(\"Asia/Tokyo\") == 1", "PostgreSQL", PG,
+                "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
+            c("created_at.getHours(\"Asia/Tokyo\") == 1", "DuckDB", DUCKDB,
+                "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
+            c("created_at.getHours(\"Asia/Tokyo\") == 1", "BigQuery", BQ,
+                "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
+            c("created_at.getHours(\"Asia/Tokyo\") == 1", "Spark", SPARK,
+                "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("zoneElsewhere")
+    void zoneElsewhere(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    // ===== string positions =====
+
+    /**
+     * The position of a substring goes through Dialect.writeStringPosition: SQLite has no POSITION
+     * (INSTR), BigQuery no POSITION ... IN (STRPOS). indexOf without an offset is in the
+     * conformance suite (strings/index_of); these are the forms it does not assert.
+     */
+    static Stream<Arguments> stringPosition() {
+        return Stream.of(
+            c("name.indexOf(\"o\", 1) == 2", "SQLite", SQLITE,
+                "CASE WHEN INSTR(SUBSTRING(name, 2), 'o') > 0 THEN INSTR(SUBSTRING(name, 2), 'o') + 1 - 1 ELSE -1 END = 2"),
+            c("name.indexOf(\"o\", 1) == 2", "BigQuery", BQ,
+                "CASE WHEN STRPOS(SUBSTRING(name, 2), 'o') > 0 THEN STRPOS(SUBSTRING(name, 2), 'o') + 1 - 1 ELSE -1 END = 2"),
+            c("name.lastIndexOf(suffix) == 1", "BigQuery", BQ,
+                "CASE WHEN STRPOS(REVERSE(name), REVERSE(suffix)) > 0 THEN LENGTH(name)"
+                    + " - STRPOS(REVERSE(name), REVERSE(suffix)) - LENGTH(suffix) + 1 ELSE -1 END = 1"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("stringPosition")
+    void stringPosition(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    // ===== SUBSTRING start and length =====
+
+    private static ConvertResult convertParameterized(String cel, Dialect dialect) throws Exception {
+        return Cel2Sql.convertParameterized(COMPILER.compile(cel).getAst(),
+            ConvertOptions.defaults().withDialect(dialect));
+    }
+
+    /**
+     * PostgreSQL's SUBSTRING takes integer and has no bigint overload; JDBC binds a CEL int with
+     * setLong (int8), so a start or length that is not an integer literal is cast to INTEGER.
+     * Integer literals are written as they were.
+     */
+    static Stream<Arguments> postgresSubstringIntArgsParameterized() {
+        return Stream.of(
+            // A literal offset to indexOf is folded into the position, as a literal start of
+            // substring() is; one that is not a literal is bound and cast.
+            Arguments.of("name.indexOf(\"o\", 2) == 3",
+                "CASE WHEN POSITION($1 IN SUBSTRING(name, 3)) > 0"
+                    + " THEN POSITION($2 IN SUBSTRING(name, 3)) + $3 - 1 ELSE -1 END = $4"),
+            Arguments.of("name.indexOf(\"o\", age - 16) == 1",
+                "CASE WHEN POSITION($1 IN SUBSTRING(name, CAST(age - $2 AS INTEGER) + 1)) > 0"
+                    + " THEN POSITION($3 IN SUBSTRING(name, CAST(age - $4 AS INTEGER) + 1)) + age - $5 - 1 ELSE -1 END = $6"),
+            Arguments.of("name.lastIndexOf(\"o\", 2) == 1",
+                "CASE WHEN LENGTH(name) > $1"
+                    + " AND POSITION(REVERSE($2) IN REVERSE(SUBSTRING(name, 1, CAST($3 AS INTEGER) + LENGTH($4)))) > 0"
+                    + " THEN LENGTH(SUBSTRING(name, 1, CAST($5 AS INTEGER) + LENGTH($6)))"
+                    + " - POSITION(REVERSE($7) IN REVERSE(SUBSTRING(name, 1, CAST($8 AS INTEGER) + LENGTH($9))))"
+                    + " - LENGTH($10) + 1 ELSE -1 END = $11"),
+            Arguments.of("name.substring(size(name) - 2, size(name)) == \"ob\"",
+                "SUBSTRING(name, CAST(LENGTH(name) - $1 AS INTEGER) + 1,"
+                    + " CAST(LENGTH(name) AS INTEGER) - CAST(LENGTH(name) - $2 AS INTEGER)) = $3"),
+            Arguments.of("name.substring(1, size(name)) == \"ob\"",
+                "SUBSTRING(name, 2, CAST(LENGTH(name) AS INTEGER) - CAST($1 AS INTEGER)) = $2"),
+            Arguments.of("name.substring(age - 44) == \"ob\"",
+                "SUBSTRING(name, CAST(age - $1 AS INTEGER) + 1) = $2"),
+            Arguments.of("name.charAt(age - 44) == \"o\"",
+                "SUBSTRING(name, CAST(age - $1 AS INTEGER) + 1, 1) = $2"),
+            Arguments.of("name.substring(1, 3) == \"ob\"", "SUBSTRING(name, 2, 2) = $1"),
+            Arguments.of("name.charAt(1) == \"o\"", "SUBSTRING(name, 2, 1) = $1"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("postgresSubstringIntArgsParameterized")
+    void postgresCastsBoundSubstringArgsToInteger(String cel, String expected) throws Exception {
+        ConvertResult result = convertParameterized(cel, PG);
+        assertThat(result.sql()).isEqualTo(expected);
+        assertThat(result.parameters()).filteredOn(p -> !(p instanceof String)).allMatch(p -> p instanceof Long);
+    }
+
+    static Stream<Arguments> postgresSubstringIntArgsInline() {
+        return Stream.of(
+            Arguments.of("name.indexOf(\"o\", 2) == 3",
+                "CASE WHEN POSITION('o' IN SUBSTRING(name, 3)) > 0"
+                    + " THEN POSITION('o' IN SUBSTRING(name, 3)) + 2 - 1 ELSE -1 END = 3"),
+            Arguments.of("name.lastIndexOf(\"o\", 2) == 1",
+                "CASE WHEN LENGTH(name) > 2 AND POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 2 + LENGTH('o')))) > 0"
+                    + " THEN LENGTH(SUBSTRING(name, 1, 2 + LENGTH('o')))"
+                    + " - POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 2 + LENGTH('o')))) - LENGTH('o') + 1 ELSE -1 END = 1"),
+            // A column offset is cast where it is a SUBSTRING length, and compared as it is.
+            Arguments.of("name.lastIndexOf(\"o\", age) == 1",
+                "CASE WHEN LENGTH(name) > age AND POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, CAST(age AS INTEGER) + LENGTH('o')))) > 0"
+                    + " THEN LENGTH(SUBSTRING(name, 1, CAST(age AS INTEGER) + LENGTH('o')))"
+                    + " - POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, CAST(age AS INTEGER) + LENGTH('o')))) - LENGTH('o') + 1 ELSE -1 END = 1"),
+            Arguments.of("name.substring(age, size(name)) == \"ob\"",
+                "SUBSTRING(name, CAST(age AS INTEGER) + 1, CAST(LENGTH(name) AS INTEGER) - CAST(age AS INTEGER)) = 'ob'"),
+            Arguments.of("name.substring(1, 3) == \"ob\"", "SUBSTRING(name, 2, 2) = 'ob'"),
+            Arguments.of("name.charAt(1) == \"o\"", "SUBSTRING(name, 2, 1) = 'o'"),
+            // A column may be BIGINT, so anything but an integer literal is cast inline too.
+            Arguments.of("name.charAt(age) == \"o\"", "SUBSTRING(name, CAST(age AS INTEGER) + 1, 1) = 'o'"),
+            Arguments.of("name.substring(1, size(name)) == \"ob\"",
+                "SUBSTRING(name, 2, CAST(LENGTH(name) AS INTEGER) - 1) = 'ob'"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("postgresSubstringIntArgsInline")
+    void postgresInlineSubstringArgs(String cel, String expected) throws Exception {
+        assertThat(convert(cel, PG)).isEqualTo(expected);
+    }
+
+    /** The other dialects take a bigint start and length, and are written as before. */
+    static Stream<Arguments> otherDialectsSubstringIntArgs() {
+        return Stream.of(
+            c("name.indexOf(\"o\", age - 16) == 1", "MySQL", MYSQL,
+                "CASE WHEN POSITION(? IN SUBSTRING(name, age - ? + 1)) > 0 THEN POSITION(? IN SUBSTRING(name, age - ? + 1)) + age - ? - 1 ELSE -1 END = ?"),
+            c("name.indexOf(\"o\", age - 16) == 1", "SQLite", SQLITE,
+                "CASE WHEN INSTR(SUBSTRING(name, age - ? + 1), ?) > 0 THEN INSTR(SUBSTRING(name, age - ? + 1), ?) + age - ? - 1 ELSE -1 END = ?"),
+            c("name.indexOf(\"o\", age - 16) == 1", "DuckDB", DUCKDB,
+                "CASE WHEN POSITION($1 IN SUBSTRING(name, age - $2 + 1)) > 0 THEN POSITION($3 IN SUBSTRING(name, age - $4 + 1)) + age - $5 - 1 ELSE -1 END = $6"),
+            c("name.indexOf(\"o\", age - 16) == 1", "BigQuery", BQ,
+                "CASE WHEN STRPOS(SUBSTRING(name, age - @p1 + 1), @p2) > 0 THEN STRPOS(SUBSTRING(name, age - @p3 + 1), @p4) + age - @p5 - 1 ELSE -1 END = @p6"),
+            c("name.indexOf(\"o\", age - 16) == 1", "Spark", SPARK,
+                "CASE WHEN POSITION(? IN SUBSTRING(name, age - ? + 1)) > 0 THEN POSITION(? IN SUBSTRING(name, age - ? + 1)) + age - ? - 1 ELSE -1 END = ?"),
+            c("name.lastIndexOf(\"o\", 2) == 1", "MySQL", MYSQL,
+                "CASE WHEN CHAR_LENGTH(name) > ? AND POSITION(REVERSE(?) IN REVERSE(SUBSTRING(name, 1, ? + CHAR_LENGTH(?)))) > 0"
+                    + " THEN CHAR_LENGTH(SUBSTRING(name, 1, ? + CHAR_LENGTH(?)))"
+                    + " - POSITION(REVERSE(?) IN REVERSE(SUBSTRING(name, 1, ? + CHAR_LENGTH(?)))) - CHAR_LENGTH(?) + 1 ELSE -1 END = ?"),
+            c("name.lastIndexOf(\"o\", 2) == 1", "DuckDB", DUCKDB,
+                "CASE WHEN LENGTH(name) > $1 AND POSITION(REVERSE($2) IN REVERSE(SUBSTRING(name, 1, $3 + LENGTH($4)))) > 0"
+                    + " THEN LENGTH(SUBSTRING(name, 1, $5 + LENGTH($6)))"
+                    + " - POSITION(REVERSE($7) IN REVERSE(SUBSTRING(name, 1, $8 + LENGTH($9)))) - LENGTH($10) + 1 ELSE -1 END = $11"),
+            // A start that is not a literal is subtracted whole, in parentheses, even of one term.
+            c("name.substring(size(name) - 2, size(name)) == \"ob\"", "MySQL", MYSQL,
+                "SUBSTRING(name, CHAR_LENGTH(name) - ? + 1, CHAR_LENGTH(name) - (CHAR_LENGTH(name) - ?)) = ?"),
+            c("name.substring(age, size(name)) == \"ob\"", "SQLite", SQLITE,
+                "SUBSTRING(name, age + 1, LENGTH(name) - (age)) = ?"),
+            c("name.substring(age, size(name)) == \"ob\"", "Spark", SPARK,
+                "SUBSTRING(name, age + 1, LENGTH(name) - (age)) = ?"),
+            c("name.substring(1, size(name)) == \"ob\"", "MySQL", MYSQL, "SUBSTRING(name, 2, CHAR_LENGTH(name) - ?) = ?"),
+            c("name.substring(1, size(name)) == \"ob\"", "DuckDB", DUCKDB, "SUBSTRING(name, 2, LENGTH(name) - $1) = $2"),
+            c("name.charAt(age - 44) == \"o\"", "MySQL", MYSQL, "SUBSTRING(name, age - ? + 1, 1) = ?"),
+            c("name.charAt(age - 44) == \"o\"", "SQLite", SQLITE, "SUBSTRING(name, age - ? + 1, 1) = ?"),
+            c("name.charAt(age - 44) == \"o\"", "DuckDB", DUCKDB, "SUBSTRING(name, age - $1 + 1, 1) = $2"),
+            c("name.charAt(age - 44) == \"o\"", "BigQuery", BQ, "SUBSTRING(name, age - @p1 + 1, 1) = @p2"),
+            c("name.charAt(age - 44) == \"o\"", "Spark", SPARK, "SUBSTRING(name, age - ? + 1, 1) = ?"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("otherDialectsSubstringIntArgs")
+    void otherDialectsKeepBoundSubstringArgs(String cel, String dialectName, Dialect dialect, String expected)
+            throws Exception {
+        assertThat(convertParameterized(cel, dialect).sql()).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s] inline", cel, dialectName).doesNotContain("CAST(");
+    }
+
+    /**
+     * A negative offset is an error in CEL on every string, so a literal one is refused rather
+     * than converted to SQL that selects rows (conformance strings/last_index_of_negative_offset).
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDialects")
+    void lastIndexOfRefusesANegativeOffset(String dialectName, Dialect dialect) {
+        assertThatThrownBy(() -> convert("name.lastIndexOf(\"o\", -1) == -1", dialect))
+            .isInstanceOf(ConversionException.class);
+        assertThatThrownBy(() -> convertParameterized("name.lastIndexOf(\"o\", -1) == -1", dialect))
+            .isInstanceOf(ConversionException.class);
+    }
+
+    /**
+     * The same for indexOf (conformance strings/index_of_negative_offset): folded as usual, a
+     * negative offset would be SUBSTRING(name, 0), which runs and selects rows. An offset that is
+     * not a literal cannot be checked at conversion, and converts.
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDialects")
+    void indexOfRefusesANegativeOffset(String dialectName, Dialect dialect) throws Exception {
+        assertThatThrownBy(() -> convert("name.indexOf(\"o\", -1) == -1", dialect))
+            .isInstanceOf(ConversionException.class)
+            .hasMessage("Invalid function arguments");
+        assertThatThrownBy(() -> convertParameterized("name.indexOf(\"o\", -1) == -1", dialect))
+            .isInstanceOf(ConversionException.class);
+        assertThat(convert("name.indexOf(\"o\", 0) == 1", dialect)).contains("SUBSTRING(name, 1)");
+        assertThat(convert("name.indexOf(\"o\", age - 30) == 1", dialect)).contains("age - 30");
+    }
+
+    static Stream<Arguments> allDialects() {
+        return Stream.of(Arguments.of("PostgreSQL", PG), Arguments.of("MySQL", MYSQL),
+            Arguments.of("SQLite", SQLITE), Arguments.of("DuckDB", DUCKDB),
+            Arguments.of("BigQuery", BQ), Arguments.of("Spark", SPARK));
+    }
+
+    @Test
+    void lastIndexOfNegativeOffsetIsInvalidArguments() {
+        assertThatThrownBy(() -> convert("name.lastIndexOf(\"o\", -1) == -1", PG))
+            .isInstanceOf(ConversionException.class)
+            .hasMessage("Invalid function arguments");
+    }
+
+    /** SQLite has no REVERSE, so lastIndexOf, which reverses both strings, is refused like reverse(). */
+    @Test
+    void sqliteRefusesLastIndexOf() {
+        assertThatThrownBy(() -> convert("name.lastIndexOf(suffix) == 1", SQLITE))
+            .isInstanceOf(ConversionException.class)
+            .hasMessage("Unsupported operation");
+    }
+}

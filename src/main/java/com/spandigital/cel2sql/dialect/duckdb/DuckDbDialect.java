@@ -46,6 +46,29 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append('\'');
     }
 
+    /**
+     * {@code '\xHH\xHH...'::BLOB}, every byte escaped. A string cast to BLOB reads
+     * {@code \xHH} as one byte and any other character as itself, so the hex digits cannot be
+     * run together as in {@link #writeBytesLiteral}.
+     */
+    @Override
+    public void writeTypedBytesLiteral(StringBuilder w, byte[] value) {
+        HexFormat hex = HexFormat.of().withUpperCase();
+        w.append('\'');
+        for (byte b : value) {
+            w.append("\\x").append(hex.toHexDigits(b));
+        }
+        w.append("'::BLOB");
+    }
+
+    /** DuckDB has no {@code LENGTH} for a BLOB; {@code octet_length} counts its bytes. */
+    @Override
+    public void writeBytesLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("octet_length(");
+        writeExpr.write();
+        w.append(')');
+    }
+
     @Override
     public void writeParamPlaceholder(StringBuilder w, int paramIndex) {
         w.append('$').append(paramIndex);
@@ -62,7 +85,26 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
-        SqlEmitters.writeInfixRegex(w, writeTarget, caseInsensitive ? " ~* " : " ~ ", pattern);
+        // regexp_matches finds the pattern anywhere in the string, as CEL's matches() does, on
+        // every DuckDB version. The ~ operator must match the whole string before DuckDB 2.0.
+        w.append("regexp_matches(");
+        writeTarget.write();
+        w.append(", ");
+        writeStringLiteral(w, pattern);
+        if (caseInsensitive) {
+            w.append(", 'i'");
+        }
+        w.append(')');
+    }
+
+    @Override
+    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        w.append("regexp_matches(");
+        writeTarget.write();
+        w.append(", ");
+        writePattern.write();
+        w.append(')');
     }
 
     @Override
@@ -157,6 +199,48 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         SqlEmitters.writeArrowJsonAccess(w, writeBase, fieldName, isFinal, DuckDbDialect::escapeJSONFieldName);
     }
 
+    /**
+     * A chain of more than one step is parenthesized: DuckDB 2.0 reads
+     * {@code a->'k'->>'j' = 'v'} as {@code a->('k'->>('j' = 'v'))}.
+     */
+    @Override
+    public void writeJSONPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.size() > 1) {
+            w.append('(');
+            Dialect.super.writeJSONPathAccess(w, writeBase, path, isFinal);
+            w.append(')');
+        } else {
+            Dialect.super.writeJSONPathAccess(w, writeBase, path, isFinal);
+        }
+    }
+
+    /**
+     * A single-step access is parenthesized too: before 2.0, {@code ->} and {@code ->>} bind
+     * more loosely than an operator to their left, so DuckDB 1.x reads
+     * {@code age > 30 AND page->>'title' = 'test'} with {@code age > 30 AND page} as the left
+     * operand of {@code ->>}, and {@code 'test' = page->>'title'} as
+     * {@code ('test' = page)->>'title'}. A chain of two or more steps is parenthesized already.
+     */
+    @Override
+    public void writeJSONComparisonOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.size() == 1) {
+            w.append('(');
+            writeJSONPathAccess(w, writeBase, path, isFinal);
+            w.append(')');
+        } else {
+            writeJSONPathAccess(w, writeBase, path, isFinal);
+        }
+    }
+
+    /** Parenthesized as an operand of a comparison is: {@link #writeJSONComparisonOperand}. */
+    @Override
+    public void writeJSONConcatOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal,
+                                       boolean leftOperand) throws ConversionException {
+        writeJSONComparisonOperand(w, writeBase, path, isFinal);
+    }
+
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         w.append("json_exists(");
@@ -167,9 +251,29 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException {
-        w.append("json_each(");
+        // A JSON array cast to a list is unnested as a native list. Cast to VARCHAR[], each
+        // element is its text without the quotes of a JSON string, on 1.4, 1.5 and 2.0.
+        w.append("UNNEST(CAST(");
         writeExpr.write();
-        w.append(')');
+        w.append(asText ? " AS VARCHAR[]))" : " AS JSON[]))");
+    }
+
+    /** {@code UNNEST(CAST(x AS VARCHAR[])) AS _t(iterVar)}, named as {@link #writeComprehensionSource} names it. */
+    @Override
+    public void writeJSONArrayComprehensionSource(StringBuilder w, SqlWriter writeArray, boolean isJSONB,
+                                                  String iterVar) throws ConversionException {
+        writeJSONArrayComprehensionSource(w, writeArray, isJSONB, true, iterVar);
+    }
+
+    /**
+     * {@code UNNEST(CAST(x AS VARCHAR[])) AS _t(iterVar)} for elements as text, and
+     * {@code UNNEST(CAST(x AS JSON[])) AS _t(iterVar)} for elements as JSON values.
+     */
+    @Override
+    public void writeJSONArrayComprehensionSource(StringBuilder w, SqlWriter writeArray, boolean isJSONB,
+                                                  boolean asText, String iterVar) throws ConversionException {
+        writeJSONArrayElements(w, isJSONB, asText, writeArray);
+        w.append(" AS _t(").append(iterVar).append(')');
     }
 
     @Override
@@ -186,19 +290,40 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
-        SqlEmitters.writeJsonEachMembership(w, writeArray, writeElem);
+        writeJsonEachTextMembership(w, writeArray, writeElem);
+    }
+
+    /**
+     * The {@code value} column of DuckDB's {@code json_each} is JSON, and comparing it with a
+     * string parses the string as JSON, which fails; {@code json_extract_string} gives the
+     * element as text.
+     */
+    private static void writeJsonEachTextMembership(StringBuilder w, SqlWriter writeArray, SqlWriter writeElem)
+            throws ConversionException {
+        w.append("EXISTS (SELECT 1 FROM json_each(");
+        writeArray.write();
+        w.append(") WHERE json_extract_string(value, '$') = ");
+        writeElem.write();
+        w.append(')');
     }
 
     @Override
     public void writeNestedJSONArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
-        SqlEmitters.writeJsonEachMembership(w, writeArray, writeElem);
+        writeJsonEachTextMembership(w, writeArray, writeElem);
     }
 
     // --- Timestamps ---
 
     @Override
     public void writeDuration(StringBuilder w, long value, String unit) {
-        w.append("INTERVAL ").append(value).append(' ').append(unit);
+        // INTERVAL -30 MINUTE is a parser error on DuckDB; a negative count is parenthesized.
+        w.append("INTERVAL ");
+        if (value < 0) {
+            w.append('(').append(value).append(')');
+        } else {
+            w.append(value);
+        }
+        w.append(' ').append(unit);
     }
 
     @Override
@@ -208,9 +333,22 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append(' ').append(unit);
     }
 
+    /** Only {@code EXTRACT(MILLISECONDS FROM x) % 1000} has an operator at its top level. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return "MILLISECOND".equals(part);
+    }
+
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
-        SqlEmitters.writeExtractWithPostgresDow(w, part, writeExpr, writeTZ);
+        if ("MILLISECOND".equals(part)) {
+            // EXTRACT(MILLISECONDS ...) is the seconds and their fraction, in milliseconds: 7123.
+            SqlEmitters.writeStandardExtract(w, "MILLISECONDS", writeExpr, writeTZ);
+            w.append(" % 1000");
+            return;
+        }
+        // EXTRACT(DOW ...) is 0 for Sunday, as in CEL, and EXTRACT(SECOND ...) is a whole number.
+        SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
     }
 
     @Override

@@ -7,6 +7,7 @@ import com.spandigital.cel2sql.dialect.IndexPattern;
 import com.spandigital.cel2sql.dialect.IndexRecommendation;
 import com.spandigital.cel2sql.dialect.PatternType;
 import com.spandigital.cel2sql.dialect.RegexResult;
+import com.spandigital.cel2sql.dialect.SqlWriter;
 import com.spandigital.cel2sql.error.ConversionException;
 import com.spandigital.cel2sql.error.ErrorMessages;
 import com.spandigital.cel2sql.schema.FieldSchema;
@@ -27,8 +28,10 @@ import dev.cel.common.types.ListType;
 import dev.cel.common.types.MapType;
 import org.slf4j.Logger;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -187,7 +190,9 @@ class Converter {
     // Maximum comprehension nesting depth
     // ========================================================================
 
-    private static final int MAX_COMPREHENSION_DEPTH = 5;
+    // Each level is a correlated subquery. The conformance suite's SPEC.md ("Limits") sets the
+    // default at three, the limit of the Go library.
+    private static final int MAX_COMPREHENSION_DEPTH = 3;
 
     // ========================================================================
     // Instance Fields
@@ -206,7 +211,19 @@ class Converter {
     private final List<Object> parameters = new ArrayList<>();
     private int depth = 0;
     private int comprehensionDepth = 0;
+    // The element variables of the comprehensions being written, innermost first. A reference
+    // to one is written by Dialect.writeComprehensionElement.
+    private final Deque<String> iterVars = new ArrayDeque<>();
+    // The element variables in scope whose elements are JSON values (objects of an array held in
+    // JSON whose fields the comprehension reads), to whether they are jsonb. A field of one is
+    // read as a JSON access, as from a JSON column.
+    private final Map<String, Boolean> jsonElementVars = new HashMap<>();
     private int paramCount;
+    // The expression that is a whole expression on its own: the condition, or the content of
+    // a pair of parentheses that visitMaybeNested wrote. Nothing precedes its first token in
+    // the same expression, which decides whether a JSON access may be left bare (see
+    // Dialect.writeJSONComparisonOperand).
+    private CelExpr wholeExpr;
 
     // Maximum length of a byte literal that may be inlined into SQL. Each
     // byte expands to roughly 4 characters (e.g. \xDE), so 10 000 bytes ≈ 40 KB
@@ -241,6 +258,7 @@ class Converter {
      * Converts the AST to a SQL string.
      */
     String convert() throws ConversionException {
+        wholeExpr = ast.getExpr();
         visit(ast.getExpr());
         return str.toString();
     }
@@ -422,6 +440,20 @@ class Converter {
     }
 
     /**
+     * Checks if a type represents a boolean.
+     */
+    private boolean isBoolType(CelType type) {
+        return type != null && type.kind() == CelKind.BOOL;
+    }
+
+    /**
+     * Checks if a type represents a byte sequence.
+     */
+    private boolean isBytesType(CelType type) {
+        return type != null && type.kind() == CelKind.BYTES;
+    }
+
+    /**
      * Checks if a type represents a list/array.
      */
     private boolean isListType(CelType type) {
@@ -572,23 +604,35 @@ class Converter {
                     dialect.writeStringLiteral(str, c.stringValue());
                 }
             }
-            case BYTES_VALUE -> {
-                byte[] bytes = c.bytesValue().toByteArray();
-                if (parameterize) {
-                    writeParam(bytes);
-                } else {
-                    if (bytes.length > MAX_BYTE_ARRAY_LENGTH) {
-                        throw new ConversionException(
-                                ErrorMessages.CONVERSION_FAILED,
-                                "byte literal length " + bytes.length
-                                        + " exceeds maximum of " + MAX_BYTE_ARRAY_LENGTH);
-                    }
-                    dialect.writeBytesLiteral(str, bytes);
-                }
-            }
+            case BYTES_VALUE -> writeBytesConstant(c.bytesValue().toByteArray(), false);
             default -> throw new ConversionException(
                     ErrorMessages.UNSUPPORTED_TYPE,
                     "unsupported constant kind: " + c.getKind());
+        }
+    }
+
+    /**
+     * Writes a bytes constant: a bound parameter in parameterized mode, which the driver sends
+     * as a binary value, and otherwise a literal. {@code typed} asks for a literal that is
+     * binary by itself ({@link Dialect#writeTypedBytesLiteral}), for a place where nothing else
+     * gives it a type; elsewhere, as in a comparison with a bytes value, the plain literal takes
+     * its type from the other operand.
+     */
+    private void writeBytesConstant(byte[] bytes, boolean typed) throws ConversionException {
+        if (parameterize) {
+            writeParam(bytes);
+            return;
+        }
+        if (bytes.length > MAX_BYTE_ARRAY_LENGTH) {
+            throw new ConversionException(
+                    ErrorMessages.CONVERSION_FAILED,
+                    "byte literal length " + bytes.length
+                            + " exceeds maximum of " + MAX_BYTE_ARRAY_LENGTH);
+        }
+        if (typed) {
+            dialect.writeTypedBytesLiteral(str, bytes);
+        } else {
+            dialect.writeBytesLiteral(str, bytes);
         }
     }
 
@@ -612,6 +656,11 @@ class Converter {
      */
     private void visitIdent(CelExpr expr) throws ConversionException {
         String name = expr.ident().name();
+        if (iterVars.contains(name)) {
+            dialect.validateFieldName(name);
+            dialect.writeComprehensionElement(str, name);
+            return;
+        }
         String alias = columnAliases.get(name);
         if (alias != null) {
             dialect.validateFieldName(alias);
@@ -674,6 +723,22 @@ class Converter {
         CelExpr operand = sel.operand();
         String field = sel.field();
 
+        // A path under the element of a comprehension whose elements are JSON values is tested
+        // as on a JSON column, with the element in place of the column.
+        String rootName = getRootIdentName(operand);
+        if (rootName != null && isJSONElementVar(rootName)) {
+            boolean isJSONB = jsonElementVars.get(rootName);
+            if (operand.getKind() == Kind.SELECT) {
+                List<String> path = new ArrayList<>();
+                path.add(field);
+                CelExpr root = buildJSONPathInternal(operand, path);
+                dialect.writeJSONExtractPath(str, isJSONB, path, () -> visit(root));
+            } else {
+                dialect.writeJSONExistence(str, isJSONB, field, () -> visit(operand));
+            }
+            return;
+        }
+
         // Check if this is a JSON field
         TableAndField tf = getTableAndFieldFromSelectChain(operand);
         if (tf != null) {
@@ -682,11 +747,11 @@ class Converter {
                 boolean isJSONB = fieldSchema.isJSONB();
                 // Check for nested JSON path
                 if (hasJSONFieldInChain(operand) && operand.getKind() == Kind.SELECT) {
-                    // Nested JSON: build a path and use jsonb_extract_path_text IS NOT NULL
+                    // Nested JSON: build a path and test it with the dialect's path probe
                     List<String> path = new ArrayList<>();
                     path.add(field);
                     CelExpr root = buildJSONPathInternal(operand, path);
-                    dialect.writeJSONExtractPath(str, path, () -> visit(root));
+                    dialect.writeJSONExtractPath(str, isJSONB, path, () -> visit(root));
                     return;
                 }
                 dialect.writeJSONExistence(str, isJSONB, field, () -> visit(operand));
@@ -705,22 +770,49 @@ class Converter {
      * Visits a JSON field access, building the appropriate -> or ->> operator chain.
      */
     private void visitJSONSelect(CelExpr expr) throws ConversionException {
-        CelSelect sel = expr.select();
-        boolean isFinal = isJSONTextExtraction(expr);
+        visitJSONSelect(expr, isJSONTextExtraction(expr));
+    }
 
-        if (isNestedJSONAccess(sel.operand())) {
-            // Intermediate JSON access: use ->
-            dialect.writeJSONFieldAccess(str,
-                    () -> visitJSONSelect(sel.operand()),
-                    sel.field(),
-                    isFinal);
+    /**
+     * Writes a JSON field access; {@code isFinal} asks for the last step as text, and false
+     * keeps it JSON, as where the value is used as a JSON array.
+     */
+    private void visitJSONSelect(CelExpr expr, boolean isFinal) throws ConversionException {
+        visitJSONSelect(expr, isFinal, false);
+    }
+
+    /**
+     * Writes a JSON field access; {@code comparisonOperand} writes it with
+     * {@link Dialect#writeJSONComparisonOperand}, as an operand of a comparison that something
+     * may precede.
+     */
+    private void visitJSONSelect(CelExpr expr, boolean isFinal, boolean comparisonOperand)
+            throws ConversionException {
+        if (comparisonOperand) {
+            visitJSONSelect(expr, (writeBase, path) -> dialect.writeJSONComparisonOperand(str, writeBase, path, isFinal));
         } else {
-            // First level JSON access
-            dialect.writeJSONFieldAccess(str,
-                    () -> visit(sel.operand()),
-                    sel.field(),
-                    isFinal);
+            visitJSONSelect(expr, (writeBase, path) -> dialect.writeJSONPathAccess(str, writeBase, path, isFinal));
         }
+    }
+
+    /** Writes a JSON access, given the writer of its base and its keys. */
+    @FunctionalInterface
+    private interface JSONAccessWriter {
+        void write(SqlWriter writeBase, List<String> path) throws ConversionException;
+    }
+
+    /** Writes the JSON field access {@code expr} with {@code writer}. */
+    private void visitJSONSelect(CelExpr expr, JSONAccessWriter writer) throws ConversionException {
+        // Collect the keys from the JSON value (column or variable) down to this field.
+        // Every step but the last yields JSON; only the last may be extracted as text.
+        List<String> path = new ArrayList<>();
+        CelExpr base = expr;
+        while (base.getKind() == Kind.SELECT && shouldUseJSONPath(base)) {
+            path.add(0, base.select().field());
+            base = base.select().operand();
+        }
+        CelExpr root = base;
+        writer.write(() -> visit(root), path);
     }
 
     // ========================================================================
@@ -749,6 +841,9 @@ class Converter {
             case NOT_STRICTLY_FALSE -> {
                 // Unwrap @not_strictly_false - just visit the inner expression
                 if (!call.args().isEmpty()) {
+                    if (wholeExpr == expr) {
+                        wholeExpr = call.args().get(0);
+                    }
                     visit(call.args().get(0));
                 }
             }
@@ -784,9 +879,24 @@ class Converter {
             }
         }
 
-        visitMaybeNested(expr, lhs);
+        if (MODULO.equals(fun)) {
+            dialect.writeModulo(str, () -> visitNumericOperand(expr, lhs, rhs, true),
+                    () -> visitNumericOperand(expr, rhs, lhs, true));
+            return;
+        }
+
+        if (LOGICAL_AND.equals(fun) || LOGICAL_OR.equals(fun)) {
+            visitMaybeNested(expr, lhs);
+            str.append(' ').append(sqlOp).append(' ');
+            visitMaybeNested(expr, rhs);
+            return;
+        }
+
+        // Arithmetic: a JSON number is converted, as in a comparison
+        boolean tight = MULTIPLY.equals(fun) || DIVIDE.equals(fun);
+        visitNumericOperand(expr, lhs, rhs, tight);
         str.append(' ').append(sqlOp).append(' ');
-        visitMaybeNested(expr, rhs);
+        visitNumericOperand(expr, rhs, lhs, tight);
     }
 
     // ========================================================================
@@ -805,12 +915,12 @@ class Converter {
 
         // Handle NULL comparisons: IS NULL / IS NOT NULL
         if (isNullLiteral(rhs)) {
-            visitMaybeNested(expr, lhs);
+            visitComparisonOperand(expr, lhs, true);
             str.append(isEquals ? " IS NULL" : " IS NOT NULL");
             return;
         }
         if (isNullLiteral(lhs)) {
-            visitMaybeNested(expr, rhs);
+            visitComparisonOperand(expr, rhs, true);
             str.append(isEquals ? " IS NULL" : " IS NOT NULL");
             return;
         }
@@ -818,7 +928,7 @@ class Converter {
         // Handle boolean comparisons: IS TRUE / IS NOT TRUE / IS FALSE / IS NOT FALSE
         if (isBoolLiteral(rhs)) {
             boolean val = rhs.constant().booleanValue();
-            visitMaybeNested(expr, lhs);
+            visitComparisonOperand(expr, lhs, true);
             if (isEquals) {
                 str.append(val ? " IS TRUE" : " IS FALSE");
             } else {
@@ -828,7 +938,7 @@ class Converter {
         }
         if (isBoolLiteral(lhs)) {
             boolean val = lhs.constant().booleanValue();
-            visitMaybeNested(expr, rhs);
+            visitComparisonOperand(expr, rhs, true);
             if (isEquals) {
                 str.append(val ? " IS TRUE" : " IS FALSE");
             } else {
@@ -844,9 +954,9 @@ class Converter {
         }
 
         // Regular equality
-        visitMaybeNested(expr, lhs);
+        visitComparisonOperand(expr, lhs, true);
         str.append(isEquals ? " = " : " != ");
-        visitMaybeNested(expr, rhs);
+        visitComparisonOperand(expr, rhs, false);
     }
 
     /**
@@ -865,41 +975,48 @@ class Converter {
             return;
         }
 
-        visitMaybeNested(expr, lhs);
+        visitComparisonOperand(expr, lhs, true);
         str.append(' ').append(sqlOp).append(' ');
-        visitMaybeNested(expr, rhs);
+        visitComparisonOperand(expr, rhs, false);
     }
 
     /**
-     * Checks if a JSON field access needs a numeric cast for comparison.
+     * Checks if a JSON field access is a number: its CEL type is numeric (a value of a
+     * {@code map<string,int>} variable), or it meets a number (cel2sql-conformance SPEC.md,
+     * "JSON numbers").
      */
     private boolean isJSONFieldRequiringCast(CelExpr field, CelExpr other) {
         if (!shouldUseJSONPath(field)) return false;
-        CelType otherType = getType(other);
-        return isNumericType(otherType);
+        return isNumericType(getType(field)) || isNumericType(getType(other));
     }
 
     /**
-     * Writes a JSON comparison with a ::numeric cast on the JSON extraction side.
+     * Writes a JSON comparison, each JSON number side converted by {@link Dialect#writeJSONNumber}.
      */
     private void visitJSONComparisonWithCast(CelExpr parent, CelExpr lhs, CelExpr rhs, String op) throws ConversionException {
-        boolean lhsIsJSON = shouldUseJSONPath(lhs);
-        if (lhsIsJSON) {
-            str.append('(');
-            visitMaybeNested(parent, lhs);
-            str.append(')');
-            dialect.writeCastToNumeric(str);
-        } else {
-            visitMaybeNested(parent, lhs);
-        }
+        visitNumericOperand(parent, lhs, rhs, false);
         str.append(' ').append(op).append(' ');
-        if (!lhsIsJSON && shouldUseJSONPath(rhs)) {
+        visitNumericOperand(parent, rhs, lhs, false);
+    }
+
+    /**
+     * Writes an operand of a comparison or of arithmetic, converted by
+     * {@link Dialect#writeJSONNumber} when it is a JSON number ({@link #isJSONFieldRequiringCast}).
+     * {@code tight} is true for an operand of {@code *}, {@code /} or {@code %}, where the
+     * converted number is parenthesized: the form may be a sum, {@code (x->>'$.k') + 0} on MySQL.
+     */
+    private void visitNumericOperand(CelExpr parent, CelExpr operand, CelExpr other, boolean tight)
+            throws ConversionException {
+        if (!isJSONFieldRequiringCast(operand, other)) {
+            visitMaybeNested(parent, operand);
+            return;
+        }
+        if (tight) {
             str.append('(');
-            visitMaybeNested(parent, rhs);
+        }
+        dialect.writeJSONNumber(str, () -> visitMaybeNested(parent, operand));
+        if (tight) {
             str.append(')');
-            dialect.writeCastToNumeric(str);
-        } else {
-            visitMaybeNested(parent, rhs);
         }
     }
 
@@ -921,8 +1038,8 @@ class Converter {
         // String concatenation
         if (isStringType(lhsType) && isStringType(rhsType)) {
             dialect.writeStringConcat(str,
-                    () -> visitMaybeNested(expr, lhs),
-                    () -> visitMaybeNested(expr, rhs));
+                    () -> visitConcatOperand(expr, lhs, true),
+                    () -> visitConcatOperand(expr, rhs, false));
             return;
         }
 
@@ -938,11 +1055,11 @@ class Converter {
             return;
         }
 
-        // List concatenation: use || for arrays
+        // List concatenation
         if (isListType(lhsType) && isListType(rhsType)) {
-            visitMaybeNested(expr, lhs);
-            str.append(" || ");
-            visitMaybeNested(expr, rhs);
+            dialect.writeListConcat(str,
+                    () -> visitMaybeNested(expr, lhs),
+                    () -> visitMaybeNested(expr, rhs));
             return;
         }
 
@@ -1070,6 +1187,16 @@ class Converter {
         // Check if index is a constant int for optimized output
         if (index.getKind() == Kind.CONSTANT && index.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
             long idx = index.constant().int64Value();
+            // CEL has no element at a negative index, and on a 1-based dialect the largest
+            // int would overflow when converted. Reject both instead of emitting wrong SQL.
+            if (idx < 0) {
+                throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                        "negative list index " + idx + " is not supported");
+            }
+            if (idx == Long.MAX_VALUE) {
+                throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                        "list index overflow: " + idx + " cannot be converted to a 1-based index");
+            }
             dialect.writeListIndexConst(str, () -> visit(operand), idx);
         } else {
             dialect.writeListIndex(str, () -> visit(operand), () -> visit(index));
@@ -1115,7 +1242,7 @@ class Converter {
 
         // Check if the collection is a JSON array field
         if (shouldUseJSONPath(collection)) {
-            visitInJSONArray(elem, collection);
+            visitInJSONArray(expr, elem, collection);
             return;
         }
 
@@ -1126,14 +1253,14 @@ class Converter {
             if (tf != null) {
                 FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
                 if (fieldSchema != null && (fieldSchema.isJSON() || fieldSchema.isJSONB())) {
-                    visitInJSONArray(elem, collection);
+                    visitInJSONArray(expr, elem, collection);
                     return;
                 }
             }
 
             // Regular array: elem = ANY(array)
             dialect.writeArrayMembership(str,
-                    () -> visit(elem),
+                    () -> visitInElement(expr, elem),
                     () -> visit(collection));
             return;
         }
@@ -1155,7 +1282,7 @@ class Converter {
                 str.append("FALSE");
                 return;
             }
-            visit(elem);
+            visitInElement(expr, elem);
             str.append(" IN (");
             for (int i = 0; i < elements.size(); i++) {
                 if (i > 0) str.append(", ");
@@ -1167,34 +1294,39 @@ class Converter {
 
         // Default: use = ANY()
         dialect.writeArrayMembership(str,
-                () -> visit(elem),
+                () -> visitInElement(expr, elem),
                 () -> visit(collection));
     }
 
     /**
      * Handles IN for JSON arrays: elem = ANY(ARRAY(SELECT jsonb_array_elements_text(...)))
      */
-    private void visitInJSONArray(CelExpr elem, CelExpr collection) throws ConversionException {
+    private void visitInJSONArray(CelExpr in, CelExpr elem, CelExpr collection) throws ConversionException {
         TableAndField tf = getTableAndFieldFromSelectChain(collection);
         if (tf != null) {
             FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
             if (fieldSchema != null) {
                 boolean isJSONB = fieldSchema.isJSONB();
                 String jsonFunc = getJSONArrayFunction(isJSONB, true);
-                dialect.writeJSONArrayMembership(str, jsonFunc, () -> visit(elem), () -> visit(collection));
+                // An array inside a JSON column is reached as JSON, not as text.
+                SqlWriter writeArray = shouldUseJSONPath(collection) && collection.getKind() == Kind.SELECT
+                        ? () -> visitJSONSelect(collection, false)
+                        : () -> visit(collection);
+                dialect.writeJSONArrayMembership(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
                 return;
             }
         }
 
         // If no schema found, try nested JSON access
         if (isNestedJSONAccess(collection)) {
-            dialect.writeNestedJSONArrayMembership(str, () -> visit(elem), () -> visit(collection));
+            dialect.writeNestedJSONArrayMembership(str, () -> visitInElement(in, elem),
+                    () -> visit(collection));
             return;
         }
 
         // Fallback to standard array membership
         dialect.writeArrayMembership(str,
-                () -> visit(elem),
+                () -> visitInElement(in, elem),
                 () -> visit(collection));
     }
 
@@ -1271,15 +1403,12 @@ class Converter {
         if (isStringLiteral(prefix)) {
             String pattern = escapeLikePattern(prefix.constant().stringValue());
             visit(target);
-            str.append(" LIKE '").append(pattern).append("%'");
+            str.append(" LIKE ");
+            dialect.writeStringLiteral(str, pattern + "%");
             dialect.writeLikeEscape(str);
         } else {
-            // Dynamic pattern: use POSITION
-            str.append("POSITION(");
-            visit(prefix);
-            str.append(" IN ");
-            visit(target);
-            str.append(") = 1");
+            // A prefix that is not a literal: LIKE with its metacharacters escaped in SQL
+            dialect.writeStartsWithExpression(str, () -> visit(target), () -> visit(prefix));
         }
     }
 
@@ -1295,15 +1424,16 @@ class Converter {
         if (isStringLiteral(suffix)) {
             String pattern = escapeLikePattern(suffix.constant().stringValue());
             visit(target);
-            str.append(" LIKE '%").append(pattern).append("'");
+            str.append(" LIKE ");
+            dialect.writeStringLiteral(str, "%" + pattern);
             dialect.writeLikeEscape(str);
         } else {
             // Dynamic pattern: use RIGHT() comparison
             str.append("RIGHT(");
             visit(target);
-            str.append(", LENGTH(");
-            visit(suffix);
-            str.append(")) = ");
+            str.append(", ");
+            dialect.writeStringLength(str, () -> visit(suffix));
+            str.append(") = ");
             visit(suffix);
         }
     }
@@ -1313,9 +1443,19 @@ class Converter {
      */
     private void callMatches(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
-        CelExpr target = call.target().orElseThrow(() ->
-                new ConversionException(ErrorMessages.INVALID_ARGUMENTS, "matches() requires a target"));
-        CelExpr pattern = call.args().get(0);
+        // CEL defines both the member form name.matches(re) and the function form matches(name, re).
+        CelExpr target;
+        CelExpr pattern;
+        if (call.target().isPresent() && call.args().size() == 1) {
+            target = call.target().get();
+            pattern = call.args().get(0);
+        } else if (call.target().isEmpty() && call.args().size() == 2) {
+            target = call.args().get(0);
+            pattern = call.args().get(1);
+        } else {
+            throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                    "matches() requires a string and a pattern");
+        }
 
         if (!dialect.supportsRegex()) {
             throw new ConversionException(
@@ -1328,15 +1468,14 @@ class Converter {
             RegexResult result = dialect.convertRegex(re2Pattern);
             dialect.writeRegexMatch(str, () -> visit(target), result.pattern(), result.caseInsensitive());
         } else {
-            // Dynamic regex: use ~ operator directly
-            visit(target);
-            str.append(" ~ ");
-            visit(pattern);
+            // A pattern that is not a literal is passed to the engine unchanged.
+            dialect.writeRegexMatchExpression(str, () -> visit(target), () -> visit(pattern));
         }
     }
 
     /**
-     * Converts size(x) or x.size() to LENGTH(x) for strings or ARRAY_LENGTH for arrays.
+     * Converts size(x) or x.size() to the dialect's character length for strings, LENGTH(x)
+     * for bytes, or ARRAY_LENGTH for arrays.
      */
     private void callSize(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
@@ -1351,18 +1490,12 @@ class Converter {
 
         CelType targetType = getType(target);
 
-        // JSON array size
-        if (shouldUseJSONPath(target)) {
-            TableAndField tf = getTableAndFieldFromSelectChain(target);
-            if (tf != null) {
-                FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
-                if (fieldSchema != null && (fieldSchema.isJSON() || fieldSchema.isJSONB())) {
-                    if (isJSONArrayField(target)) {
-                        dialect.writeJSONArrayLength(str, () -> visit(target));
-                        return;
-                    }
-                }
-            }
+        // JSON array size: a column the schema marks as a repeated JSON column, or a list
+        // inside a JSON column or variable, which is read as JSON, not as text
+        if ((isSchemaJSONValue(target) && isJSONArrayField(target))
+                || (isListType(targetType) && shouldUseJSONPath(target))) {
+            dialect.writeJSONArrayLength(str, () -> visitJSONArray(target));
+            return;
         }
 
         // Array size
@@ -1381,10 +1514,21 @@ class Converter {
             return;
         }
 
-        // String length
-        str.append("LENGTH(");
-        visit(target);
-        str.append(')');
+        // Bytes: the size is the length in bytes, chosen by the checked type. A bytes literal
+        // here has nothing else to give it a type, so it is written as a binary value by itself.
+        if (isBytesType(targetType)) {
+            if (target.getKind() == Kind.CONSTANT
+                    && target.constant().getKind() == CelConstant.Kind.BYTES_VALUE) {
+                byte[] bytes = target.constant().bytesValue().toByteArray();
+                dialect.writeBytesLength(str, () -> writeBytesConstant(bytes, true));
+            } else {
+                dialect.writeBytesLength(str, () -> visit(target));
+            }
+            return;
+        }
+
+        // String length, in characters
+        dialect.writeStringLength(str, () -> visit(target));
     }
 
     /**
@@ -1438,7 +1582,7 @@ class Converter {
         if (index.getKind() == Kind.CONSTANT && index.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
             str.append(index.constant().int64Value() + 1);
         } else {
-            visit(index);
+            dialect.writeSubstringIntArg(str, () -> visit(index));
             str.append(" + 1");
         }
         str.append(", 1)");
@@ -1456,38 +1600,48 @@ class Converter {
 
         if (call.args().size() == 1) {
             // indexOf(substr) with no offset
-            str.append("CASE WHEN POSITION(");
-            visit(needle);
-            str.append(" IN ");
-            visit(target);
-            str.append(") > 0 THEN POSITION(");
-            visit(needle);
-            str.append(" IN ");
-            visit(target);
-            str.append(") - 1 ELSE -1 END");
+            SqlWriter position = () -> dialect.writeStringPosition(str, () -> visit(needle), () -> visit(target));
+            str.append("CASE WHEN ");
+            position.write();
+            str.append(" > 0 THEN ");
+            position.write();
+            str.append(" - 1 ELSE -1 END");
         } else {
-            // indexOf(substr, offset)
+            // indexOf(substr, offset): the first match that starts at or after offset, found in
+            // SUBSTRING(str, offset + 1), with the offset added back. A literal offset is folded
+            // into the position, as substring() folds a literal start; a negative one is an error
+            // in CEL, so conversion fails rather than emit SQL that finds matches CEL never does.
             CelExpr offset = call.args().get(1);
-            str.append("CASE WHEN POSITION(");
-            visit(needle);
-            str.append(" IN SUBSTRING(");
-            visit(target);
-            str.append(", ");
-            visit(offset);
-            str.append(" + 1)) > 0 THEN POSITION(");
-            visit(needle);
-            str.append(" IN SUBSTRING(");
-            visit(target);
-            str.append(", ");
-            visit(offset);
-            str.append(" + 1)) + ");
+            boolean literalOffset = offset.getKind() == Kind.CONSTANT
+                    && offset.constant().getKind() == CelConstant.Kind.INT64_VALUE;
+            if (literalOffset && offset.constant().int64Value() < 0) {
+                throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                        "indexOf() offset must not be negative: " + offset.constant().int64Value());
+            }
+            SqlWriter position = () -> dialect.writeStringPosition(str, () -> visit(needle), () -> {
+                str.append("SUBSTRING(");
+                visit(target);
+                str.append(", ");
+                if (literalOffset) {
+                    str.append(offset.constant().int64Value() + 1);
+                } else {
+                    dialect.writeSubstringIntArg(str, () -> visit(offset));
+                    str.append(" + 1");
+                }
+                str.append(')');
+            });
+            str.append("CASE WHEN ");
+            position.write();
+            str.append(" > 0 THEN ");
+            position.write();
+            str.append(" + ");
             visit(offset);
             str.append(" - 1 ELSE -1 END");
         }
     }
 
     /**
-     * Converts str.lastIndexOf(substr) using REVERSE and POSITION.
+     * Converts str.lastIndexOf(substr) using REVERSE and the position of the reversed needle.
      */
     private void callLastIndexOf(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
@@ -1495,41 +1649,55 @@ class Converter {
                 new ConversionException(ErrorMessages.INVALID_ARGUMENTS, "lastIndexOf() requires a target"));
         CelExpr needle = call.args().get(0);
 
+        SqlWriter reversedNeedle = () -> dialect.writeReverse(str, () -> visit(needle));
         if (call.args().size() == 1) {
             // lastIndexOf(substr) with no offset
-            str.append("CASE WHEN POSITION(REVERSE(");
-            visit(needle);
-            str.append(") IN REVERSE(");
-            visit(target);
-            str.append(")) > 0 THEN LENGTH(");
-            visit(target);
-            str.append(") - POSITION(REVERSE(");
-            visit(needle);
-            str.append(") IN REVERSE(");
-            visit(target);
-            str.append(")) - LENGTH(");
-            visit(needle);
-            str.append(") + 1 ELSE -1 END");
+            SqlWriter position = () -> dialect.writeStringPosition(str, reversedNeedle,
+                    () -> dialect.writeReverse(str, () -> visit(target)));
+            str.append("CASE WHEN ");
+            position.write();
+            str.append(" > 0 THEN ");
+            dialect.writeStringLength(str, () -> visit(target));
+            str.append(" - ");
+            position.write();
+            str.append(" - ");
+            dialect.writeStringLength(str, () -> visit(needle));
+            str.append(" + 1 ELSE -1 END");
         } else {
-            // lastIndexOf(substr, offset) - search only in target[0:offset]
+            // lastIndexOf(substr, offset): the last match that starts at or before offset. The
+            // prefix searched ends where a match starting at offset would end,
+            // SUBSTRING(str, 1, offset + LENGTH(substr)), and an offset at or past the end of
+            // the string gives -1, as in CEL.
             CelExpr offset = call.args().get(1);
-            str.append("CASE WHEN POSITION(REVERSE(");
-            visit(needle);
-            str.append(") IN REVERSE(SUBSTRING(");
-            visit(target);
-            str.append(", 1, ");
+            if (offset.getKind() == Kind.CONSTANT && offset.constant().getKind() == CelConstant.Kind.INT64_VALUE
+                    && offset.constant().int64Value() < 0) {
+                throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                        "lastIndexOf() offset must not be negative: " + offset.constant().int64Value());
+            }
+            SqlWriter prefix = () -> {
+                str.append("SUBSTRING(");
+                visit(target);
+                str.append(", 1, ");
+                dialect.writeSubstringIntArg(str, () -> visit(offset));
+                str.append(" + ");
+                dialect.writeStringLength(str, () -> visit(needle));
+                str.append(')');
+            };
+            SqlWriter position = () -> dialect.writeStringPosition(str, reversedNeedle,
+                    () -> dialect.writeReverse(str, prefix));
+            str.append("CASE WHEN ");
+            dialect.writeStringLength(str, () -> visit(target));
+            str.append(" > ");
             visit(offset);
-            str.append("))) > 0 THEN ");
-            visit(offset);
-            str.append(" - POSITION(REVERSE(");
-            visit(needle);
-            str.append(") IN REVERSE(SUBSTRING(");
-            visit(target);
-            str.append(", 1, ");
-            visit(offset);
-            str.append("))) - LENGTH(");
-            visit(needle);
-            str.append(") + 1 ELSE -1 END");
+            str.append(" AND ");
+            position.write();
+            str.append(" > 0 THEN ");
+            dialect.writeStringLength(str, prefix);
+            str.append(" - ");
+            position.write();
+            str.append(" - ");
+            dialect.writeStringLength(str, () -> visit(needle));
+            str.append(" + 1 ELSE -1 END");
         }
     }
 
@@ -1550,7 +1718,7 @@ class Converter {
         if (start.getKind() == Kind.CONSTANT && start.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
             str.append(start.constant().int64Value() + 1);
         } else {
-            visit(start);
+            dialect.writeSubstringIntArg(str, () -> visit(start));
             str.append(" + 1");
         }
 
@@ -1562,9 +1730,14 @@ class Converter {
                     && end.getKind() == Kind.CONSTANT && end.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
                 str.append(end.constant().int64Value() - start.constant().int64Value());
             } else {
-                visit(end);
+                dialect.writeSubstringIntArg(str, () -> visit(end));
                 str.append(" - ");
-                visit(start);
+                if (start.getKind() == Kind.CONSTANT && start.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
+                    dialect.writeSubstringIntArg(str, () -> visit(start));
+                } else {
+                    // Subtracted whole: LENGTH(name) - (LENGTH(name) - 2), not ... - LENGTH(name) - 2.
+                    dialect.writeSubstringIntSubtrahend(str, () -> visit(start));
+                }
             }
         }
 
@@ -1629,9 +1802,7 @@ class Converter {
             throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS, "reverse() requires a target");
         }
 
-        str.append("REVERSE(");
-        visit(target);
-        str.append(')');
+        dialect.writeReverse(str, () -> visit(target));
     }
 
     /**
@@ -1765,18 +1936,45 @@ class Converter {
 
     /**
      * Converts int(x), string(x), double(x), etc. to CAST(x AS TYPE).
-     * Special handling for int(timestamp) -> EXTRACT(EPOCH FROM x).
+     * Special handling for int(timestamp) -> EXTRACT(EPOCH FROM x), and for a boolean
+     * argument, whose conversion to int and to string is not a plain cast on every dialect.
      */
     private void callCasting(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
         String fun = call.function();
         CelExpr arg = call.args().get(0);
 
+        CelType argType = getType(arg);
+
         // Special case: int(timestamp) -> extract epoch
         if (TYPE_CONVERT_INT.equals(fun) || TYPE_CONVERT_UINT.equals(fun)) {
-            CelType argType = getType(arg);
             if (isTimestampType(argType)) {
                 dialect.writeEpochExtract(str, () -> visit(arg));
+                return;
+            }
+        }
+
+        // Special cases: int(bool) and string(bool), by the checked type of the argument
+        if (isBoolType(argType)) {
+            if (TYPE_CONVERT_INT.equals(fun)) {
+                dialect.writeBoolToIntCast(str, () -> visit(arg));
+                return;
+            }
+            if (TYPE_CONVERT_STRING.equals(fun)) {
+                // A boolean literal cannot be NULL; anything else can, and its negation is
+                // handed to the dialect so that NULL stays NULL.
+                com.spandigital.cel2sql.dialect.SqlWriter writeNot = arg.getKind() == Kind.CONSTANT ? null : () -> {
+                    str.append("NOT ");
+                    boolean parens = isComplexOperator(arg);
+                    if (parens) {
+                        str.append('(');
+                    }
+                    visit(arg);
+                    if (parens) {
+                        str.append(')');
+                    }
+                };
+                dialect.writeBoolToStringCast(str, () -> visit(arg), writeNot);
                 return;
             }
         }
@@ -1925,6 +2123,41 @@ class Converter {
         } else {
             dialect.writeExtract(str, part, () -> visit(target), null);
         }
+
+        // CEL counts these three from zero; SQL counts them from one.
+        if (ZERO_BASED_ACCESSORS.contains(fun)) {
+            str.append(" - 1");
+        }
+    }
+
+    /** The accessors whose CEL result is one less than the SQL field: 0 for January, and so on. */
+    private static final Set<String> ZERO_BASED_ACCESSORS =
+            Set.of(TIME_GET_MONTH, TIME_GET_DAY_OF_MONTH, TIME_GET_DAY_OF_YEAR);
+
+    /** Every timestamp accessor: the functions {@link #callExtractFromTimestamp} converts. */
+    private static final Set<String> ACCESSORS = Set.of(
+            TIME_GET_FULL_YEAR, TIME_GET_MONTH, TIME_GET_DATE, TIME_GET_HOURS, TIME_GET_MINUTES,
+            TIME_GET_SECONDS, TIME_GET_MILLISECONDS, TIME_GET_DAY_OF_YEAR, TIME_GET_DAY_OF_MONTH,
+            TIME_GET_DAY_OF_WEEK);
+
+    private static final Set<String> ARITHMETIC_OPERATORS = Set.of(ADD, SUBTRACT, MULTIPLY, DIVIDE, MODULO, NEGATE);
+
+    /**
+     * Reports whether {@code child} is an accessor that must be parenthesized as an operand of
+     * {@code parent}: one whose SQL is more than one term, as an operand of an arithmetic
+     * operator. {@code created_at.getMonth() * 2} is {@code (EXTRACT(MONTH FROM created_at) - 1) * 2}.
+     * It depends on the SQL written, not on the accessor's name: the {@code - 1} this converter
+     * appends, or a form the dialect reports compound ({@link Dialect#isCompoundExtract}). An
+     * accessor of one term, or one the dialect writes in parentheses already, gets none, and
+     * beside a comparison no accessor needs them.
+     */
+    private boolean isCompoundAccessorIn(CelExpr parent, CelExpr child) throws ConversionException {
+        if (parent.getKind() != Kind.CALL || child.getKind() != Kind.CALL) return false;
+        if (!ARITHMETIC_OPERATORS.contains(parent.call().function())) return false;
+        CelCall call = child.call();
+        String fun = call.function();
+        if (!ACCESSORS.contains(fun) || call.target().isEmpty()) return false;
+        return ZERO_BASED_ACCESSORS.contains(fun) || dialect.isCompoundExtract(mapTimeFunctionToPart(fun));
     }
 
     /**
@@ -2063,30 +2296,131 @@ class Converter {
      * dispatches to the appropriate handler.
      */
     private void visitComprehension(CelExpr expr) throws ConversionException {
+        enterComprehension();
+        try {
+            CelComprehension comp = expr.comprehension();
+            ComprehensionKind kind = identifyComprehension(comp);
+
+            withElementMode(comp, () -> {
+                switch (kind) {
+                    case ALL -> visitComprehensionAll(comp);
+                    case EXISTS -> visitComprehensionExists(comp);
+                    case EXISTS_ONE -> visitComprehensionExistsOne(comp);
+                    case MAP -> visitComprehensionMap(comp);
+                    case FILTER -> visitComprehensionFilter(comp);
+                    default -> throw new ConversionException(
+                            ErrorMessages.UNSUPPORTED_COMPREHENSION,
+                            "unsupported comprehension pattern");
+                }
+            });
+        } finally {
+            comprehensionDepth--;
+        }
+    }
+
+    /**
+     * Writes a comprehension with its element variable recorded in {@link #jsonElementVars} when
+     * its elements are JSON values, and not recorded otherwise (an outer variable of the same
+     * name is hidden), then restores what was recorded before.
+     */
+    private void withElementMode(CelComprehension comp, SqlWriter body) throws ConversionException {
+        String iterVar = comp.iterVar();
+        boolean had = jsonElementVars.containsKey(iterVar);
+        Boolean before = jsonElementVars.get(iterVar);
+        Boolean jsonb = jsonElementsOf(comp);
+        if (jsonb != null) {
+            jsonElementVars.put(iterVar, jsonb);
+        } else {
+            jsonElementVars.remove(iterVar);
+        }
+        try {
+            body.write();
+        } finally {
+            if (had) {
+                jsonElementVars.put(iterVar, before);
+            } else {
+                jsonElementVars.remove(iterVar);
+            }
+        }
+    }
+
+    /**
+     * Whether the elements of a comprehension are JSON values: it ranges over an array held in
+     * JSON and reads a field of its element ({@code items.exists(i, has(i.sku.code))}), so the
+     * elements are objects. Returns whether the array is jsonb, or null when the elements are
+     * not JSON values; elements compared as they are, such as strings, are taken as text.
+     */
+    private Boolean jsonElementsOf(CelComprehension comp) {
+        CelExpr range = comp.iterRange();
+        if (!isJSONArrayRange(range) || !selectsFieldOf(comp.loopStep(), comp.iterVar())) {
+            return null;
+        }
+        return isJSONBValue(range);
+    }
+
+    /**
+     * True for the range of a comprehension that is an array held in JSON: a list-typed one
+     * ({@link #isJSONArrayValue}), or a value reached through a JSON column or variable whose
+     * CEL type is {@code dyn} ({@code product.metadata.labels}). A comprehension can range only
+     * over a list or a map, and a JSON value is not a map here, so such a value is a list.
+     */
+    private boolean isJSONArrayRange(CelExpr range) {
+        if (isJSONArrayValue(range)) {
+            return true;
+        }
+        CelType type = getType(range);
+        return type != null && type.kind() == CelKind.DYN
+                && range.getKind() == Kind.SELECT && shouldUseJSONPath(range);
+    }
+
+    /** Whether {@code expr} selects a field of the variable {@code name}, {@code name.f}, anywhere in it. */
+    private static boolean selectsFieldOf(CelExpr expr, String name) {
+        switch (expr.getKind()) {
+            case SELECT -> {
+                CelExpr operand = expr.select().operand();
+                if (operand.getKind() == Kind.IDENT && operand.ident().name().equals(name)) {
+                    return true;
+                }
+                return selectsFieldOf(operand, name);
+            }
+            case CALL -> {
+                CelCall call = expr.call();
+                if (call.target().isPresent() && selectsFieldOf(call.target().get(), name)) {
+                    return true;
+                }
+                return call.args().stream().anyMatch(a -> selectsFieldOf(a, name));
+            }
+            case LIST -> {
+                return expr.list().elements().stream().anyMatch(e -> selectsFieldOf(e, name));
+            }
+            case MAP -> {
+                return expr.map().entries().stream()
+                        .anyMatch(e -> selectsFieldOf(e.key(), name) || selectsFieldOf(e.value(), name));
+            }
+            case COMPREHENSION -> {
+                CelComprehension c = expr.comprehension();
+                return selectsFieldOf(c.iterRange(), name) || selectsFieldOf(c.loopStep(), name)
+                        || selectsFieldOf(c.loopCondition(), name) || selectsFieldOf(c.result(), name);
+            }
+            default -> {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Counts one more level of comprehension nesting, and fails when there are more than
+     * {@link #MAX_COMPREHENSION_DEPTH}. The caller decrements {@link #comprehensionDepth} when
+     * the level is written.
+     */
+    private void enterComprehension() throws ConversionException {
         comprehensionDepth++;
         if (comprehensionDepth > MAX_COMPREHENSION_DEPTH) {
             comprehensionDepth--;
             throw new ConversionException(
                     ErrorMessages.COMPREHENSION_DEPTH_EXCEEDED,
-                    "comprehension nesting depth " + comprehensionDepth + " exceeds maximum of " + MAX_COMPREHENSION_DEPTH);
-        }
-
-        try {
-            CelComprehension comp = expr.comprehension();
-            ComprehensionKind kind = identifyComprehension(comp);
-
-            switch (kind) {
-                case ALL -> visitComprehensionAll(comp);
-                case EXISTS -> visitComprehensionExists(comp);
-                case EXISTS_ONE -> visitComprehensionExistsOne(comp);
-                case MAP -> visitComprehensionMap(comp);
-                case FILTER -> visitComprehensionFilter(comp);
-                default -> throw new ConversionException(
-                        ErrorMessages.UNSUPPORTED_COMPREHENSION,
-                        "unsupported comprehension pattern");
-            }
-        } finally {
-            comprehensionDepth--;
+                    "comprehension nesting depth " + (comprehensionDepth + 1) + " exceeds maximum of "
+                            + MAX_COMPREHENSION_DEPTH);
         }
     }
 
@@ -2209,9 +2543,9 @@ class Converter {
         CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
 
         dialect.writeComprehensionNotExists(str, () -> {
-            dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+            writeComprehensionSource(iterRange, iterVar);
             str.append(" WHERE NOT (");
-            visit(predicate);
+            visitConditionWithElement(iterVar, predicate);
             str.append(')');
         });
     }
@@ -2226,9 +2560,9 @@ class Converter {
         CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
 
         dialect.writeComprehensionExists(str, () -> {
-            dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+            writeComprehensionSource(iterRange, iterVar);
             str.append(" WHERE ");
-            visit(predicate);
+            visitConditionWithElement(iterVar, predicate);
         });
     }
 
@@ -2242,9 +2576,9 @@ class Converter {
         CelExpr predicate = extractExistsOnePredicate(comp.loopStep());
 
         str.append("(SELECT COUNT(*) FROM ");
-        dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+        writeComprehensionSource(iterRange, iterVar);
         str.append(" WHERE ");
-        visit(predicate);
+        visitConditionWithElement(iterVar, predicate);
         str.append(") = 1");
     }
 
@@ -2258,10 +2592,10 @@ class Converter {
         CelExpr transform = extractMapTransform(comp.loopStep(), comp.accuVar());
 
         dialect.writeArraySubqueryOpen(str);
-        visit(transform);
+        visitWithElement(iterVar, transform);
         dialect.writeArraySubqueryExprClose(str);
         str.append(" FROM ");
-        dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+        writeComprehensionSource(iterRange, iterVar);
         str.append(')');
     }
 
@@ -2275,12 +2609,110 @@ class Converter {
         CelExpr predicate = extractFilterPredicate(comp.loopStep());
 
         dialect.writeArraySubqueryOpen(str);
-        str.append(iterVar);
+        dialect.writeComprehensionElement(str, iterVar);
         dialect.writeArraySubqueryExprClose(str);
         str.append(" FROM ");
-        dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+        writeComprehensionSource(iterRange, iterVar);
         str.append(" WHERE ");
-        visit(predicate);
+        visitConditionWithElement(iterVar, predicate);
+        str.append(')');
+    }
+
+    /**
+     * Writes the predicate of a comprehension, the condition of the {@code WHERE} of its
+     * subquery, as {@link #visitWithElement} does. That condition is a whole expression
+     * ({@link #wholeExpr}): nothing precedes its first token, so a JSON access that begins it is
+     * left bare on DuckDB, {@code ... AS _t(v) WHERE v->>'color' = 'red'}.
+     */
+    private void visitConditionWithElement(String iterVar, CelExpr predicate) throws ConversionException {
+        CelExpr outer = wholeExpr;
+        wholeExpr = predicate;
+        try {
+            visitWithElement(iterVar, predicate);
+        } finally {
+            wholeExpr = outer;
+        }
+    }
+
+    /**
+     * Writes the predicate or transform of a comprehension, in which {@code iterVar} names the
+     * element: a reference to it is written by {@link Dialect#writeComprehensionElement}.
+     */
+    private void visitWithElement(String iterVar, CelExpr expr) throws ConversionException {
+        iterVars.push(iterVar);
+        try {
+            visit(expr);
+        } finally {
+            iterVars.pop();
+        }
+    }
+
+    /**
+     * Writes the source of a comprehension, what follows {@code FROM}, naming its element
+     * {@code iterVar}:
+     * <ul>
+     *   <li>an array held in JSON ({@link #isJSONArrayRange}) by
+     *       {@link Dialect#writeJSONArrayComprehensionSource}, which gives the elements as text,
+     *       or as JSON values when the comprehension reads fields of them
+     *       ({@link #jsonElementsOf});</li>
+     *   <li>a {@code map()} or {@code filter()}, where the dialect asks for it
+     *       ({@link Dialect#writesComprehensionRangeAsDerivedTable}), as the derived table
+     *       {@code (SELECT <element> AS value FROM <source> [WHERE <predicate>]) AS iterVar};</li>
+     *   <li>anything else by {@link Dialect#writeComprehensionSource}.</li>
+     * </ul>
+     */
+    private void writeComprehensionSource(CelExpr iterRange, String iterVar) throws ConversionException {
+        if (dialect.writesComprehensionRangeAsDerivedTable() && iterRange.getKind() == Kind.COMPREHENSION) {
+            CelComprehension inner = iterRange.comprehension();
+            ComprehensionKind kind = identifyComprehension(inner);
+            if (kind == ComprehensionKind.MAP || kind == ComprehensionKind.FILTER) {
+                enterComprehension();
+                try {
+                    withElementMode(inner, () -> writeDerivedTableRange(inner, kind));
+                    str.append(" AS ").append(iterVar);
+                } finally {
+                    comprehensionDepth--;
+                }
+                return;
+            }
+        }
+        if (isJSONArrayRange(iterRange)) {
+            // The array is read as JSON, and its elements as text unless they are JSON values.
+            SqlWriter writeArray = () -> {
+                if (iterRange.getKind() == Kind.SELECT && shouldUseJSONPath(iterRange)) {
+                    visitJSONSelect(iterRange, dialect.readsJSONArrayComprehensionRangeAsText());
+                } else {
+                    visit(iterRange);
+                }
+            };
+            Boolean jsonb = jsonElementVars.get(iterVar);
+            if (jsonb != null) {
+                dialect.writeJSONArrayComprehensionSource(str, writeArray, jsonb, false, iterVar);
+            } else {
+                dialect.writeJSONArrayComprehensionSource(str, writeArray, isJSONBValue(iterRange), iterVar);
+            }
+            return;
+        }
+        dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+    }
+
+    /**
+     * Writes a {@code map()} or {@code filter()} that is the range of another comprehension as
+     * the body of a derived table, {@code (SELECT <element> AS value FROM <source> [WHERE ...])}.
+     */
+    private void writeDerivedTableRange(CelComprehension inner, ComprehensionKind kind) throws ConversionException {
+        str.append("(SELECT ");
+        if (kind == ComprehensionKind.MAP) {
+            visitWithElement(inner.iterVar(), extractMapTransform(inner.loopStep(), inner.accuVar()));
+        } else {
+            dialect.writeComprehensionElement(str, inner.iterVar());
+        }
+        str.append(" AS value FROM ");
+        writeComprehensionSource(inner.iterRange(), inner.iterVar());
+        if (kind == ComprehensionKind.FILTER) {
+            str.append(" WHERE ");
+            visitConditionWithElement(inner.iterVar(), extractFilterPredicate(inner.loopStep()));
+        }
         str.append(')');
     }
 
@@ -2384,15 +2816,36 @@ class Converter {
         if (root != null && jsonVariables.contains(root)) {
             return true;
         }
+        // A field of the element of a comprehension whose elements are JSON values.
+        if (root != null && isJSONElementVar(root)) {
+            return true;
+        }
         if (schemas == null || schemas.isEmpty()) return false;
         if (expr.getKind() != Kind.SELECT) return false;
 
-        // Walk up the chain to find the root field
-        TableAndField tf = getTableAndFieldFromSelectChain(expr);
-        if (tf == null) return false;
+        // A step into JSON: the operand is the JSON column itself or a value inside it.
+        // table.column is the column, not a key of a JSON value called table.
+        return isSchemaJSONValue(expr.select().operand());
+    }
 
-        FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
-        return fieldSchema != null && fieldSchema.isJSON();
+    /**
+     * True when the expression is a column that the schema marks as JSON
+     * ({@code table.column}), or a field reached through one
+     * ({@code table.column.key...}).
+     */
+    private boolean isSchemaJSONValue(CelExpr expr) {
+        if (expr.getKind() != Kind.SELECT || expr.select().testOnly()) return false;
+        CelExpr operand = expr.select().operand();
+        if (operand.getKind() == Kind.IDENT) {
+            FieldSchema fieldSchema = findFieldSchema(operand.ident().name(), expr.select().field());
+            return fieldSchema != null && fieldSchema.isJSON();
+        }
+        return isSchemaJSONValue(operand);
+    }
+
+    /** Whether {@code name} is the element variable of a comprehension whose elements are JSON values. */
+    private boolean isJSONElementVar(String name) {
+        return jsonElementVars.containsKey(name) && iterVars.contains(name);
     }
 
     /**
@@ -2467,6 +2920,43 @@ class Converter {
     private boolean isNestedJSONAccess(CelExpr expr) {
         if (expr.getKind() != Kind.SELECT) return false;
         return shouldUseJSONPath(expr);
+    }
+
+    /**
+     * True for a list held in JSON: a JSON column the schema marks as holding an array, or a
+     * list-typed value inside a JSON column or variable ({@code doc.labels}).
+     */
+    private boolean isJSONArrayValue(CelExpr expr) {
+        if (!isListType(getType(expr))) return false;
+        return shouldUseJSONPath(expr) || isSchemaJSONValue(expr);
+    }
+
+    /** Writes a list held in JSON as JSON, not as text: {@code doc->'labels'}. */
+    private void visitJSONArray(CelExpr expr) throws ConversionException {
+        if (expr.getKind() == Kind.SELECT && shouldUseJSONPath(expr)) {
+            visitJSONSelect(expr, false);
+        } else {
+            visit(expr);
+        }
+    }
+
+    /**
+     * Whether a JSON value is {@code jsonb}: what the schema says of its column, and true for a
+     * JSON variable, which has no schema.
+     */
+    private boolean isJSONBValue(CelExpr expr) {
+        String root = getRootIdentName(expr);
+        if (root != null && isJSONElementVar(root)) {
+            return jsonElementVars.get(root);
+        }
+        TableAndField tf = getTableAndFieldFromSelectChain(expr);
+        if (tf != null) {
+            FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
+            if (fieldSchema != null) {
+                return fieldSchema.isJSONB();
+            }
+        }
+        return true;
     }
 
     /**
@@ -2580,7 +3070,14 @@ class Converter {
     // ========================================================================
 
     /**
-     * Escapes special characters in a LIKE pattern (%, _, \).
+     * Escapes the characters that are special inside a LIKE pattern:
+     * {@code %} (any sequence), {@code _} (any single character) and
+     * {@code \} (the escape).
+     *
+     * <p>It returns the pattern's value, not SQL text. Quoting it as a string
+     * literal is the dialect's job ({@code writeStringLiteral}), because the
+     * rules for quotes and backslashes inside a literal differ between
+     * databases.</p>
      */
     private String escapeLikePattern(String value) {
         StringBuilder sb = new StringBuilder(value.length());
@@ -2590,7 +3087,6 @@ class Converter {
                 case '%' -> sb.append("\\%");
                 case '_' -> sb.append("\\_");
                 case '\\' -> sb.append("\\\\");
-                case '\'' -> sb.append("''");
                 default -> sb.append(c);
             }
         }
@@ -2616,14 +3112,112 @@ class Converter {
      * operator precedence.
      */
     private void visitMaybeNested(CelExpr parent, CelExpr child) throws ConversionException {
-        boolean needsParens = isComplexOperatorWithRespectTo(parent, child);
-        if (needsParens) {
+        boolean needsParens = isComplexOperatorWithRespectTo(parent, child) || isCompoundAccessorIn(parent, child);
+        if (!needsParens) {
+            visit(child);
+            return;
+        }
+        CelExpr outer = wholeExpr;
+        wholeExpr = child;
+        try {
             str.append('(');
-        }
-        visit(child);
-        if (needsParens) {
+            visit(child);
             str.append(')');
+        } finally {
+            wholeExpr = outer;
         }
+    }
+
+    /**
+     * Writes an operand of a comparison. {@code first} is true for the operand written first;
+     * it begins the expression when the comparison is a whole expression ({@link #wholeExpr}).
+     * Anywhere else, a JSON access is written by {@link Dialect#writeJSONComparisonOperand},
+     * which DuckDB parenthesizes because its {@code ->>} binds more loosely than an operator
+     * to its left before 2.0.
+     */
+    private void visitComparisonOperand(CelExpr comparison, CelExpr operand, boolean first)
+            throws ConversionException {
+        if (!visitJSONComparisonOperand(comparison, operand, first)) {
+            visitMaybeNested(comparison, operand);
+        }
+    }
+
+    /**
+     * Writes {@code operand} if it is a JSON access that something may precede, and answers
+     * whether it did; see {@link #visitComparisonOperand}.
+     */
+    private boolean visitJSONComparisonOperand(CelExpr comparison, CelExpr operand, boolean first)
+            throws ConversionException {
+        if (first && comparison == wholeExpr) {
+            return false;
+        }
+        if (operand.getKind() == Kind.SELECT && !operand.select().testOnly() && shouldUseJSONPath(operand)) {
+            visitJSONSelect(operand, isJSONTextExtraction(operand), true);
+            return true;
+        }
+        if (isSingleStepJSONIndex(operand)) {
+            CelExpr base = operand.call().args().get(0);
+            String key = operand.call().args().get(1).constant().stringValue();
+            dialect.validateFieldName(key);
+            dialect.writeJSONComparisonOperand(str, () -> visit(base), List.of(key),
+                    isJSONTextExtraction(operand));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Writes the element of {@code elem in list}, an operand of a comparison. A JSON access is
+     * written by {@link Dialect#writeJSONComparisonOperand} even when the membership test is the
+     * whole condition: on DuckDB {@code (page->>'title') = ANY([...])}
+     * (cel2sql-conformance {@code json/json_in_list}).
+     */
+    private void visitInElement(CelExpr in, CelExpr elem) throws ConversionException {
+        if (!visitJSONComparisonOperand(in, elem, false)) {
+            visit(elem);
+        }
+    }
+
+    /**
+     * Writes an operand of string concatenation; a JSON access is written by
+     * {@link Dialect#writeJSONConcatOperand}.
+     */
+    private void visitConcatOperand(CelExpr concat, CelExpr operand, boolean leftOperand)
+            throws ConversionException {
+        if (operand.getKind() == Kind.SELECT && !operand.select().testOnly() && shouldUseJSONPath(operand)) {
+            boolean isFinal = isJSONTextExtraction(operand);
+            visitJSONSelect(operand, (writeBase, path) ->
+                    dialect.writeJSONConcatOperand(str, writeBase, path, isFinal, leftOperand));
+            return;
+        }
+        if (isSingleStepJSONIndex(operand)) {
+            CelExpr base = operand.call().args().get(0);
+            String key = operand.call().args().get(1).constant().stringValue();
+            dialect.validateFieldName(key);
+            dialect.writeJSONConcatOperand(str, () -> visit(base), List.of(key), isJSONTextExtraction(operand),
+                    leftOperand);
+            return;
+        }
+        visitMaybeNested(concat, operand);
+    }
+
+    /**
+     * True for {@code json["key"]}, a map index that {@link #visitCallMapIndex} writes as one
+     * JSON step: a string key into a JSON value that is not itself reached through JSON.
+     */
+    private boolean isSingleStepJSONIndex(CelExpr expr) {
+        if (expr.getKind() != Kind.CALL || !INDEX.equals(expr.call().function())
+                || expr.call().args().size() != 2) {
+            return false;
+        }
+        CelExpr base = expr.call().args().get(0);
+        CelExpr index = expr.call().args().get(1);
+        if (!isStringLiteral(index) || !shouldUseJSONPath(base)) return false;
+        // The base is written as a JSON access of its own when it is one: then the whole is a
+        // chain, which this does not handle, and it is written as before.
+        boolean baseIsJSONAccess = (base.getKind() == Kind.SELECT && shouldUseJSONPath(base))
+                || (base.getKind() == Kind.CALL && INDEX.equals(base.call().function()));
+        return !baseIsJSONAccess;
     }
 
     /**

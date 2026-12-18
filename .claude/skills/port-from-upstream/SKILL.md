@@ -31,7 +31,7 @@ A surprising fraction of upstream "fixes" turn out to be already implemented in 
 | Upstream commit / fix | Already done? |
 |---|---|
 | `getDayOfWeek` modulo correction | Yes — `Cel2SqlTimestampTest:130` had the right SQL all along |
-| `EXTRACT(... AT TIME ZONE ...)` syntax | Yes — all relevant dialects emit the correct form |
+| `EXTRACT(... AT TIME ZONE ...)` syntax | Yes — PostgreSQL, DuckDB, BigQuery and Spark emit it; MySQL emits `CONVERT_TZ`, SQLite throws |
 | `ARRAY_LENGTH` wrapped in `COALESCE` | 4 of 5 dialects already correct; only BigQuery needed the fix |
 | Removal of name-based numeric cast heuristic | Java never had this heuristic |
 | 16 sentinel-error refactor | N/A — Java uses single `ConversionException`, intentional |

@@ -34,8 +34,23 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeStringLiteral(StringBuilder w, String value) {
-        String escaped = value.replace("'", "\\'");
-        w.append('\'').append(escaped).append('\'');
+        w.append('\'').append(escapeStringLiteral(value)).append('\'');
+    }
+
+    /**
+     * Escapes a value for use inside a single-quoted BigQuery string literal.
+     *
+     * <p>BigQuery treats a backslash inside a quoted string as an escape
+     * character, and rejects a quoted string that contains a raw newline or
+     * carriage return. A value ending in a backslash would otherwise swallow the
+     * quote that follows it and let the rest of the value run on as SQL, so
+     * backslashes are doubled before the quote itself is escaped.</p>
+     */
+    static String escapeStringLiteral(String value) {
+        return value.replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r");
     }
 
     @Override
@@ -65,15 +80,40 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
         w.append("REGEXP_CONTAINS(");
         writeTarget.write();
-        w.append(", '");
-        String escaped = pattern.replace("'", "\\'");
-        w.append(escaped);
-        w.append("')");
+        // The pattern is inlined in parameterized mode too, so it goes through
+        // the literal writer: a regex is full of backslashes, and BigQuery reads
+        // a backslash inside a quoted string as an escape character.
+        w.append(", ");
+        // REGEXP_CONTAINS has no match option; RE2 reads the (?i) flag that convertRegex
+        // removed, so it is put back.
+        writeStringLiteral(w, caseInsensitive ? "(?i)" + pattern : pattern);
+        w.append(')');
+    }
+
+    @Override
+    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        w.append("REGEXP_CONTAINS(");
+        writeTarget.write();
+        w.append(", ");
+        writePattern.write();
+        w.append(')');
     }
 
     @Override
     public void writeLikeEscape(StringBuilder w) {
         // No-op: BigQuery uses backslash as the default escape character, no ESCAPE keyword needed
+    }
+
+    /** BigQuery has no {@code POSITION ... IN}: {@code STRPOS(haystack, needle)}. */
+    @Override
+    public void writeStringPosition(StringBuilder w, SqlWriter writeNeedle, SqlWriter writeHaystack)
+            throws ConversionException {
+        w.append("STRPOS(");
+        writeHaystack.write();
+        w.append(", ");
+        writeNeedle.write();
+        w.append(')');
     }
 
     @Override
@@ -89,6 +129,14 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeCastToNumeric(StringBuilder w) {
         w.append("::FLOAT64");
+    }
+
+    /** BigQuery has no {@code ::} cast: {@code CAST(value AS FLOAT64)}. */
+    @Override
+    public void writeJSONNumber(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS FLOAT64)");
     }
 
     @Override
@@ -172,6 +220,16 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(", '$.").append(escapedField).append("')");
     }
 
+    /** BigQuery has no {@code %} operator; the remainder is {@code MOD(x, y)}. */
+    @Override
+    public void writeModulo(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        w.append("MOD(");
+        writeLHS.write();
+        w.append(", ");
+        writeRHS.write();
+        w.append(')');
+    }
+
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         String escapedField = escapeJSONFieldName(fieldName);
@@ -182,16 +240,17 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException {
-        w.append("UNNEST(JSON_QUERY_ARRAY(");
+        // JSON_VALUE_ARRAY gives each element as text; JSON_QUERY_ARRAY keeps them JSON.
+        w.append(asText ? "UNNEST(JSON_VALUE_ARRAY(" : "UNNEST(JSON_QUERY_ARRAY(");
         writeExpr.write();
         w.append("))");
     }
 
     @Override
     public void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("COALESCE(ARRAY_LENGTH(JSON_QUERY_ARRAY(");
+        w.append("ARRAY_LENGTH(JSON_QUERY_ARRAY(");
         writeExpr.write();
-        w.append(")), 0)");
+        w.append("))");
     }
 
     @Override
@@ -229,6 +288,12 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(' ').append(unit);
     }
 
+    /** Every form is one term; {@code (EXTRACT(DAYOFWEEK FROM x) - 1)} is in parentheses already. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return false;
+    }
+
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
         boolean isDOW = "DOW".equals(part);
@@ -241,7 +306,8 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             }
             w.append(") - 1)");
         } else {
-            SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
+            // BigQuery names the day-of-year field DAYOFYEAR.
+            SqlEmitters.writeStandardExtract(w, "DOY".equals(part) ? "DAYOFYEAR" : part, writeExpr, writeTZ);
         }
     }
 
@@ -408,7 +474,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     // --- Internal helpers ---
 
     private static String escapeJSONFieldName(String fieldName) {
-        return fieldName.replace("'", "\\'");
+        return escapeStringLiteral(fieldName);
     }
 
     private static String sanitizeIndexName(String column) {
