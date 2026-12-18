@@ -273,6 +273,16 @@ ConvertResult res = Cel2Sql.convertParameterized(ast, opts -> opts
 | Timestamp extraction | `getFullYear`, `getMonth`, `getDate`, `getDayOfMonth`, `getDayOfYear`, `getDayOfWeek`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds` |
 | Comprehensions | `all`, `exists`, `exists_one`, `map`, `filter` (at most three nested; a fourth throws `ConversionException`) |
 
+> **Double literals** &mdash; a `double` literal is written the same on every dialect, from the
+> shortest digits that read back as the same double: with a point for zero and for a magnitude of
+> at least 1e-4 and less than 1e15 (`2.0`, `0.0001`, `10000000.0`, `999999999999999.0`), and
+> otherwise with a lower-case exponent (`1e15`, `-1.5e16`, `9.999e-5`, `5e-324`), however the
+> CEL source spells it (`1.0e7` is `10000000.0`, `1E21` is `1e21`). This is the rule of the
+> conformance suite's `SPEC.md`, "Double literals"; up to 0.8.0 the text was Java's
+> `Double.toString`, as in `1.0E7`. A point makes the literal an exact `DECIMAL` on MySQL, DuckDB
+> and Spark, so a product of two literals is decimal arithmetic there (see `SPEC.md`). With
+> parameters a double is a bound `Double`, unchanged.
+
 > **Note on `format()`** &mdash; supported on PostgreSQL (via `FORMAT()`), BigQuery (via `FORMAT()`),
 > SQLite and DuckDB (via `printf()`). MySQL throws because it has no printf-style FORMAT.
 > Only `%s`, `%d`, `%f` specifiers are accepted; format strings are bounded to 1000 characters.

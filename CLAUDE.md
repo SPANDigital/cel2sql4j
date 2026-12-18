@@ -40,6 +40,7 @@ Single-pass AST visitor (~1600 lines). Walks `CelExpr` nodes via `visit()` dispa
 
 - **Operator precedence** — static `PRECEDENCE_MAP` drives parenthesization decisions
 - **Parameterization** — booleans and nulls are always inlined (never parameterized) for query plan optimization
+- **Double literals** — `DoubleLiterals.format` writes the suite's SPEC.md "Double literals" form (shortest digits; positional from 1e-4 to below 1e15, else `1e16`/`9.999e-5`); never `Double.toString`, which is not shortest before JDK 19 and gives `4.9E-324`
 - **Depth/length guards** — `maxDepth` (default 100) and `maxOutputLength` (default 50000) prevent runaway queries
 - **`SqlWriter` callback pattern** — dialect methods receive `SqlWriter` lambdas (closures that append to the shared `StringBuilder`) instead of pre-rendered strings, so dialect code controls output ordering
 

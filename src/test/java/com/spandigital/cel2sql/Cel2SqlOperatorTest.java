@@ -43,6 +43,19 @@ class Cel2SqlOperatorTest {
             allDialects("parenthesized_and_inside_or",
                 "(age >= 10 && name == \"a\") || name == \"b\"",
                 "age >= 10 AND name = 'a' OR name = 'b'"),
+            // CEL's parser nests a chain of 5 or more && (or ||) on the right as well as the
+            // left; AND and OR are associative, so neither side is parenthesized.
+            allDialects("and_chain_of_five",
+                "age > 1 && age > 2 && age > 3 && age > 4 && age > 5",
+                "age > 1 AND age > 2 AND age > 3 AND age > 4 AND age > 5"),
+            allDialects("or_chain_of_five",
+                "age == 1 || age == 2 || age == 3 || age == 4 || age == 5",
+                "age = 1 OR age = 2 OR age = 3 OR age = 4 OR age = 5"),
+            allDialects("and_grouped_on_the_right", "age > 1 && (age > 2 && age > 3)",
+                "age > 1 AND age > 2 AND age > 3"),
+            // Subtraction is not associative: a right-hand difference keeps its parentheses.
+            allDialects("subtraction_grouped_on_the_right", "age - (age - 1) == 1",
+                "age - (age - 1) = 1"),
             allDialects("subtraction", "10 - 5 == 5", "10 - 5 = 5"),
             allDialects("multiplication", "3 * 4 == 12", "3 * 4 = 12"),
             allDialects("division", "10 / 2 == 5", "10 / 2 = 5"),
