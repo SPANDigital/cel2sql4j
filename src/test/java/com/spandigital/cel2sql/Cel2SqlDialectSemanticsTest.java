@@ -337,9 +337,14 @@ class Cel2SqlDialectSemanticsTest {
                 "CASE WHEN POSITION($1 IN SUBSTRING(name, CAST($2 AS INTEGER) + 1)) > 0"
                     + " THEN POSITION($3 IN SUBSTRING(name, CAST($4 AS INTEGER) + 1)) + $5 - 1 ELSE -1 END = $6"),
             Arguments.of("name.lastIndexOf(\"o\", 2) == 1",
-                "CASE WHEN POSITION(REVERSE($1) IN REVERSE(SUBSTRING(name, 1, CAST($2 AS INTEGER)))) > 0"
-                    + " THEN $3 - POSITION(REVERSE($4) IN REVERSE(SUBSTRING(name, 1, CAST($5 AS INTEGER))))"
-                    + " - LENGTH($6) + 1 ELSE -1 END = $7"),
+                "CASE WHEN LENGTH(name) > $1"
+                    + " AND POSITION(REVERSE($2) IN REVERSE(SUBSTRING(name, 1, CAST($3 AS INTEGER) + LENGTH($4)))) > 0"
+                    + " THEN LENGTH(SUBSTRING(name, 1, CAST($5 AS INTEGER) + LENGTH($6)))"
+                    + " - POSITION(REVERSE($7) IN REVERSE(SUBSTRING(name, 1, CAST($8 AS INTEGER) + LENGTH($9))))"
+                    + " - LENGTH($10) + 1 ELSE -1 END = $11"),
+            Arguments.of("name.substring(size(name) - 2, size(name)) == \"ob\"",
+                "SUBSTRING(name, CAST(LENGTH(name) - $1 AS INTEGER) + 1,"
+                    + " CAST(LENGTH(name) AS INTEGER) - CAST(LENGTH(name) - $2 AS INTEGER)) = $3"),
             Arguments.of("name.substring(1, size(name)) == \"ob\"",
                 "SUBSTRING(name, 2, CAST(LENGTH(name) AS INTEGER) - CAST($1 AS INTEGER)) = $2"),
             Arguments.of("name.substring(age - 44) == \"ob\"",
@@ -364,8 +369,16 @@ class Cel2SqlDialectSemanticsTest {
                 "CASE WHEN POSITION('o' IN SUBSTRING(name, 2 + 1)) > 0"
                     + " THEN POSITION('o' IN SUBSTRING(name, 2 + 1)) + 2 - 1 ELSE -1 END = 3"),
             Arguments.of("name.lastIndexOf(\"o\", 2) == 1",
-                "CASE WHEN POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 2))) > 0"
-                    + " THEN 2 - POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 2))) - LENGTH('o') + 1 ELSE -1 END = 1"),
+                "CASE WHEN LENGTH(name) > 2 AND POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 2 + LENGTH('o')))) > 0"
+                    + " THEN LENGTH(SUBSTRING(name, 1, 2 + LENGTH('o')))"
+                    + " - POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 2 + LENGTH('o')))) - LENGTH('o') + 1 ELSE -1 END = 1"),
+            // A column offset is cast where it is a SUBSTRING length, and compared as it is.
+            Arguments.of("name.lastIndexOf(\"o\", age) == 1",
+                "CASE WHEN LENGTH(name) > age AND POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, CAST(age AS INTEGER) + LENGTH('o')))) > 0"
+                    + " THEN LENGTH(SUBSTRING(name, 1, CAST(age AS INTEGER) + LENGTH('o')))"
+                    + " - POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, CAST(age AS INTEGER) + LENGTH('o')))) - LENGTH('o') + 1 ELSE -1 END = 1"),
+            Arguments.of("name.substring(age, size(name)) == \"ob\"",
+                "SUBSTRING(name, CAST(age AS INTEGER) + 1, CAST(LENGTH(name) AS INTEGER) - CAST(age AS INTEGER)) = 'ob'"),
             Arguments.of("name.substring(1, 3) == \"ob\"", "SUBSTRING(name, 2, 2) = 'ob'"),
             Arguments.of("name.charAt(1) == \"o\"", "SUBSTRING(name, 2, 1) = 'o'"),
             // A column may be BIGINT, so anything but an integer literal is cast inline too.
@@ -394,11 +407,20 @@ class Cel2SqlDialectSemanticsTest {
             c("name.indexOf(\"o\", 2) == 3", "Spark", SPARK,
                 "CASE WHEN POSITION(? IN SUBSTRING(name, ? + 1)) > 0 THEN POSITION(? IN SUBSTRING(name, ? + 1)) + ? - 1 ELSE -1 END = ?"),
             c("name.lastIndexOf(\"o\", 2) == 1", "MySQL", MYSQL,
-                "CASE WHEN POSITION(REVERSE(?) IN REVERSE(SUBSTRING(name, 1, ?))) > 0"
-                    + " THEN ? - POSITION(REVERSE(?) IN REVERSE(SUBSTRING(name, 1, ?))) - CHAR_LENGTH(?) + 1 ELSE -1 END = ?"),
+                "CASE WHEN CHAR_LENGTH(name) > ? AND POSITION(REVERSE(?) IN REVERSE(SUBSTRING(name, 1, ? + CHAR_LENGTH(?)))) > 0"
+                    + " THEN CHAR_LENGTH(SUBSTRING(name, 1, ? + CHAR_LENGTH(?)))"
+                    + " - POSITION(REVERSE(?) IN REVERSE(SUBSTRING(name, 1, ? + CHAR_LENGTH(?)))) - CHAR_LENGTH(?) + 1 ELSE -1 END = ?"),
             c("name.lastIndexOf(\"o\", 2) == 1", "DuckDB", DUCKDB,
-                "CASE WHEN POSITION(REVERSE($1) IN REVERSE(SUBSTRING(name, 1, $2))) > 0"
-                    + " THEN $3 - POSITION(REVERSE($4) IN REVERSE(SUBSTRING(name, 1, $5))) - LENGTH($6) + 1 ELSE -1 END = $7"),
+                "CASE WHEN LENGTH(name) > $1 AND POSITION(REVERSE($2) IN REVERSE(SUBSTRING(name, 1, $3 + LENGTH($4)))) > 0"
+                    + " THEN LENGTH(SUBSTRING(name, 1, $5 + LENGTH($6)))"
+                    + " - POSITION(REVERSE($7) IN REVERSE(SUBSTRING(name, 1, $8 + LENGTH($9)))) - LENGTH($10) + 1 ELSE -1 END = $11"),
+            // A start that is not a literal is subtracted whole, in parentheses, even of one term.
+            c("name.substring(size(name) - 2, size(name)) == \"ob\"", "MySQL", MYSQL,
+                "SUBSTRING(name, CHAR_LENGTH(name) - ? + 1, CHAR_LENGTH(name) - (CHAR_LENGTH(name) - ?)) = ?"),
+            c("name.substring(age, size(name)) == \"ob\"", "SQLite", SQLITE,
+                "SUBSTRING(name, age + 1, LENGTH(name) - (age)) = ?"),
+            c("name.substring(age, size(name)) == \"ob\"", "Spark", SPARK,
+                "SUBSTRING(name, age + 1, LENGTH(name) - (age)) = ?"),
             c("name.substring(1, size(name)) == \"ob\"", "MySQL", MYSQL, "SUBSTRING(name, 2, CHAR_LENGTH(name) - ?) = ?"),
             c("name.substring(1, size(name)) == \"ob\"", "DuckDB", DUCKDB, "SUBSTRING(name, 2, LENGTH(name) - $1) = $2"),
             c("name.charAt(age - 44) == \"o\"", "MySQL", MYSQL, "SUBSTRING(name, age - ? + 1, 1) = ?"),
@@ -414,6 +436,32 @@ class Cel2SqlDialectSemanticsTest {
             throws Exception {
         assertThat(convertParameterized(cel, dialect).sql()).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
         assertThat(convert(cel, dialect)).as("CEL '%s' [%s] inline", cel, dialectName).doesNotContain("CAST(");
+    }
+
+    /**
+     * A negative offset is an error in CEL on every string, so a literal one is refused rather
+     * than converted to SQL that selects rows (conformance strings/last_index_of_negative_offset).
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDialects")
+    void lastIndexOfRefusesANegativeOffset(String dialectName, Dialect dialect) {
+        assertThatThrownBy(() -> convert("name.lastIndexOf(\"o\", -1) == -1", dialect))
+            .isInstanceOf(ConversionException.class);
+        assertThatThrownBy(() -> convertParameterized("name.lastIndexOf(\"o\", -1) == -1", dialect))
+            .isInstanceOf(ConversionException.class);
+    }
+
+    static Stream<Arguments> allDialects() {
+        return Stream.of(Arguments.of("PostgreSQL", PG), Arguments.of("MySQL", MYSQL),
+            Arguments.of("SQLite", SQLITE), Arguments.of("DuckDB", DUCKDB),
+            Arguments.of("BigQuery", BQ), Arguments.of("Spark", SPARK));
+    }
+
+    @Test
+    void lastIndexOfNegativeOffsetIsInvalidArguments() {
+        assertThatThrownBy(() -> convert("name.lastIndexOf(\"o\", -1) == -1", PG))
+            .isInstanceOf(ConversionException.class)
+            .hasMessage("Invalid function arguments");
     }
 
     /** SQLite has no REVERSE, so lastIndexOf, which reverses both strings, is refused like reverse(). */

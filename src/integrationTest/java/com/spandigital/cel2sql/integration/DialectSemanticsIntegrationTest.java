@@ -461,7 +461,17 @@ class DialectSemanticsIntegrationTest {
             Arguments.of("name.substring(1, size(name)) == \"ob\"", Set.of(2L)),
             Arguments.of("name.substring(age - 16) == \"ob\"", Set.of(2L)),
             Arguments.of("name.charAt(age - 16) == \"o\"", Set.of(2L)),
-            Arguments.of("name.indexOf(\"o\", age - 16) == 1", Set.of(2L)));
+            Arguments.of("name.indexOf(\"o\", age - 16) == 1", Set.of(2L)),
+            // lastIndexOf with an offset (suite v0.6.0): a match at the offset, a match spanning
+            // it, an offset at or past the end, and an offset from a BIGINT column; and a
+            // substring start of more than one term, subtracted whole in the length.
+            Arguments.of("name.lastIndexOf(\"o\", 3) == 3", Set.of(3L, 26L)),
+            Arguments.of("name.lastIndexOf(\"ol\", 3) == 3", Set.of(3L)),
+            Arguments.of("name.contains(\"o\") && name.lastIndexOf(\"o\", 5) == -1", Set.of(2L, 3L, 14L, 17L, 22L, 26L)),
+            Arguments.of("name == \"Bob\" && name.lastIndexOf(\"o\", age - 14) == -1", Set.of(2L)),
+            Arguments.of("name == \"Bob\" && name.lastIndexOf(\"o\", age - 15) == 1", Set.of(2L)),
+            Arguments.of("name.substring(size(name) - 2, size(name)) == \"ob\"", Set.of(2L)),
+            Arguments.of("name.substring(age - 16, age - 14) == \"ob\"", Set.of(2L)));
     }
 
     /**

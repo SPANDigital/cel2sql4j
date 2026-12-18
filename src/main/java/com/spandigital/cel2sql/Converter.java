@@ -1630,20 +1630,35 @@ class Converter {
             dialect.writeStringLength(str, () -> visit(needle));
             str.append(" + 1 ELSE -1 END");
         } else {
-            // lastIndexOf(substr, offset) - search only in target[0:offset]
+            // lastIndexOf(substr, offset): the last match that starts at or before offset. The
+            // prefix searched ends where a match starting at offset would end,
+            // SUBSTRING(str, 1, offset + LENGTH(substr)), and an offset at or past the end of
+            // the string gives -1, as in CEL.
             CelExpr offset = call.args().get(1);
+            if (offset.getKind() == Kind.CONSTANT && offset.constant().getKind() == CelConstant.Kind.INT64_VALUE
+                    && offset.constant().int64Value() < 0) {
+                throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                        "lastIndexOf() offset must not be negative: " + offset.constant().int64Value());
+            }
+            SqlWriter prefix = () -> {
+                str.append("SUBSTRING(");
+                visit(target);
+                str.append(", 1, ");
+                dialect.writeSubstringIntArg(str, () -> visit(offset));
+                str.append(" + ");
+                dialect.writeStringLength(str, () -> visit(needle));
+                str.append(')');
+            };
             SqlWriter position = () -> dialect.writeStringPosition(str, reversedNeedle,
-                    () -> dialect.writeReverse(str, () -> {
-                        str.append("SUBSTRING(");
-                        visit(target);
-                        str.append(", 1, ");
-                        dialect.writeSubstringIntArg(str, () -> visit(offset));
-                        str.append(')');
-                    }));
+                    () -> dialect.writeReverse(str, prefix));
             str.append("CASE WHEN ");
+            dialect.writeStringLength(str, () -> visit(target));
+            str.append(" > ");
+            visit(offset);
+            str.append(" AND ");
             position.write();
             str.append(" > 0 THEN ");
-            visit(offset);
+            dialect.writeStringLength(str, prefix);
             str.append(" - ");
             position.write();
             str.append(" - ");
@@ -1683,7 +1698,12 @@ class Converter {
             } else {
                 dialect.writeSubstringIntArg(str, () -> visit(end));
                 str.append(" - ");
-                dialect.writeSubstringIntArg(str, () -> visit(start));
+                if (start.getKind() == Kind.CONSTANT && start.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
+                    dialect.writeSubstringIntArg(str, () -> visit(start));
+                } else {
+                    // Subtracted whole: LENGTH(name) - (LENGTH(name) - 2), not ... - LENGTH(name) - 2.
+                    dialect.writeSubstringIntSubtrahend(str, () -> visit(start));
+                }
             }
         }
 

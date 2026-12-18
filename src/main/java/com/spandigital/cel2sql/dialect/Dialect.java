@@ -179,6 +179,20 @@ public interface Dialect {
         writeExpr.write();
     }
 
+    /**
+     * Writes the start of {@code substring(start, end)} where it is subtracted in the length,
+     * {@code end - start}, when the start is not a literal. It must be subtracted whole, so the
+     * default writes {@link #writeSubstringIntArg} in parentheses:
+     * {@code LENGTH(name) - (LENGTH(name) - 2)}. PostgreSQL overrides it with
+     * {@link #writeSubstringIntArg} alone, whose {@code CAST(x AS INTEGER)} already keeps it in
+     * one piece.
+     */
+    default void writeSubstringIntSubtrahend(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append('(');
+        writeSubstringIntArg(w, writeExpr);
+        w.append(')');
+    }
+
     /** Writes an array membership test. */
     void writeArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException;
 

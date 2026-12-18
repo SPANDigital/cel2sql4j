@@ -352,6 +352,12 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append("CAST(").append(value).append(" AS INTEGER)");
     }
 
+    /** {@link #writeSubstringIntArg} alone: {@code CAST(x AS INTEGER)} keeps the start in one piece. */
+    @Override
+    public void writeSubstringIntSubtrahend(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        writeSubstringIntArg(w, writeExpr);
+    }
+
     @Override
     public void writeSplit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim) throws ConversionException {
         SqlEmitters.writeBinaryCall(w, "STRING_TO_ARRAY", writeStr, writeDelim);
