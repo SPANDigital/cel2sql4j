@@ -1562,7 +1562,7 @@ class Converter {
         if (index.getKind() == Kind.CONSTANT && index.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
             str.append(index.constant().int64Value() + 1);
         } else {
-            visit(index);
+            dialect.writeSubstringIntArg(str, () -> visit(index));
             str.append(" + 1");
         }
         str.append(", 1)");
@@ -1593,7 +1593,7 @@ class Converter {
                 str.append("SUBSTRING(");
                 visit(target);
                 str.append(", ");
-                visit(offset);
+                dialect.writeSubstringIntArg(str, () -> visit(offset));
                 str.append(" + 1)");
             });
             str.append("CASE WHEN ");
@@ -1637,7 +1637,7 @@ class Converter {
                         str.append("SUBSTRING(");
                         visit(target);
                         str.append(", 1, ");
-                        visit(offset);
+                        dialect.writeSubstringIntArg(str, () -> visit(offset));
                         str.append(')');
                     }));
             str.append("CASE WHEN ");
@@ -1669,7 +1669,7 @@ class Converter {
         if (start.getKind() == Kind.CONSTANT && start.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
             str.append(start.constant().int64Value() + 1);
         } else {
-            visit(start);
+            dialect.writeSubstringIntArg(str, () -> visit(start));
             str.append(" + 1");
         }
 
@@ -1681,9 +1681,9 @@ class Converter {
                     && end.getKind() == Kind.CONSTANT && end.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
                 str.append(end.constant().int64Value() - start.constant().int64Value());
             } else {
-                visit(end);
+                dialect.writeSubstringIntArg(str, () -> visit(end));
                 str.append(" - ");
-                visit(start);
+                dialect.writeSubstringIntArg(str, () -> visit(start));
             }
         }
 
