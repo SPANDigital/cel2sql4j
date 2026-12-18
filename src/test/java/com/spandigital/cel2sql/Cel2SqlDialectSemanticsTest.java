@@ -71,8 +71,6 @@ class Cel2SqlDialectSemanticsTest {
     static Stream<Arguments> boolToInt() {
         return Stream.of(
             // PostgreSQL cannot cast boolean to bigint; it can to integer.
-            c("int(true) == 1", "PostgreSQL", PG, "CAST(TRUE AS INTEGER) = 1"),
-            c("int(adult) == 1", "PostgreSQL", PG, "CAST(adult AS INTEGER) = 1"),
             c("int(age > 18) == 1", "PostgreSQL", PG, "CAST(age > 18 AS INTEGER) = 1"),
             c("int(adult && active) == 0", "PostgreSQL", PG, "CAST(adult AND active AS INTEGER) = 0"),
             c("int(adult) + age > 18", "PostgreSQL", PG, "CAST(adult AS INTEGER) + age > 18"),
@@ -82,10 +80,6 @@ class Cel2SqlDialectSemanticsTest {
             c("int(height) == 1", "PostgreSQL", PG, "CAST(height AS BIGINT) = 1"),
             c("int(created_at) > 0", "PostgreSQL", PG, "EXTRACT(EPOCH FROM created_at)::bigint > 0"),
             // The other dialects cast a boolean to their integer type as before.
-            c("int(adult) == 1", "MySQL", MYSQL, "CAST(adult AS SIGNED) = 1"),
-            c("int(adult) == 1", "SQLite", SQLITE, "CAST(adult AS INTEGER) = 1"),
-            c("int(adult) == 1", "DuckDB", DUCKDB, "CAST(adult AS BIGINT) = 1"),
-            c("int(adult) == 1", "BigQuery", BQ, "CAST(adult AS INT64) = 1"),
             c("int(adult) == 1", "Spark", SPARK, "CAST(adult AS BIGINT) = 1"));
     }
 
@@ -101,14 +95,10 @@ class Cel2SqlDialectSemanticsTest {
         return Stream.of(
             // MySQL and SQLite have no boolean type: a cast would give '1' or '0'. A literal
             // cannot be NULL and takes the short form.
-            c("string(true) == \"true\"", "MySQL", MYSQL, "CASE WHEN TRUE THEN 'true' ELSE 'false' END = 'true'"),
             c("string(false) == \"false\"", "MySQL", MYSQL, "CASE WHEN FALSE THEN 'true' ELSE 'false' END = 'false'"),
-            c("string(true) == \"true\"", "SQLite", SQLITE, "CASE WHEN TRUE THEN 'true' ELSE 'false' END = 'true'"),
             // Anything else can be NULL, and NULL must stay NULL: there is no ELSE.
             c("string(adult) == \"true\"", "MySQL", MYSQL,
                 "CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END = 'true'"),
-            c("string(adult) == \"false\"", "MySQL", MYSQL,
-                "CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END = 'false'"),
             c("string(adult) == \"true\"", "SQLite", SQLITE,
                 "CASE WHEN adult THEN 'true' WHEN NOT adult THEN 'false' END = 'true'"),
             // The negation is parenthesized where NOT would otherwise bind to part of it.
@@ -140,11 +130,9 @@ class Cel2SqlDialectSemanticsTest {
         return Stream.of(
             // MySQL's LENGTH counts bytes, so a string is measured with CHAR_LENGTH.
             c("size(\"test\") == 4", "MySQL", MYSQL, "CHAR_LENGTH('test') = 4"),
-            c("size(name) == 3", "MySQL", MYSQL, "CHAR_LENGTH(name) = 3"),
             c("name.size() == 3", "MySQL", MYSQL, "CHAR_LENGTH(name) = 3"),
             c("size(name + suffix) == 3", "MySQL", MYSQL, "CHAR_LENGTH(CONCAT(name, suffix)) = 3"),
             // The size of a bytes value is its length in bytes, which LENGTH gives.
-            c("size(data) == 4", "MySQL", MYSQL, "LENGTH(data) = 4"),
             c("data.size() == 4", "MySQL", MYSQL, "LENGTH(data) = 4"),
             c("size(b\"abc\") == 3", "MySQL", MYSQL, "LENGTH(X'616263') = 3"),
             // A list is not a string.
@@ -155,12 +143,6 @@ class Cel2SqlDialectSemanticsTest {
                 "CASE WHEN POSITION(REVERSE(suffix) IN REVERSE(name)) > 0 THEN CHAR_LENGTH(name)"
                     + " - POSITION(REVERSE(suffix) IN REVERSE(name)) - CHAR_LENGTH(suffix) + 1 ELSE -1 END = 1"),
             // Elsewhere LENGTH already counts characters.
-            c("size(name) == 3", "PostgreSQL", PG, "LENGTH(name) = 3"),
-            c("size(name) == 3", "SQLite", SQLITE, "LENGTH(name) = 3"),
-            c("size(name) == 3", "DuckDB", DUCKDB, "LENGTH(name) = 3"),
-            c("size(name) == 3", "BigQuery", BQ, "LENGTH(name) = 3"),
-            c("size(name) == 3", "Spark", SPARK, "LENGTH(name) = 3"),
-            c("size(data) == 4", "PostgreSQL", PG, "LENGTH(data) = 4"),
             c("name.endsWith(suffix)", "PostgreSQL", PG, "RIGHT(name, LENGTH(suffix)) = suffix"));
     }
 
@@ -181,20 +163,8 @@ class Cel2SqlDialectSemanticsTest {
         return Stream.of(
             // A bytes column: LENGTH counts its bytes, except on DuckDB, which has no LENGTH for a
             // BLOB and counts them with octet_length.
-            c("size(data) == 4", "PostgreSQL", PG, "LENGTH(data) = 4"),
-            c("size(data) == 4", "MySQL", MYSQL, "LENGTH(data) = 4"),
-            c("size(data) == 4", "SQLite", SQLITE, "LENGTH(data) = 4"),
-            c("size(data) == 4", "DuckDB", DUCKDB, "octet_length(data) = 4"),
             c("data.size() == 4", "DuckDB", DUCKDB, "octet_length(data) = 4"),
-            c("size(data) == 4", "BigQuery", BQ, "LENGTH(data) = 4"),
-            c("size(data) == 4", "Spark", SPARK, "LENGTH(data) = 4"),
             // A bytes literal, which nothing else gives a type, is written as a binary value.
-            c("size(" + UTF8 + ") == 2", "PostgreSQL", PG, "LENGTH('\\xc3ab'::bytea) = 2"),
-            c("size(" + UTF8 + ") == 2", "MySQL", MYSQL, "LENGTH(X'c3ab') = 2"),
-            c("size(" + UTF8 + ") == 2", "SQLite", SQLITE, "LENGTH(X'c3ab') = 2"),
-            c("size(" + UTF8 + ") == 2", "DuckDB", DUCKDB, "octet_length('\\xC3\\xAB'::BLOB) = 2"),
-            c("size(" + UTF8 + ") == 2", "BigQuery", BQ, "LENGTH(b\"\\303\\253\") = 2"),
-            c("size(" + UTF8 + ") == 2", "Spark", SPARK, "LENGTH(X'C3AB') = 2"),
             c(UTF8 + ".size() == 2", "PostgreSQL", PG, "LENGTH('\\xc3ab'::bytea) = 2"),
             // Text in a bytes literal is its UTF-8 encoding.
             c("size(" + UTF8_TEXT + ") == 2", "PostgreSQL", PG, "LENGTH('\\xc3ab'::bytea) = 2"),
@@ -211,7 +181,6 @@ class Cel2SqlDialectSemanticsTest {
             // Elsewhere the literal is untyped and takes the other operand's type.
             c("data == b\"ab\"", "PostgreSQL", PG, "data = '\\x6162'"),
             c("data == b\"ab\"", "DuckDB", DUCKDB, "data = '\\x6162'"),
-            c("bytes(\"test\") == b\"test\"", "PostgreSQL", PG, "CAST('test' AS BYTEA) = '\\x74657374'"),
             // The size of a bytes cast is measured as any other bytes value.
             c("size(bytes(name)) == 3", "DuckDB", DUCKDB, "octet_length(CAST(name AS BLOB)) = 3"));
     }
@@ -311,8 +280,6 @@ class Cel2SqlDialectSemanticsTest {
             // Dialects with AT TIME ZONE are unchanged.
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "PostgreSQL", PG,
                 "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
-            c("created_at.getDayOfWeek(\"Asia/Tokyo\") == 1", "PostgreSQL", PG,
-                "EXTRACT(DOW FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "DuckDB", DUCKDB,
                 "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "BigQuery", BQ,

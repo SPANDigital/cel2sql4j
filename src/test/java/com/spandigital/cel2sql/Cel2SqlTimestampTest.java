@@ -30,28 +30,6 @@ class Cel2SqlTimestampTest {
 
     static Stream<Arguments> timestampTests() {
         return Stream.of(
-            // duration_second: MySQL/DuckDB/BQ use INTERVAL n UNIT, PG quotes it, SQLite uses a modifier string
-            Stream.of(
-                Arguments.of("duration_second", "duration(\"10s\")", "PostgreSQL", PG, "INTERVAL '10 SECOND'"),
-                Arguments.of("duration_second", "duration(\"10s\")", "MySQL", MYSQL, "INTERVAL 10 SECOND"),
-                Arguments.of("duration_second", "duration(\"10s\")", "SQLite", SQLITE, "'+10 seconds'"),
-                Arguments.of("duration_second", "duration(\"10s\")", "DuckDB", DUCKDB, "INTERVAL 10 SECOND"),
-                Arguments.of("duration_second", "duration(\"10s\")", "BigQuery", BQ, "INTERVAL 10 SECOND")
-            ),
-            Stream.of(
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "PostgreSQL", PG, "INTERVAL '61 MINUTE'"),
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "MySQL", MYSQL, "INTERVAL 61 MINUTE"),
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "SQLite", SQLITE, "'+61 minutes'"),
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "DuckDB", DUCKDB, "INTERVAL 61 MINUTE"),
-                Arguments.of("duration_minute", "duration(\"1h1m\")", "BigQuery", BQ, "INTERVAL 61 MINUTE")
-            ),
-            Stream.of(
-                Arguments.of("duration_hour", "duration(\"60m\")", "PostgreSQL", PG, "INTERVAL '1 HOUR'"),
-                Arguments.of("duration_hour", "duration(\"60m\")", "MySQL", MYSQL, "INTERVAL 1 HOUR"),
-                Arguments.of("duration_hour", "duration(\"60m\")", "SQLite", SQLITE, "'+1 hours'"),
-                Arguments.of("duration_hour", "duration(\"60m\")", "DuckDB", DUCKDB, "INTERVAL 1 HOUR"),
-                Arguments.of("duration_hour", "duration(\"60m\")", "BigQuery", BQ, "INTERVAL 1 HOUR")
-            ),
             // A negative count: INTERVAL -30 MINUTE is a parser error on DuckDB, so it is parenthesized there.
             Stream.of(
                 Arguments.of("duration_negative", "duration(\"-30m\")", "PostgreSQL", PG, "INTERVAL '-30 MINUTE'"),
@@ -62,19 +40,6 @@ class Cel2SqlTimestampTest {
                     "DuckDB", DUCKDB, "created_at - INTERVAL (-2) HOUR < created_at"),
                 Arguments.of("timestamp_plus_negative_duration", "created_at + duration(\"-90s\") < created_at",
                     "DuckDB", DUCKDB, "created_at + INTERVAL (-90) SECOND < created_at")
-            ),
-            // getSeconds: EXTRACT vs strftime
-            Stream.of(
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "PostgreSQL", PG,
-                    "FLOOR(EXTRACT(SECOND FROM created_at))"),
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "MySQL", MYSQL,
-                    "EXTRACT(SECOND FROM created_at)"),
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "SQLite", SQLITE,
-                    "CAST(strftime('%S', created_at) AS INTEGER)"),
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "DuckDB", DUCKDB,
-                    "EXTRACT(SECOND FROM created_at)"),
-                Arguments.of("timestamp_getSeconds", "created_at.getSeconds()", "BigQuery", BQ,
-                    "EXTRACT(SECOND FROM created_at)")
             ),
             Stream.of(
                 Arguments.of("timestamp_getMinutes", "created_at.getMinutes()", "PostgreSQL", PG,

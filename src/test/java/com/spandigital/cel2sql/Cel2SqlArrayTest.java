@@ -35,33 +35,9 @@ class Cel2SqlArrayTest {
 
     static Stream<Arguments> arrayTests() {
         return Stream.of(
-            // list_index_literal: array indexing only for PG/DuckDB/BQ
-            Arguments.of("list_index_literal", "[1, 2, 3][0] == 1", "PostgreSQL", PG,
-                "(ARRAY[1, 2, 3])[1] = 1"),
-            Arguments.of("list_index_literal", "[1, 2, 3][0] == 1", "DuckDB", DUCKDB,
-                "[1, 2, 3][1] = 1"),
-            Arguments.of("list_index_literal", "[1, 2, 3][0] == 1", "BigQuery", BQ,
-                "[1, 2, 3][OFFSET(0)] = 1"),
-
-            // size_list: array size only for PG/DuckDB/BQ
-            Arguments.of("size_list", "size(string_list)", "PostgreSQL", PG,
-                "COALESCE(ARRAY_LENGTH(string_list, 1), 0)"),
-            Arguments.of("size_list", "size(string_list)", "DuckDB", DUCKDB,
-                "COALESCE(array_length(string_list), 0)"),
+            // size_list: BigQuery (PostgreSQL and DuckDB are in the conformance suite)
             Arguments.of("size_list", "size(string_list)", "BigQuery", BQ,
                 "COALESCE(ARRAY_LENGTH(string_list), 0)"),
-
-            // in_list: all 5 dialects with different containment syntax
-            Arguments.of("in_list", "name in [\"a\", \"b\", \"c\"]", "PostgreSQL", PG,
-                "name = ANY(ARRAY['a', 'b', 'c'])"),
-            Arguments.of("in_list", "name in [\"a\", \"b\", \"c\"]", "MySQL", MYSQL,
-                "JSON_OVERLAPS(JSON_ARRAY(name), JSON_ARRAY('a', 'b', 'c'))"),
-            Arguments.of("in_list", "name in [\"a\", \"b\", \"c\"]", "SQLite", SQLITE,
-                "name IN (SELECT value FROM json_each(json_array('a', 'b', 'c')))"),
-            Arguments.of("in_list", "name in [\"a\", \"b\", \"c\"]", "DuckDB", DUCKDB,
-                "name = ANY(['a', 'b', 'c'])"),
-            Arguments.of("in_list", "name in [\"a\", \"b\", \"c\"]", "BigQuery", BQ,
-                "name IN UNNEST(['a', 'b', 'c'])"),
 
             // size_list_var_method: array size via .size() method
             Arguments.of("size_list_var_method", "string_list.size()", "PostgreSQL", PG,

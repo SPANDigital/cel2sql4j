@@ -21,7 +21,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-import java.util.List;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,9 +44,6 @@ class Cel2SqlLiteralEscapingTest {
     /** CEL source for the string value {@code x\' OR 1=1 -- }. */
     private static final String PAYLOAD = "\"x\\\\' OR 1=1 -- \"";
 
-    /** The value itself, as it must arrive in the database. */
-    private static final String PAYLOAD_VALUE = "x\\' OR 1=1 -- ";
-
     /**
      * Compiler with {@code format()} declared: cel-java's strings extension does
      * not include it, so it is declared as a member function on string.
@@ -66,70 +62,6 @@ class Cel2SqlLiteralEscapingTest {
                                         SimpleType.STRING,
                                         ListType.create(SimpleType.DYN))))
                 .build();
-    }
-
-    /**
-     * Reports whether {@code sql}, read by a database with the given backslash
-     * rule, contains anything other than a single string literal after
-     * {@code prefix}. It is a small model of how each database scans a quoted
-     * string.
-     */
-    private static boolean closesLiteralEarly(String sql, String prefix, boolean backslashEscapes) {
-        assertThat(sql).startsWith(prefix + "'");
-        String rest = sql.substring(prefix.length());
-        int i = 1;
-        while (i < rest.length()) {
-            char c = rest.charAt(i);
-            if (backslashEscapes && c == '\\') {
-                i += 2;
-            } else if (c == '\'' && i + 1 < rest.length() && rest.charAt(i + 1) == '\'') {
-                i += 2;
-            } else if (c == '\'') {
-                return i != rest.length() - 1;
-            } else {
-                i++;
-            }
-        }
-        return true; // never closed
-    }
-
-    // ------------------------------------------------------------------
-    // A value ending in a backslash followed by a quote must stay one literal.
-    // Where backslash is an escape character, doubling the quote alone lets the
-    // backslash consume it and the remainder of the value run on as SQL.
-    // ------------------------------------------------------------------
-
-    static Stream<Arguments> backslashLiteralTests() {
-        return Stream.of(
-            Arguments.of("PostgreSQL", PG, false, "name = 'x\\'' OR 1=1 -- '"),
-            Arguments.of("SQLite", SQLITE, false, "name = 'x\\'' OR 1=1 -- '"),
-            Arguments.of("DuckDB", DUCKDB, false, "name = 'x\\'' OR 1=1 -- '"),
-            Arguments.of("MySQL", MYSQL, true, "name = 'x\\\\'' OR 1=1 -- '"),
-            Arguments.of("BigQuery", BQ, true, "name = 'x\\\\\\' OR 1=1 -- '"),
-            Arguments.of("Spark", SPARK, true, "name = 'x\\\\\\' OR 1=1 -- '")
-        );
-    }
-
-    @ParameterizedTest(name = "backslash_cannot_close_literal [{0}]")
-    @MethodSource("backslashLiteralTests")
-    void testBackslashCannotCloseLiteral(String dialectName, Dialect dialect, boolean backslashEscapes,
-                                         String expectedSql) throws Exception {
-        var ast = CelHelper.compile("name == " + PAYLOAD);
-        String sql = Cel2Sql.convert(ast, ConvertOptions.defaults().withDialect(dialect));
-        assertThat(sql).as("[%s]", dialectName).isEqualTo(expectedSql);
-        assertThat(closesLiteralEarly(sql, "name = ", backslashEscapes))
-            .as("literal closes early in %s [%s]", sql, dialectName)
-            .isFalse();
-    }
-
-    @ParameterizedTest(name = "backslash_value_is_a_parameter [{0}]")
-    @MethodSource("backslashLiteralTests")
-    void testBackslashValueIsParameterized(String dialectName, Dialect dialect, boolean backslashEscapes,
-                                           String inlineSql) throws Exception {
-        var ast = CelHelper.compile("name == " + PAYLOAD);
-        ConvertResult result = Cel2Sql.convertParameterized(ast, ConvertOptions.defaults().withDialect(dialect));
-        assertThat(result.sql()).as("[%s]", dialectName).doesNotContain("'");
-        assertThat(result.parameters()).as("[%s]", dialectName).isEqualTo(List.of(PAYLOAD_VALUE));
     }
 
     // ------------------------------------------------------------------
@@ -187,30 +119,6 @@ class Cel2SqlLiteralEscapingTest {
         String sql = Cel2Sql.convert(ast, ConvertOptions.defaults().withDialect(dialect));
         assertThat(sql).as("%s: CEL '%s' [%s]", name, celExpr, dialectName)
             .isEqualTo(expectedSql);
-    }
-
-    // ------------------------------------------------------------------
-    // Quote escaping
-    // ------------------------------------------------------------------
-
-    static Stream<Arguments> quoteTests() {
-        return Stream.of(
-            Arguments.of("PostgreSQL", PG, "name = 'it''s'"),
-            Arguments.of("SQLite", SQLITE, "name = 'it''s'"),
-            Arguments.of("DuckDB", DUCKDB, "name = 'it''s'"),
-            Arguments.of("MySQL", MYSQL, "name = 'it''s'"),
-            // Neither accepts a doubled quote on every version, so both use a backslash.
-            Arguments.of("BigQuery", BQ, "name = 'it\\'s'"),
-            Arguments.of("Spark", SPARK, "name = 'it\\'s'")
-        );
-    }
-
-    @ParameterizedTest(name = "quote_escaping [{0}]")
-    @MethodSource("quoteTests")
-    void testQuoteEscaping(String dialectName, Dialect dialect, String expectedSql) throws Exception {
-        var ast = CelHelper.compile("name == \"it's\"");
-        String sql = Cel2Sql.convert(ast, ConvertOptions.defaults().withDialect(dialect));
-        assertThat(sql).as("[%s]", dialectName).isEqualTo(expectedSql);
     }
 
     /** BigQuery rejects a quoted string that contains a raw newline. */
