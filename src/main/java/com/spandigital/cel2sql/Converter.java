@@ -594,7 +594,7 @@ class Converter {
                 if (parameterize) {
                     writeParam(c.doubleValue());
                 } else {
-                    str.append(c.doubleValue());
+                    str.append(DoubleLiterals.format(c.doubleValue()));
                 }
             }
             case STRING_VALUE -> {
@@ -3235,7 +3235,10 @@ class Converter {
 
         // If same precedence, check for left-recursiveness
         if (isSamePrecedence(parentOp, childOp)) {
-            // For non-commutative operators, right-hand side needs parens
+            // The right-hand side of a left-associative operator needs parens: a - (b - c).
+            // AND and OR are associative, so a AND (b AND c) is written a AND b AND c, as
+            // upstream does; CEL's parser nests a chain of 5 or more of them on the right.
+            if (LOGICAL_AND.equals(parentOp) || LOGICAL_OR.equals(parentOp)) return false;
             return isLeftRecursive(parent, child);
         }
 
