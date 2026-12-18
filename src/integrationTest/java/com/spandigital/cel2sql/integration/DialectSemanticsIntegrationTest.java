@@ -610,6 +610,24 @@ class DialectSemanticsIntegrationTest {
         assertThat(productIds(engine, "product.metadata.labels.exists_one(l, l == \"new\")")).containsExactly(1L);
     }
 
+    /**
+     * A field of each element of a dyn list of objects, compared in the WHERE of each kind of
+     * comprehension (suite v0.7.0 asserts exists()). On DuckDB that WHERE is a whole condition,
+     * and the access that begins it is bare; before 2.0 DuckDB must still read it correctly.
+     * Row 3 has no variants and row 5 an empty list, so all() holds there in SQL.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void comprehensionWhereOverDynJsonObjects(String engine) throws Exception {
+        assertThat(productIds(engine, "product.metadata.variants.exists_one(v, v.color == \"red\")")).containsExactly(1L);
+        assertThat(productIds(engine, "size(product.metadata.variants.filter(v, v.color == \"red\")) > 0"))
+            .containsExactly(1L);
+        assertThat(productIds(engine, "product.metadata.variants.all(v, v.color == \"blue\")")).containsExactly(2L, 3L, 5L);
+        assertThat(productIds(engine, "product.metadata.variants.exists(v, \"red\" == v.color)")).containsExactly(1L);
+        assertThat(productIds(engine, "product.metadata.variants.exists(v, v.color == \"red\" && has(v.sku))"))
+            .containsExactly(1L);
+    }
+
     /** has() on a path of two keys into a json (not jsonb) column, which has no jsonb_extract_path. */
     @ParameterizedTest
     @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})

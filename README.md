@@ -198,6 +198,9 @@ operand of a comparison that is the whole condition or a whole parenthesized gro
 | `"Acme" == product.metadata.brand` | `'Acme' = (product.metadata->>'brand')` |
 | `product.price > 1.5 && product.metadata.brand == "Acme"` | `product.price > 1.5 AND (product.metadata->>'brand') = 'Acme'` |
 | `product.metadata.brand == "Acme" \|\| product.attributes.size == "M"` | `(product.metadata->>'brand') = 'Acme' OR (product.attributes->>'size') = 'M'` |
+| `product.metadata.variants.exists(v, v.color == "red")` | `EXISTS (SELECT 1 FROM UNNEST(CAST(product.metadata->'variants' AS JSON[])) AS _t(v) WHERE v->>'color' = 'red')` |
+
+The `WHERE` of a comprehension's subquery is a whole condition in this sense.
 
 This applies to `=`, `!=`, `<`, `<=`, `>`, `>=` and `IS NULL`/`IS TRUE`. The element of `in`
 (`IN`, `= ANY`) and an operand of string concatenation are parenthesized wherever they are:
@@ -295,6 +298,8 @@ something else there:
 | `name.reverse()`, `name.lastIndexOf(s)` | SQLite | `ConversionException` | SQLite has no `REVERSE` |
 | `name.lastIndexOf("o", 3)` | all but SQLite | `CASE WHEN LENGTH(name) > 3 AND POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 3 + LENGTH('o')))) > 0 THEN LENGTH(SUBSTRING(…)) - POSITION(…) - LENGTH('o') + 1 ELSE -1 END` | The last match that starts at or before the offset, so the prefix searched runs on past it by the length of the substring; an offset at or past the end gives -1, as in CEL |
 | `name.lastIndexOf("o", -1)` | all | `ConversionException` (invalid arguments) | A negative offset is an error in CEL. Up to 0.6.0 it converted, to SQL that selected rows |
+| `name.indexOf("o", 3)` | all | `CASE WHEN POSITION('o' IN SUBSTRING(name, 4)) > 0 THEN POSITION('o' IN SUBSTRING(name, 4)) + 3 - 1 ELSE -1 END` | The first match that starts at or after the offset. A literal offset is folded into the position; any other is `offset + 1` (PostgreSQL: `CAST(offset AS INTEGER) + 1`). An offset at or past the end gives -1 |
+| `name.indexOf("o", -1)` | all | `ConversionException` (invalid arguments) | A negative offset is an error in CEL. Up to 0.7.0 it converted, to SQL that selected rows |
 | `name.substring(size(name) - 2, size(name))` | all | `SUBSTRING(name, LENGTH(name) - 2 + 1, LENGTH(name) - (LENGTH(name) - 2))` (PostgreSQL: each bound `CAST(… AS INTEGER)`) | A start that is not a literal is subtracted whole in the length |
 | `name.indexOf("o")` | SQLite, BigQuery | `INSTR(name, 'o')`, `STRPOS(name, 'o')` inside the `CASE` | Neither has `POSITION(… IN …)` |
 | `name.startsWith(p)` (not a literal) | all | `name LIKE REPLACE(REPLACE(REPLACE(p, '\', '\\'), '%', '\%'), '_', '\_') \|\| '%' ESCAPE …` (`CONCAT(…, '%')` on MySQL) | The prefix's `LIKE` metacharacters are escaped at run time; `POSITION` does not exist on SQLite |

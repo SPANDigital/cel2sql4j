@@ -305,9 +305,9 @@ class Cel2SqlDialectSemanticsTest {
     static Stream<Arguments> stringPosition() {
         return Stream.of(
             c("name.indexOf(\"o\", 1) == 2", "SQLite", SQLITE,
-                "CASE WHEN INSTR(SUBSTRING(name, 1 + 1), 'o') > 0 THEN INSTR(SUBSTRING(name, 1 + 1), 'o') + 1 - 1 ELSE -1 END = 2"),
+                "CASE WHEN INSTR(SUBSTRING(name, 2), 'o') > 0 THEN INSTR(SUBSTRING(name, 2), 'o') + 1 - 1 ELSE -1 END = 2"),
             c("name.indexOf(\"o\", 1) == 2", "BigQuery", BQ,
-                "CASE WHEN STRPOS(SUBSTRING(name, 1 + 1), 'o') > 0 THEN STRPOS(SUBSTRING(name, 1 + 1), 'o') + 1 - 1 ELSE -1 END = 2"),
+                "CASE WHEN STRPOS(SUBSTRING(name, 2), 'o') > 0 THEN STRPOS(SUBSTRING(name, 2), 'o') + 1 - 1 ELSE -1 END = 2"),
             c("name.lastIndexOf(suffix) == 1", "BigQuery", BQ,
                 "CASE WHEN STRPOS(REVERSE(name), REVERSE(suffix)) > 0 THEN LENGTH(name)"
                     + " - STRPOS(REVERSE(name), REVERSE(suffix)) - LENGTH(suffix) + 1 ELSE -1 END = 1"));
@@ -333,9 +333,14 @@ class Cel2SqlDialectSemanticsTest {
      */
     static Stream<Arguments> postgresSubstringIntArgsParameterized() {
         return Stream.of(
+            // A literal offset to indexOf is folded into the position, as a literal start of
+            // substring() is; one that is not a literal is bound and cast.
             Arguments.of("name.indexOf(\"o\", 2) == 3",
-                "CASE WHEN POSITION($1 IN SUBSTRING(name, CAST($2 AS INTEGER) + 1)) > 0"
-                    + " THEN POSITION($3 IN SUBSTRING(name, CAST($4 AS INTEGER) + 1)) + $5 - 1 ELSE -1 END = $6"),
+                "CASE WHEN POSITION($1 IN SUBSTRING(name, 3)) > 0"
+                    + " THEN POSITION($2 IN SUBSTRING(name, 3)) + $3 - 1 ELSE -1 END = $4"),
+            Arguments.of("name.indexOf(\"o\", age - 16) == 1",
+                "CASE WHEN POSITION($1 IN SUBSTRING(name, CAST(age - $2 AS INTEGER) + 1)) > 0"
+                    + " THEN POSITION($3 IN SUBSTRING(name, CAST(age - $4 AS INTEGER) + 1)) + age - $5 - 1 ELSE -1 END = $6"),
             Arguments.of("name.lastIndexOf(\"o\", 2) == 1",
                 "CASE WHEN LENGTH(name) > $1"
                     + " AND POSITION(REVERSE($2) IN REVERSE(SUBSTRING(name, 1, CAST($3 AS INTEGER) + LENGTH($4)))) > 0"
@@ -366,8 +371,8 @@ class Cel2SqlDialectSemanticsTest {
     static Stream<Arguments> postgresSubstringIntArgsInline() {
         return Stream.of(
             Arguments.of("name.indexOf(\"o\", 2) == 3",
-                "CASE WHEN POSITION('o' IN SUBSTRING(name, 2 + 1)) > 0"
-                    + " THEN POSITION('o' IN SUBSTRING(name, 2 + 1)) + 2 - 1 ELSE -1 END = 3"),
+                "CASE WHEN POSITION('o' IN SUBSTRING(name, 3)) > 0"
+                    + " THEN POSITION('o' IN SUBSTRING(name, 3)) + 2 - 1 ELSE -1 END = 3"),
             Arguments.of("name.lastIndexOf(\"o\", 2) == 1",
                 "CASE WHEN LENGTH(name) > 2 AND POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 2 + LENGTH('o')))) > 0"
                     + " THEN LENGTH(SUBSTRING(name, 1, 2 + LENGTH('o')))"
@@ -396,16 +401,16 @@ class Cel2SqlDialectSemanticsTest {
     /** The other dialects take a bigint start and length, and are written as before. */
     static Stream<Arguments> otherDialectsSubstringIntArgs() {
         return Stream.of(
-            c("name.indexOf(\"o\", 2) == 3", "MySQL", MYSQL,
-                "CASE WHEN POSITION(? IN SUBSTRING(name, ? + 1)) > 0 THEN POSITION(? IN SUBSTRING(name, ? + 1)) + ? - 1 ELSE -1 END = ?"),
-            c("name.indexOf(\"o\", 2) == 3", "SQLite", SQLITE,
-                "CASE WHEN INSTR(SUBSTRING(name, ? + 1), ?) > 0 THEN INSTR(SUBSTRING(name, ? + 1), ?) + ? - 1 ELSE -1 END = ?"),
-            c("name.indexOf(\"o\", 2) == 3", "DuckDB", DUCKDB,
-                "CASE WHEN POSITION($1 IN SUBSTRING(name, $2 + 1)) > 0 THEN POSITION($3 IN SUBSTRING(name, $4 + 1)) + $5 - 1 ELSE -1 END = $6"),
-            c("name.indexOf(\"o\", 2) == 3", "BigQuery", BQ,
-                "CASE WHEN STRPOS(SUBSTRING(name, @p1 + 1), @p2) > 0 THEN STRPOS(SUBSTRING(name, @p3 + 1), @p4) + @p5 - 1 ELSE -1 END = @p6"),
-            c("name.indexOf(\"o\", 2) == 3", "Spark", SPARK,
-                "CASE WHEN POSITION(? IN SUBSTRING(name, ? + 1)) > 0 THEN POSITION(? IN SUBSTRING(name, ? + 1)) + ? - 1 ELSE -1 END = ?"),
+            c("name.indexOf(\"o\", age - 16) == 1", "MySQL", MYSQL,
+                "CASE WHEN POSITION(? IN SUBSTRING(name, age - ? + 1)) > 0 THEN POSITION(? IN SUBSTRING(name, age - ? + 1)) + age - ? - 1 ELSE -1 END = ?"),
+            c("name.indexOf(\"o\", age - 16) == 1", "SQLite", SQLITE,
+                "CASE WHEN INSTR(SUBSTRING(name, age - ? + 1), ?) > 0 THEN INSTR(SUBSTRING(name, age - ? + 1), ?) + age - ? - 1 ELSE -1 END = ?"),
+            c("name.indexOf(\"o\", age - 16) == 1", "DuckDB", DUCKDB,
+                "CASE WHEN POSITION($1 IN SUBSTRING(name, age - $2 + 1)) > 0 THEN POSITION($3 IN SUBSTRING(name, age - $4 + 1)) + age - $5 - 1 ELSE -1 END = $6"),
+            c("name.indexOf(\"o\", age - 16) == 1", "BigQuery", BQ,
+                "CASE WHEN STRPOS(SUBSTRING(name, age - @p1 + 1), @p2) > 0 THEN STRPOS(SUBSTRING(name, age - @p3 + 1), @p4) + age - @p5 - 1 ELSE -1 END = @p6"),
+            c("name.indexOf(\"o\", age - 16) == 1", "Spark", SPARK,
+                "CASE WHEN POSITION(? IN SUBSTRING(name, age - ? + 1)) > 0 THEN POSITION(? IN SUBSTRING(name, age - ? + 1)) + age - ? - 1 ELSE -1 END = ?"),
             c("name.lastIndexOf(\"o\", 2) == 1", "MySQL", MYSQL,
                 "CASE WHEN CHAR_LENGTH(name) > ? AND POSITION(REVERSE(?) IN REVERSE(SUBSTRING(name, 1, ? + CHAR_LENGTH(?)))) > 0"
                     + " THEN CHAR_LENGTH(SUBSTRING(name, 1, ? + CHAR_LENGTH(?)))"
@@ -449,6 +454,23 @@ class Cel2SqlDialectSemanticsTest {
             .isInstanceOf(ConversionException.class);
         assertThatThrownBy(() -> convertParameterized("name.lastIndexOf(\"o\", -1) == -1", dialect))
             .isInstanceOf(ConversionException.class);
+    }
+
+    /**
+     * The same for indexOf (conformance strings/index_of_negative_offset): folded as usual, a
+     * negative offset would be SUBSTRING(name, 0), which runs and selects rows. An offset that is
+     * not a literal cannot be checked at conversion, and converts.
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDialects")
+    void indexOfRefusesANegativeOffset(String dialectName, Dialect dialect) throws Exception {
+        assertThatThrownBy(() -> convert("name.indexOf(\"o\", -1) == -1", dialect))
+            .isInstanceOf(ConversionException.class)
+            .hasMessage("Invalid function arguments");
+        assertThatThrownBy(() -> convertParameterized("name.indexOf(\"o\", -1) == -1", dialect))
+            .isInstanceOf(ConversionException.class);
+        assertThat(convert("name.indexOf(\"o\", 0) == 1", dialect)).contains("SUBSTRING(name, 1)");
+        assertThat(convert("name.indexOf(\"o\", age - 30) == 1", dialect)).contains("age - 30");
     }
 
     static Stream<Arguments> allDialects() {
