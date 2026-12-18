@@ -12,18 +12,16 @@
 # does not implement (opensearch) are skipped by the runner and are not listed.
 #
 # Every reason quotes output observed when the suite was run against
-# cel2sql4j on PostgreSQL 16.12, MySQL 8.0.45, SQLite 3.53.2 and DuckDB 1.5.5.
-# BigQuery and Spark output is compared as text only.
+# cel2sql4j on PostgreSQL 16.12 and 17.8, MySQL 8.0.46 and 8.4.13, SQLite and
+# DuckDB 1.4.5, 1.5.6 and 2.0.0. BigQuery and Spark output is compared as text
+# only, against their documentation.
 #
-# Every entry is a difference in text only: the SQL is valid and, where it can
-# be run, selects the expected rows on every engine version the suite's SPEC.md
-# lists (PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite, DuckDB 1.4.5, 1.5.6
-# and 2.0.0), checked by running it on each. The real defects that suite v0.4.0
-# exposed (DuckDB JSON access precedence, MySQL list concatenation, regex flags
-# and column patterns, MySQL split) are fixed, and their entries removed.
-#
-# This file belongs to this repository. scripts/sync-conformance.sh never
-# touches it.
+# A reason begins "Text only" when the SQL is valid and, where it can be run,
+# selects the expected rows on every engine version the suite's SPEC.md lists
+# (PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and
+# 2.0.0), checked by running it on each. Every entry is text only: the real
+# defects that suites v0.4.0 and v0.5.0 exposed are fixed, and their entries
+# removed.
 
 # ----- arrays -----
 
@@ -49,67 +47,30 @@
 
 # ----- comprehensions -----
 
-- id: comprehensions/all
-  dialects: [mysql, sqlite]
-  reason: >-
-    Text only. The comprehension source has a different shape. MySQL:
-    (SELECT COUNT(*) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE NOT (x != 'bad')) = 0,
-    where the suite expects JSON_TABLE(...) AS x with x.value in the predicate. SQLite:
-    NOT EXISTS (SELECT 1 FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE NOT (x != 'bad')),
-    where the suite expects json_each(string_list) AS x with x.value.
-    The rows checks select the expected rows on MySQL 8.0 and 8.4 and on SQLite.
-
-- id: comprehensions/exists
-  dialects: [mysql, sqlite]
-  reason: >-
-    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
-    MySQL 8.0 and 8.4 and on SQLite. MySQL:
-    (SELECT COUNT(*) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE x = 'good') > 0.
-    SQLite: EXISTS (SELECT 1 FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x = 'good').
-
-- id: comprehensions/exists_one
-  dialects: [mysql, sqlite]
-  reason: >-
-    Text only, same shapes as comprehensions/all; the rows checks select the expected rows on
-    MySQL 8.0 and 8.4 and on SQLite. MySQL:
-    (SELECT COUNT(*) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE x = 'unique') = 1.
-    SQLite: (SELECT COUNT(*) FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x = 'unique') = 1.
-
-- id: comprehensions/filter
-  dialects: [sqlite]
-  reason: >-
-    Text only, same shape as comprehensions/all:
-    (SELECT json_group_array(x) FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x != 'bad'),
-    where the suite expects json_group_array(x.value) FROM json_each(string_list) AS x. The case
-    has no rows check; selected beside the suite's text, both give the same value on every row
-    of the people table.
-
 - id: comprehensions/filter_size
-  dialects: [mysql, sqlite, bigquery]
+  dialects: [bigquery]
   reason: >-
-    Text only. MySQL and SQLite: same shapes as comprehensions/all; the rows checks select the
-    expected rows on MySQL 8.0 and 8.4 and on SQLite. MySQL:
-    COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(x) FROM (SELECT value AS x FROM JSON_TABLE(string_list, '$[*]' COLUMNS(value TEXT PATH '$')) AS jt) AS _t WHERE x != 'bad')), 0) = 1.
-    SQLite:
-    COALESCE(json_array_length((SELECT json_group_array(x) FROM (SELECT value AS x FROM json_each(string_list)) AS _t WHERE x != 'bad')), 0) = 1.
-    BigQuery: as arrays/size_list,
+    Text only, as arrays/size_list:
     COALESCE(ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST(string_list) AS x WHERE x != 'bad')), 0) = 1,
     where the suite expects no COALESCE; ARRAY(subquery) is never NULL, so the value is the same.
 
-- id: comprehensions/map_transform
-  dialects: [sqlite]
-  reason: >-
-    Text only, same shape as comprehensions/all:
-    (SELECT json_group_array(x || '_suffix') FROM (SELECT value AS x FROM json_each(string_list)) AS _t),
-    where the suite expects json_group_array(x.value || '_suffix') FROM json_each(string_list) AS x.
-    The case has no rows check; selected beside the suite's text, both give the same value on
-    every row of the people table.
+# ----- json -----
 
-- id: comprehensions/map_transform_membership
-  dialects: [sqlite]
+- id: json/json_int_compared_with_expression
+  dialects: [bigquery]
   reason: >-
-    Text only, same shape as comprehensions/all; the rows check selects the expected rows:
-    'good_suffix' IN (SELECT value FROM json_each((SELECT json_group_array(x || '_suffix') FROM (SELECT value AS x FROM json_each(string_list)) AS _t))).
+    Text only, as arrays/size_list:
+    COALESCE(ARRAY_LENGTH(string_list), 0) = CAST(JSON_VALUE(string_int_map, '$.one') AS FLOAT64),
+    where the suite expects ARRAY_LENGTH(string_list) without the COALESCE. A stored array is
+    never NULL, so the two forms give the same value.
+
+- id: json/json_list_exists
+  dialects: [mysql]
+  reason: >-
+    Text only. JSON_TABLE reads the list as JSON, doc->'$.labels', where the suite has the
+    unquoted text, doc->>'$.labels':
+    (SELECT COUNT(*) FROM JSON_TABLE(doc->'$.labels', '$[*]' COLUMNS(value TEXT PATH '$')) AS l WHERE l.value = 'x') > 0.
+    The rows check selects the expected rows on MySQL 8.0 and 8.4.
 
 # ----- operators -----
 

@@ -112,6 +112,19 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(" ESCAPE '\\\\'");
     }
 
+    /** {@code ||} is logical OR on MySQL: the pattern is {@code CONCAT(<escaped prefix>, '%')}. */
+    @Override
+    public void writeStartsWithExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePrefix)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" LIKE CONCAT(");
+        writeEscapedLikePrefix(w, writePrefix);
+        w.append(", ");
+        writeStringLiteral(w, "%");
+        w.append(')');
+        writeLikeEscape(w);
+    }
+
     @Override
     public void writeArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
         w.append("JSON_OVERLAPS(JSON_ARRAY(");
@@ -411,13 +424,19 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(", '$[*]' COLUMNS(value TEXT PATH '$'))");
     }
 
+    /** The source is {@code JSON_TABLE(...) AS x}, a row whose {@code value} column is the element. */
     @Override
-    public void writeComprehensionSource(StringBuilder w, SqlWriter writeSource, String iterVar) throws ConversionException {
-        // JSON_TABLE is table-valued, so the value column is renamed to iterVar
-        // through a derived table (JSON_TABLE itself requires an alias).
-        w.append("(SELECT value AS ").append(iterVar).append(" FROM ");
-        writeUnnest(w, writeSource);
-        w.append(" AS jt) AS _t");
+    public void writeComprehensionElement(StringBuilder w, String iterVar) {
+        w.append(iterVar).append(".value");
+    }
+
+    /**
+     * True: JSON_TABLE cannot take a subquery that refers to a column of the outer query, so a
+     * map() or filter() that is the range of another comprehension is a derived table.
+     */
+    @Override
+    public boolean writesComprehensionRangeAsDerivedTable() {
+        return true;
     }
 
     @Override

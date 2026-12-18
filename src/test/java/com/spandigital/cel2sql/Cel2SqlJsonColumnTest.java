@@ -53,7 +53,8 @@ class Cel2SqlJsonColumnTest {
         new FieldSchema("name", "text", false, 0, null, false, false, null),
         new FieldSchema("metadata", "jsonb", false, 0, null, true, true, null),
         new FieldSchema("attributes", "json", false, 0, null, true, false, null),
-        new FieldSchema("tags", "jsonb", true, 1, null, true, true, "text"))));
+        new FieldSchema("tags", "jsonb", true, 1, null, true, true, "text"),
+        new FieldSchema("labels", "json", true, 1, null, true, false, "text"))));
 
     private static CelCompiler productCompiler() {
         Map<String, CelType> fields = new LinkedHashMap<>();
@@ -61,6 +62,7 @@ class Cel2SqlJsonColumnTest {
         fields.put("metadata", SimpleType.DYN);
         fields.put("attributes", SimpleType.DYN);
         fields.put("tags", ListType.create(SimpleType.STRING));
+        fields.put("labels", ListType.create(SimpleType.STRING));
         StructType product = StructType.create("product", ImmutableSet.copyOf(fields.keySet()),
             f -> Optional.ofNullable(fields.get(f)));
         return CelCompilerFactory.standardCelCompilerBuilder()
@@ -153,5 +155,79 @@ class Cel2SqlJsonColumnTest {
     void nestedAccessIntoAJsonVariable(String cel, Dialect dialect, String expected) throws Exception {
         assertThat(Cel2Sql.convert(CelHelper.compile(jsonVariableCompiler(), cel),
             ConvertOptions.defaults().withDialect(dialect).withJsonVariables("context"))).isEqualTo(expected);
+    }
+
+    // A list held in JSON is unnested as JSON elements given as text. exists() and all() over a
+    // jsonb column and over a JSON variable are in the conformance suite (json/json_array_*,
+    // json/json_list_*); these are a json (not jsonb) column and filter().
+
+    static Stream<Arguments> jsonArrayComprehensions() {
+        String json = "product.labels.exists(l, l == \"a\")";
+        String filter = "size(product.tags.filter(t, t != \"x\")) > 0";
+        return Stream.of(
+            Arguments.of(json, PG, "EXISTS (SELECT 1 FROM json_array_elements_text(product.labels) AS l WHERE l = 'a')"),
+            Arguments.of(filter, PG,
+                "COALESCE(ARRAY_LENGTH(ARRAY(SELECT t FROM jsonb_array_elements_text(product.tags) AS t WHERE t != 'x'), 1), 0) > 0"),
+            Arguments.of(filter, DUCKDB,
+                "COALESCE(array_length(ARRAY(SELECT t FROM UNNEST(CAST(product.tags AS VARCHAR[])) AS _t(t) WHERE t != 'x')), 0) > 0"),
+            Arguments.of(filter, MYSQL,
+                "COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(t.value) FROM JSON_TABLE(product.tags, '$[*]' COLUMNS(value TEXT PATH '$')) AS t WHERE t.value != 'x')), 0) > 0"),
+            Arguments.of(filter, BQ,
+                "COALESCE(ARRAY_LENGTH(ARRAY(SELECT t FROM UNNEST(JSON_VALUE_ARRAY(product.tags)) AS t WHERE t != 'x')), 0) > 0"),
+            Arguments.of(filter, SPARK,
+                "COALESCE(size((SELECT collect_list(t) FROM EXPLODE(from_json(product.tags, 'ARRAY<STRING>')) AS t WHERE t != 'x')), 0) > 0"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("jsonArrayComprehensions")
+    void comprehensionOverAJsonArray(String cel, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).isEqualTo(expected);
+    }
+
+    // JSON numbers (conformance SPEC.md, "JSON numbers"): + with a literal and comparison with a
+    // literal or an expression are in the suite. Here both operands are JSON numbers, and the
+    // operator is *, where the MySQL form (x) + 0 must be parenthesized.
+
+    private static CelCompiler countsCompiler() {
+        return CelCompilerFactory.standardCelCompilerBuilder()
+            .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
+            .addVar("counts", MapType.create(SimpleType.STRING, SimpleType.INT))
+            .addVar("page", MapType.create(SimpleType.STRING, SimpleType.STRING))
+            .build();
+    }
+
+    static Stream<Arguments> jsonNumbers() {
+        String product = "counts.a * 2 == counts.b";
+        return Stream.of(
+            Arguments.of(product, PG, "((counts->>'a')::numeric) * 2 = (counts->>'b')::numeric"),
+            Arguments.of(product, MYSQL, "((counts->>'$.a') + 0) * 2 = (counts->>'$.b') + 0"),
+            Arguments.of(product, SQLITE, "((json_extract(counts, '$.a')) + 0) * 2 = (json_extract(counts, '$.b')) + 0"),
+            Arguments.of(product, DUCKDB, "((counts->>'a')::DOUBLE) * 2 = (counts->>'b')::DOUBLE"),
+            Arguments.of(product, BQ,
+                "(CAST(JSON_VALUE(counts, '$.a') AS FLOAT64)) * 2 = CAST(JSON_VALUE(counts, '$.b') AS FLOAT64)"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("jsonNumbers")
+    void jsonNumbers(String cel, Dialect dialect, String expected) throws Exception {
+        assertThat(Cel2Sql.convert(CelHelper.compile(countsCompiler(), cel),
+            ConvertOptions.defaults().withDialect(dialect).withJsonVariables("counts", "page"))).isEqualTo(expected);
+    }
+
+    // A JSON access as an operand of ||: the field form is in the suite (json/json_string_concat_*).
+
+    static Stream<Arguments> jsonConcat() {
+        String index = "\"x\" + page[\"title\"] == \"xhome\"";
+        return Stream.of(
+            Arguments.of(index, PG, "'x' || (page->>'title') = 'xhome'"),
+            Arguments.of(index, DUCKDB, "'x' || (page->>'title') = 'xhome'"),
+            Arguments.of(index, SQLITE, "'x' || json_extract(page, '$.title') = 'xhome'"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("jsonConcat")
+    void jsonAccessInConcatenation(String cel, Dialect dialect, String expected) throws Exception {
+        assertThat(Cel2Sql.convert(CelHelper.compile(countsCompiler(), cel),
+            ConvertOptions.defaults().withDialect(dialect).withJsonVariables("counts", "page"))).isEqualTo(expected);
     }
 }

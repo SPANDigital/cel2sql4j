@@ -70,6 +70,32 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(" ESCAPE '\\'");
     }
 
+    /**
+     * Refused: a list is JSON text on SQLite, and SQLite has no function that joins two JSON
+     * arrays; {@code ||} joins their text, {@code [1][2,3]}, which is not JSON.
+     */
+    @Override
+    public void writeListConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        throw ConversionException.of("Unsupported operation", "list concatenation is not supported in SQLite");
+    }
+
+    /** SQLite has no {@code POSITION}: {@code INSTR(haystack, needle)}. */
+    @Override
+    public void writeStringPosition(StringBuilder w, SqlWriter writeNeedle, SqlWriter writeHaystack)
+            throws ConversionException {
+        w.append("INSTR(");
+        writeHaystack.write();
+        w.append(", ");
+        writeNeedle.write();
+        w.append(')');
+    }
+
+    /** Refused: SQLite has no function that reverses a string. */
+    @Override
+    public void writeReverse(StringBuilder w, SqlWriter writeStr) throws ConversionException {
+        throw ConversionException.of("Unsupported operation", "string reverse is not supported in SQLite");
+    }
+
     @Override
     public void writeArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
         writeElem.write();
@@ -341,11 +367,10 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /** The source is {@code json_each(...) AS x}, a row whose {@code value} column is the element. */
     @Override
-    public void writeComprehensionSource(StringBuilder w, SqlWriter writeSource, String iterVar) throws ConversionException {
-        w.append("(SELECT value AS ").append(iterVar).append(" FROM ");
-        writeUnnest(w, writeSource);
-        w.append(") AS _t");
+    public void writeComprehensionElement(StringBuilder w, String iterVar) {
+        w.append(iterVar).append(".value");
     }
 
     @Override

@@ -234,6 +234,13 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /** Parenthesized as an operand of a comparison is: {@link #writeJSONComparisonOperand}. */
+    @Override
+    public void writeJSONConcatOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal,
+                                       boolean leftOperand) throws ConversionException {
+        writeJSONComparisonOperand(w, writeBase, path, isFinal);
+    }
+
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         w.append("json_exists(");
@@ -244,9 +251,19 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException {
-        w.append("json_each(");
+        // A JSON array cast to a list is unnested as a native list. Cast to VARCHAR[], each
+        // element is its text without the quotes of a JSON string, on 1.4, 1.5 and 2.0.
+        w.append("UNNEST(CAST(");
         writeExpr.write();
-        w.append(')');
+        w.append(asText ? " AS VARCHAR[]))" : " AS JSON[]))");
+    }
+
+    /** {@code UNNEST(CAST(x AS VARCHAR[])) AS _t(iterVar)}, named as {@link #writeComprehensionSource} names it. */
+    @Override
+    public void writeJSONArrayComprehensionSource(StringBuilder w, SqlWriter writeArray, boolean isJSONB,
+                                                  String iterVar) throws ConversionException {
+        writeJSONArrayElements(w, isJSONB, true, writeArray);
+        w.append(" AS _t(").append(iterVar).append(')');
     }
 
     @Override
