@@ -64,6 +64,14 @@
     where the suite expects ARRAY_LENGTH(string_list) without the COALESCE. A stored array is
     never NULL, so the two forms give the same value.
 
+- id: json/json_number_times_large_double
+  reason: >-
+    Text only. A double literal is written with Java's Double.toString, 1.0E16 and 2.0E16, where
+    the suite expects 1e16 and 2e16 (SPEC.md, "Double literals"). The rows checks select the
+    expected rows on PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite and DuckDB 1.4.5, 1.5.6 and
+    2.0.0. BigQuery and Spark cannot be run here; both read 1.0E16 as the same number as 1e16 by
+    their documentation.
+
 # ----- operators -----
 
 - id: operators/modulo
@@ -74,3 +82,48 @@
     MySQL 8.0 and 8.4, SQLite and DuckDB 1.4.5, 1.5.6 and 2.0.0. Spark cannot be run here; its
     documentation defines expr1 % expr2 as the remainder, the same as MOD. (BigQuery, which has
     no % operator, gets MOD(5, 3).)
+
+# Suite v0.10.0 fixed the text of a double literal (SPEC.md, "Double literals"). Java's
+# Double.toString writes an exponent from 1e7 and below 1e-3, as 1.0E7 with an upper-case E and a
+# point, and 4.9E-324 for the smallest double, where the suite expects a point below 1e15 and from
+# 1e-4, and otherwise the shortest digits with a lower-case e (1e16, 9.999e-5, 5e-324). Each form
+# is a DOUBLE on DuckDB and MySQL where Java writes an exponent, and selects the expected rows on
+# PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite and DuckDB 1.4.5, 1.5.6 and 2.0.0. BigQuery and
+# Spark cannot be run here; by their documentation both read either spelling as the same number.
+
+- id: operators/double_literal_product_with_fraction
+  reason: >-
+    Text only. salary < 1.234567895E8 * 1.234567895E8, where the suite expects
+    salary < 123456789.5 * 123456789.5. Every row is selected on every engine version, DuckDB
+    included (the suite excepts DuckDB, where its expected text overflows).
+
+- id: operators/double_literal_product_large
+  reason: >-
+    Text only. salary < 1.0E16 * 1.0E16, where the suite expects salary < 1e16 * 1e16.
+
+- id: operators/double_literal_product_small
+  reason: >-
+    Text only. salary >= 1.0E-10 * 1.0E-10 * 1.0E-10 * 1.0E-10, where the suite expects
+    salary >= 1e-10 * 1e-10 * 1e-10 * 1e-10.
+
+- id: operators/double_literal_large_magnitudes
+  reason: >-
+    Text only. salary * 1000000.0 >= 1.0E7 AND salary * 9.99999999999999E14 < 1.0E20 AND
+    salary * 1.0E15 < 1.0E20 AND (salary * 1.0E16 < 1.0E21 AND salary * 1.0E17 < 1.0E22), where
+    the suite expects 10000000.0, 999999999999999.0, 1e20, 1e15, 1e16, 1e21, 1e17 and 1e22, and
+    no parentheses: CEL's parser nests the last two of the five && on the right, and the
+    right-hand AND is parenthesized.
+
+- id: operators/double_literal_small_magnitudes
+  reason: >-
+    Text only. salary > 0.0 AND salary * 0.001 > 1.0E-4 AND salary * 1.0E-5 < 9.999E-5, where the
+    suite expects 0.0001, 1e-5 and 9.999e-5.
+
+- id: operators/double_literal_extremes
+  reason: >-
+    Text only. salary >= 4.9E-324 AND salary < 1.7976931348623157E308, where the suite expects
+    5e-324 and 1.7976931348623157e308. 4.9E-324 reads back as the same double.
+
+- id: operators/double_literal_negative
+  reason: >-
+    Text only. height > -0.0 AND salary > -1.5E16, where the suite expects -1.5e16.
