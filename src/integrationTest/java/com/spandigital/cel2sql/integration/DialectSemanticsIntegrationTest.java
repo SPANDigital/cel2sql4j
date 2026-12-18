@@ -461,7 +461,17 @@ class DialectSemanticsIntegrationTest {
             Arguments.of("name.substring(1, size(name)) == \"ob\"", Set.of(2L)),
             Arguments.of("name.substring(age - 16) == \"ob\"", Set.of(2L)),
             Arguments.of("name.charAt(age - 16) == \"o\"", Set.of(2L)),
-            Arguments.of("name.indexOf(\"o\", age - 16) == 1", Set.of(2L)));
+            Arguments.of("name.indexOf(\"o\", age - 16) == 1", Set.of(2L)),
+            // lastIndexOf with an offset (suite v0.6.0): a match at the offset, a match spanning
+            // it, an offset at or past the end, and an offset from a BIGINT column; and a
+            // substring start of more than one term, subtracted whole in the length.
+            Arguments.of("name.lastIndexOf(\"o\", 3) == 3", Set.of(3L, 26L)),
+            Arguments.of("name.lastIndexOf(\"ol\", 3) == 3", Set.of(3L)),
+            Arguments.of("name.contains(\"o\") && name.lastIndexOf(\"o\", 5) == -1", Set.of(2L, 3L, 14L, 17L, 22L, 26L)),
+            Arguments.of("name == \"Bob\" && name.lastIndexOf(\"o\", age - 14) == -1", Set.of(2L)),
+            Arguments.of("name == \"Bob\" && name.lastIndexOf(\"o\", age - 15) == 1", Set.of(2L)),
+            Arguments.of("name.substring(size(name) - 2, size(name)) == \"ob\"", Set.of(2L)),
+            Arguments.of("name.substring(age - 16, age - 14) == \"ob\"", Set.of(2L)));
     }
 
     /**
@@ -573,5 +583,38 @@ class DialectSemanticsIntegrationTest {
         assertThat(productIds(engine, "\"toys\" in product.tags")).containsExactly(2L);
         assertThat(productIds(engine, "size(product.tags) > 1")).containsExactly(1L);
         assertThat(productIds(engine, "size(product.tags) == 0")).containsExactly(3L, 5L);
+    }
+
+    // ===== JSON lists (suite v0.6.0 defect classes, forms the suite does not assert) =====
+
+    /** The elements of an array of objects are JSON values, whose fields are read as from a column. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void fieldsOfJsonArrayElements(String engine) throws Exception {
+        for (String column : new String[] {"items", "parts"}) {
+            assertThat(productIds(engine, "product." + column + ".exists(i, i.sku.code == \"A1\")"))
+                .as("%s on %s", column, engine).containsExactly(1L);
+            assertThat(productIds(engine, "product." + column + ".exists(i, has(i.sku))"))
+                .as("%s on %s", column, engine).containsExactly(1L, 2L, 5L);
+            assertThat(productIds(engine, "product." + column + ".all(i, has(i.sku))"))
+                .as("%s on %s", column, engine).containsExactly(1L, 2L, 3L, 5L);
+        }
+    }
+
+    /** A list two keys into a JSON column whose CEL type is dyn, in exists() and exists_one(). */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void comprehensionOverADynJsonList(String engine) throws Exception {
+        assertThat(productIds(engine, "product.metadata.specs.finishes.exists(f, f == \"matte\")")).containsExactly(1L);
+        assertThat(productIds(engine, "product.attributes.specs.finishes.exists(f, f == \"matte\")")).containsExactly(2L);
+        assertThat(productIds(engine, "product.metadata.labels.exists_one(l, l == \"new\")")).containsExactly(1L);
+    }
+
+    /** has() on a path of two keys into a json (not jsonb) column, which has no jsonb_extract_path. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void hasOnANestedPathOfAJsonColumn(String engine) throws Exception {
+        assertThat(productIds(engine, "has(product.attributes.specs.finishes)")).containsExactly(1L, 2L, 5L);
+        assertThat(productIds(engine, "has(product.metadata.specs.finishes)")).containsExactly(1L, 2L, 5L);
     }
 }

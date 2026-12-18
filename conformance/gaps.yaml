@@ -20,8 +20,8 @@
 # selects the expected rows on every engine version the suite's SPEC.md lists
 # (PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and
 # 2.0.0), checked by running it on each. Every entry is text only: the real
-# defects that suites v0.4.0 and v0.5.0 exposed are fixed, and their entries
-# removed.
+# defects that suites v0.4.0, v0.5.0 and v0.6.0 exposed are fixed, and their
+# entries removed.
 
 # ----- arrays -----
 
@@ -63,14 +63,6 @@
     COALESCE(ARRAY_LENGTH(string_list), 0) = CAST(JSON_VALUE(string_int_map, '$.one') AS FLOAT64),
     where the suite expects ARRAY_LENGTH(string_list) without the COALESCE. A stored array is
     never NULL, so the two forms give the same value.
-
-- id: json/json_list_exists
-  dialects: [mysql]
-  reason: >-
-    Text only. JSON_TABLE reads the list as JSON, doc->'$.labels', where the suite has the
-    unquoted text, doc->>'$.labels':
-    (SELECT COUNT(*) FROM JSON_TABLE(doc->'$.labels', '$[*]' COLUMNS(value TEXT PATH '$')) AS l WHERE l.value = 'x') > 0.
-    The rows check selects the expected rows on MySQL 8.0 and 8.4.
 
 # ----- operators -----
 

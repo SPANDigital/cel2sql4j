@@ -243,6 +243,26 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append(") IS NOT NULL");
     }
 
+    /**
+     * On {@code jsonb}, {@link #writeJSONExtractPath(StringBuilder, List, SqlWriter)}. {@code json}
+     * has no {@code jsonb_extract_path} ("function jsonb_extract_path(json, ...) does not exist"),
+     * so on it the path is a chain of {@code ->}, {@code x->'a'->'b' IS NOT NULL}: {@code ->} gives
+     * the JSON value null for a key whose value is null, which is present.
+     */
+    @Override
+    public void writeJSONExtractPath(StringBuilder w, boolean isJSONB, List<String> pathSegments,
+                                     SqlWriter writeRoot) throws ConversionException {
+        if (isJSONB) {
+            writeJSONExtractPath(w, pathSegments, writeRoot);
+            return;
+        }
+        writeRoot.write();
+        for (String segment : pathSegments) {
+            w.append("->'").append(escapeJSONFieldName(segment)).append('\'');
+        }
+        w.append(" IS NOT NULL");
+    }
+
     @Override
     public void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
         writeElem.write();
@@ -350,6 +370,12 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         }
         w.setLength(start);
         w.append("CAST(").append(value).append(" AS INTEGER)");
+    }
+
+    /** {@link #writeSubstringIntArg} alone: {@code CAST(x AS INTEGER)} keeps the start in one piece. */
+    @Override
+    public void writeSubstringIntSubtrahend(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        writeSubstringIntArg(w, writeExpr);
     }
 
     @Override

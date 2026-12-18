@@ -214,6 +214,10 @@ class Converter {
     // The element variables of the comprehensions being written, innermost first. A reference
     // to one is written by Dialect.writeComprehensionElement.
     private final Deque<String> iterVars = new ArrayDeque<>();
+    // The element variables in scope whose elements are JSON values (objects of an array held in
+    // JSON whose fields the comprehension reads), to whether they are jsonb. A field of one is
+    // read as a JSON access, as from a JSON column.
+    private final Map<String, Boolean> jsonElementVars = new HashMap<>();
     private int paramCount;
     // The expression that is a whole expression on its own: the condition, or the content of
     // a pair of parentheses that visitMaybeNested wrote. Nothing precedes its first token in
@@ -719,6 +723,22 @@ class Converter {
         CelExpr operand = sel.operand();
         String field = sel.field();
 
+        // A path under the element of a comprehension whose elements are JSON values is tested
+        // as on a JSON column, with the element in place of the column.
+        String rootName = getRootIdentName(operand);
+        if (rootName != null && isJSONElementVar(rootName)) {
+            boolean isJSONB = jsonElementVars.get(rootName);
+            if (operand.getKind() == Kind.SELECT) {
+                List<String> path = new ArrayList<>();
+                path.add(field);
+                CelExpr root = buildJSONPathInternal(operand, path);
+                dialect.writeJSONExtractPath(str, isJSONB, path, () -> visit(root));
+            } else {
+                dialect.writeJSONExistence(str, isJSONB, field, () -> visit(operand));
+            }
+            return;
+        }
+
         // Check if this is a JSON field
         TableAndField tf = getTableAndFieldFromSelectChain(operand);
         if (tf != null) {
@@ -727,11 +747,11 @@ class Converter {
                 boolean isJSONB = fieldSchema.isJSONB();
                 // Check for nested JSON path
                 if (hasJSONFieldInChain(operand) && operand.getKind() == Kind.SELECT) {
-                    // Nested JSON: build a path and use jsonb_extract_path_text IS NOT NULL
+                    // Nested JSON: build a path and test it with the dialect's path probe
                     List<String> path = new ArrayList<>();
                     path.add(field);
                     CelExpr root = buildJSONPathInternal(operand, path);
-                    dialect.writeJSONExtractPath(str, path, () -> visit(root));
+                    dialect.writeJSONExtractPath(str, isJSONB, path, () -> visit(root));
                     return;
                 }
                 dialect.writeJSONExistence(str, isJSONB, field, () -> visit(operand));
@@ -1630,20 +1650,35 @@ class Converter {
             dialect.writeStringLength(str, () -> visit(needle));
             str.append(" + 1 ELSE -1 END");
         } else {
-            // lastIndexOf(substr, offset) - search only in target[0:offset]
+            // lastIndexOf(substr, offset): the last match that starts at or before offset. The
+            // prefix searched ends where a match starting at offset would end,
+            // SUBSTRING(str, 1, offset + LENGTH(substr)), and an offset at or past the end of
+            // the string gives -1, as in CEL.
             CelExpr offset = call.args().get(1);
+            if (offset.getKind() == Kind.CONSTANT && offset.constant().getKind() == CelConstant.Kind.INT64_VALUE
+                    && offset.constant().int64Value() < 0) {
+                throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                        "lastIndexOf() offset must not be negative: " + offset.constant().int64Value());
+            }
+            SqlWriter prefix = () -> {
+                str.append("SUBSTRING(");
+                visit(target);
+                str.append(", 1, ");
+                dialect.writeSubstringIntArg(str, () -> visit(offset));
+                str.append(" + ");
+                dialect.writeStringLength(str, () -> visit(needle));
+                str.append(')');
+            };
             SqlWriter position = () -> dialect.writeStringPosition(str, reversedNeedle,
-                    () -> dialect.writeReverse(str, () -> {
-                        str.append("SUBSTRING(");
-                        visit(target);
-                        str.append(", 1, ");
-                        dialect.writeSubstringIntArg(str, () -> visit(offset));
-                        str.append(')');
-                    }));
+                    () -> dialect.writeReverse(str, prefix));
             str.append("CASE WHEN ");
+            dialect.writeStringLength(str, () -> visit(target));
+            str.append(" > ");
+            visit(offset);
+            str.append(" AND ");
             position.write();
             str.append(" > 0 THEN ");
-            visit(offset);
+            dialect.writeStringLength(str, prefix);
             str.append(" - ");
             position.write();
             str.append(" - ");
@@ -1683,7 +1718,12 @@ class Converter {
             } else {
                 dialect.writeSubstringIntArg(str, () -> visit(end));
                 str.append(" - ");
-                dialect.writeSubstringIntArg(str, () -> visit(start));
+                if (start.getKind() == Kind.CONSTANT && start.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
+                    dialect.writeSubstringIntArg(str, () -> visit(start));
+                } else {
+                    // Subtracted whole: LENGTH(name) - (LENGTH(name) - 2), not ... - LENGTH(name) - 2.
+                    dialect.writeSubstringIntSubtrahend(str, () -> visit(start));
+                }
             }
         }
 
@@ -2247,18 +2287,110 @@ class Converter {
             CelComprehension comp = expr.comprehension();
             ComprehensionKind kind = identifyComprehension(comp);
 
-            switch (kind) {
-                case ALL -> visitComprehensionAll(comp);
-                case EXISTS -> visitComprehensionExists(comp);
-                case EXISTS_ONE -> visitComprehensionExistsOne(comp);
-                case MAP -> visitComprehensionMap(comp);
-                case FILTER -> visitComprehensionFilter(comp);
-                default -> throw new ConversionException(
-                        ErrorMessages.UNSUPPORTED_COMPREHENSION,
-                        "unsupported comprehension pattern");
-            }
+            withElementMode(comp, () -> {
+                switch (kind) {
+                    case ALL -> visitComprehensionAll(comp);
+                    case EXISTS -> visitComprehensionExists(comp);
+                    case EXISTS_ONE -> visitComprehensionExistsOne(comp);
+                    case MAP -> visitComprehensionMap(comp);
+                    case FILTER -> visitComprehensionFilter(comp);
+                    default -> throw new ConversionException(
+                            ErrorMessages.UNSUPPORTED_COMPREHENSION,
+                            "unsupported comprehension pattern");
+                }
+            });
         } finally {
             comprehensionDepth--;
+        }
+    }
+
+    /**
+     * Writes a comprehension with its element variable recorded in {@link #jsonElementVars} when
+     * its elements are JSON values, and not recorded otherwise (an outer variable of the same
+     * name is hidden), then restores what was recorded before.
+     */
+    private void withElementMode(CelComprehension comp, SqlWriter body) throws ConversionException {
+        String iterVar = comp.iterVar();
+        boolean had = jsonElementVars.containsKey(iterVar);
+        Boolean before = jsonElementVars.get(iterVar);
+        Boolean jsonb = jsonElementsOf(comp);
+        if (jsonb != null) {
+            jsonElementVars.put(iterVar, jsonb);
+        } else {
+            jsonElementVars.remove(iterVar);
+        }
+        try {
+            body.write();
+        } finally {
+            if (had) {
+                jsonElementVars.put(iterVar, before);
+            } else {
+                jsonElementVars.remove(iterVar);
+            }
+        }
+    }
+
+    /**
+     * Whether the elements of a comprehension are JSON values: it ranges over an array held in
+     * JSON and reads a field of its element ({@code items.exists(i, has(i.sku.code))}), so the
+     * elements are objects. Returns whether the array is jsonb, or null when the elements are
+     * not JSON values; elements compared as they are, such as strings, are taken as text.
+     */
+    private Boolean jsonElementsOf(CelComprehension comp) {
+        CelExpr range = comp.iterRange();
+        if (!isJSONArrayRange(range) || !selectsFieldOf(comp.loopStep(), comp.iterVar())) {
+            return null;
+        }
+        return isJSONBValue(range);
+    }
+
+    /**
+     * True for the range of a comprehension that is an array held in JSON: a list-typed one
+     * ({@link #isJSONArrayValue}), or a value reached through a JSON column or variable whose
+     * CEL type is {@code dyn} ({@code product.metadata.labels}). A comprehension can range only
+     * over a list or a map, and a JSON value is not a map here, so such a value is a list.
+     */
+    private boolean isJSONArrayRange(CelExpr range) {
+        if (isJSONArrayValue(range)) {
+            return true;
+        }
+        CelType type = getType(range);
+        return type != null && type.kind() == CelKind.DYN
+                && range.getKind() == Kind.SELECT && shouldUseJSONPath(range);
+    }
+
+    /** Whether {@code expr} selects a field of the variable {@code name}, {@code name.f}, anywhere in it. */
+    private static boolean selectsFieldOf(CelExpr expr, String name) {
+        switch (expr.getKind()) {
+            case SELECT -> {
+                CelExpr operand = expr.select().operand();
+                if (operand.getKind() == Kind.IDENT && operand.ident().name().equals(name)) {
+                    return true;
+                }
+                return selectsFieldOf(operand, name);
+            }
+            case CALL -> {
+                CelCall call = expr.call();
+                if (call.target().isPresent() && selectsFieldOf(call.target().get(), name)) {
+                    return true;
+                }
+                return call.args().stream().anyMatch(a -> selectsFieldOf(a, name));
+            }
+            case LIST -> {
+                return expr.list().elements().stream().anyMatch(e -> selectsFieldOf(e, name));
+            }
+            case MAP -> {
+                return expr.map().entries().stream()
+                        .anyMatch(e -> selectsFieldOf(e.key(), name) || selectsFieldOf(e.value(), name));
+            }
+            case COMPREHENSION -> {
+                CelComprehension c = expr.comprehension();
+                return selectsFieldOf(c.iterRange(), name) || selectsFieldOf(c.loopStep(), name)
+                        || selectsFieldOf(c.loopCondition(), name) || selectsFieldOf(c.result(), name);
+            }
+            default -> {
+                return false;
+            }
         }
     }
 
@@ -2489,8 +2621,10 @@ class Converter {
      * Writes the source of a comprehension, what follows {@code FROM}, naming its element
      * {@code iterVar}:
      * <ul>
-     *   <li>an array held in JSON by {@link Dialect#writeJSONArrayComprehensionSource}, which
-     *       gives the elements as text;</li>
+     *   <li>an array held in JSON ({@link #isJSONArrayRange}) by
+     *       {@link Dialect#writeJSONArrayComprehensionSource}, which gives the elements as text,
+     *       or as JSON values when the comprehension reads fields of them
+     *       ({@link #jsonElementsOf});</li>
      *   <li>a {@code map()} or {@code filter()}, where the dialect asks for it
      *       ({@link Dialect#writesComprehensionRangeAsDerivedTable}), as the derived table
      *       {@code (SELECT <element> AS value FROM <source> [WHERE <predicate>]) AS iterVar};</li>
@@ -2504,31 +2638,52 @@ class Converter {
             if (kind == ComprehensionKind.MAP || kind == ComprehensionKind.FILTER) {
                 enterComprehension();
                 try {
-                    str.append("(SELECT ");
-                    if (kind == ComprehensionKind.MAP) {
-                        visitWithElement(inner.iterVar(), extractMapTransform(inner.loopStep(), inner.accuVar()));
-                    } else {
-                        dialect.writeComprehensionElement(str, inner.iterVar());
-                    }
-                    str.append(" AS value FROM ");
-                    writeComprehensionSource(inner.iterRange(), inner.iterVar());
-                    if (kind == ComprehensionKind.FILTER) {
-                        str.append(" WHERE ");
-                        visitWithElement(inner.iterVar(), extractFilterPredicate(inner.loopStep()));
-                    }
-                    str.append(") AS ").append(iterVar);
+                    withElementMode(inner, () -> writeDerivedTableRange(inner, kind));
+                    str.append(" AS ").append(iterVar);
                 } finally {
                     comprehensionDepth--;
                 }
                 return;
             }
         }
-        if (isJSONArrayValue(iterRange)) {
-            dialect.writeJSONArrayComprehensionSource(str, () -> visitJSONArray(iterRange),
-                    isJSONBValue(iterRange), iterVar);
+        if (isJSONArrayRange(iterRange)) {
+            // The array is read as JSON, and its elements as text unless they are JSON values.
+            SqlWriter writeArray = () -> {
+                if (iterRange.getKind() == Kind.SELECT && shouldUseJSONPath(iterRange)) {
+                    visitJSONSelect(iterRange, dialect.readsJSONArrayComprehensionRangeAsText());
+                } else {
+                    visit(iterRange);
+                }
+            };
+            Boolean jsonb = jsonElementVars.get(iterVar);
+            if (jsonb != null) {
+                dialect.writeJSONArrayComprehensionSource(str, writeArray, jsonb, false, iterVar);
+            } else {
+                dialect.writeJSONArrayComprehensionSource(str, writeArray, isJSONBValue(iterRange), iterVar);
+            }
             return;
         }
         dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+    }
+
+    /**
+     * Writes a {@code map()} or {@code filter()} that is the range of another comprehension as
+     * the body of a derived table, {@code (SELECT <element> AS value FROM <source> [WHERE ...])}.
+     */
+    private void writeDerivedTableRange(CelComprehension inner, ComprehensionKind kind) throws ConversionException {
+        str.append("(SELECT ");
+        if (kind == ComprehensionKind.MAP) {
+            visitWithElement(inner.iterVar(), extractMapTransform(inner.loopStep(), inner.accuVar()));
+        } else {
+            dialect.writeComprehensionElement(str, inner.iterVar());
+        }
+        str.append(" AS value FROM ");
+        writeComprehensionSource(inner.iterRange(), inner.iterVar());
+        if (kind == ComprehensionKind.FILTER) {
+            str.append(" WHERE ");
+            visitWithElement(inner.iterVar(), extractFilterPredicate(inner.loopStep()));
+        }
+        str.append(')');
     }
 
     // ========================================================================
@@ -2631,6 +2786,10 @@ class Converter {
         if (root != null && jsonVariables.contains(root)) {
             return true;
         }
+        // A field of the element of a comprehension whose elements are JSON values.
+        if (root != null && isJSONElementVar(root)) {
+            return true;
+        }
         if (schemas == null || schemas.isEmpty()) return false;
         if (expr.getKind() != Kind.SELECT) return false;
 
@@ -2652,6 +2811,11 @@ class Converter {
             return fieldSchema != null && fieldSchema.isJSON();
         }
         return isSchemaJSONValue(operand);
+    }
+
+    /** Whether {@code name} is the element variable of a comprehension whose elements are JSON values. */
+    private boolean isJSONElementVar(String name) {
+        return jsonElementVars.containsKey(name) && iterVars.contains(name);
     }
 
     /**
@@ -2751,6 +2915,10 @@ class Converter {
      * JSON variable, which has no schema.
      */
     private boolean isJSONBValue(CelExpr expr) {
+        String root = getRootIdentName(expr);
+        if (root != null && isJSONElementVar(root)) {
+            return jsonElementVars.get(root);
+        }
         TableAndField tf = getTableAndFieldFromSelectChain(expr);
         if (tf != null) {
             FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
