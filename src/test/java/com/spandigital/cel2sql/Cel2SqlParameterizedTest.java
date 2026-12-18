@@ -32,42 +32,6 @@ class Cel2SqlParameterizedTest {
 
     static Stream<Arguments> parameterizedTests() {
         return Stream.of(
-            // simple_string_equality
-            Arguments.of("simple_string_equality", "name == \"John\"", "PostgreSQL", PG,
-                "name = $1", List.of("John")),
-            Arguments.of("simple_string_equality", "name == \"John\"", "MySQL", MYSQL,
-                "name = ?", List.of("John")),
-            Arguments.of("simple_string_equality", "name == \"John\"", "SQLite", SQLITE,
-                "name = ?", List.of("John")),
-            Arguments.of("simple_string_equality", "name == \"John\"", "DuckDB", DUCKDB,
-                "name = $1", List.of("John")),
-            Arguments.of("simple_string_equality", "name == \"John\"", "BigQuery", BQ,
-                "name = @p1", List.of("John")),
-
-            // multiple_params
-            Arguments.of("multiple_params", "name == \"John\" && name != \"Jane\"", "PostgreSQL", PG,
-                "name = $1 AND name != $2", List.of("John", "Jane")),
-            Arguments.of("multiple_params", "name == \"John\" && name != \"Jane\"", "MySQL", MYSQL,
-                "name = ? AND name != ?", List.of("John", "Jane")),
-            Arguments.of("multiple_params", "name == \"John\" && name != \"Jane\"", "SQLite", SQLITE,
-                "name = ? AND name != ?", List.of("John", "Jane")),
-            Arguments.of("multiple_params", "name == \"John\" && name != \"Jane\"", "DuckDB", DUCKDB,
-                "name = $1 AND name != $2", List.of("John", "Jane")),
-            Arguments.of("multiple_params", "name == \"John\" && name != \"Jane\"", "BigQuery", BQ,
-                "name = @p1 AND name != @p2", List.of("John", "Jane")),
-
-            // integer_equality
-            Arguments.of("integer_equality", "age == 18", "PostgreSQL", PG,
-                "age = $1", List.of(18L)),
-            Arguments.of("integer_equality", "age == 18", "MySQL", MYSQL,
-                "age = ?", List.of(18L)),
-            Arguments.of("integer_equality", "age == 18", "SQLite", SQLITE,
-                "age = ?", List.of(18L)),
-            Arguments.of("integer_equality", "age == 18", "DuckDB", DUCKDB,
-                "age = $1", List.of(18L)),
-            Arguments.of("integer_equality", "age == 18", "BigQuery", BQ,
-                "age = @p1", List.of(18L)),
-
             // double_equality
             Arguments.of("double_equality", "height == 1.75", "PostgreSQL", PG,
                 "height = $1", List.of(1.75)),
@@ -79,18 +43,6 @@ class Cel2SqlParameterizedTest {
                 "height = $1", List.of(1.75)),
             Arguments.of("double_equality", "height == 1.75", "BigQuery", BQ,
                 "height = @p1", List.of(1.75)),
-
-            // boolean_inline_true: booleans are never parameterized
-            Arguments.of("boolean_inline_true", "active == true", "PostgreSQL", PG,
-                "active IS TRUE", List.of()),
-            Arguments.of("boolean_inline_true", "active == true", "MySQL", MYSQL,
-                "active IS TRUE", List.of()),
-            Arguments.of("boolean_inline_true", "active == true", "SQLite", SQLITE,
-                "active IS TRUE", List.of()),
-            Arguments.of("boolean_inline_true", "active == true", "DuckDB", DUCKDB,
-                "active IS TRUE", List.of()),
-            Arguments.of("boolean_inline_true", "active == true", "BigQuery", BQ,
-                "active IS TRUE", List.of()),
 
             // boolean_inline_false: booleans are never parameterized
             Arguments.of("boolean_inline_false", "active == false", "PostgreSQL", PG,

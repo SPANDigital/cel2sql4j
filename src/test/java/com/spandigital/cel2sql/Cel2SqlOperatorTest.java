@@ -40,31 +40,20 @@ class Cel2SqlOperatorTest {
 
     static Stream<Arguments> operatorTests() {
         return Stream.of(
-            allDialects("logical_and",
-                "name == \"a\" && age > 20",
-                "name = 'a' AND age > 20"),
-            allDialects("logical_or",
-                "name == \"a\" || age > 20",
-                "name = 'a' OR age > 20"),
-            allDialects("parenthesized_or_inside_and",
-                "age >= 10 && (name == \"a\" || name == \"b\")",
-                "age >= 10 AND (name = 'a' OR name = 'b')"),
             allDialects("parenthesized_and_inside_or",
                 "(age >= 10 && name == \"a\") || name == \"b\"",
                 "age >= 10 AND name = 'a' OR name = 'b'"),
-            allDialects("addition", "1 + 2 == 3", "1 + 2 = 3"),
             allDialects("subtraction", "10 - 5 == 5", "10 - 5 = 5"),
             allDialects("multiplication", "3 * 4 == 12", "3 * 4 = 12"),
             allDialects("division", "10 / 2 == 5", "10 / 2 = 5"),
-            allDialects("modulo", "5 % 3 == 2", "5 % 3 = 2"),
-            // String concatenation: MySQL uses CONCAT(), others use ||
+            // BigQuery has no % operator, only the MOD function. The operands, and the call, keep
+            // the parentheses they would have beside %: redundant, but valid.
+            allDialects("modulo", "5 % 3 == 2", "5 % 3 = 2").filter(a -> a.get()[3] != BQ),
             Stream.of(
-                Arguments.of("string_concat", "\"a\" + \"b\" == \"ab\"", "PostgreSQL", PG, "'a' || 'b' = 'ab'"),
-                Arguments.of("string_concat", "\"a\" + \"b\" == \"ab\"", "MySQL", MYSQL, "CONCAT('a', 'b') = 'ab'"),
-                Arguments.of("string_concat", "\"a\" + \"b\" == \"ab\"", "SQLite", SQLITE, "'a' || 'b' = 'ab'"),
-                Arguments.of("string_concat", "\"a\" + \"b\" == \"ab\"", "DuckDB", DUCKDB, "'a' || 'b' = 'ab'"),
-                Arguments.of("string_concat", "\"a\" + \"b\" == \"ab\"", "BigQuery", BQ, "'a' || 'b' = 'ab'")
-            )
+                Arguments.of("modulo_nested", "(age + 1) % 3 == 2 * (age % 2)", "BigQuery", BQ,
+                    "MOD((age + 1), 3) = 2 * (MOD(age, 2))"),
+                Arguments.of("modulo_nested", "(age + 1) % 3 == 2 * (age % 2)", "PostgreSQL", PG,
+                    "(age + 1) % 3 = 2 * (age % 2)"))
         ).flatMap(s -> s);
     }
 

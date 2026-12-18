@@ -37,6 +37,8 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testImplementation("org.assertj:assertj-core:3.27.7")
     testRuntimeOnly("org.slf4j:slf4j-simple:2.0.18")
+    // Reads the conformance suite's YAML (conformance/); test code only.
+    testImplementation("org.yaml:snakeyaml:2.7")
 
     "integrationTestImplementation"(platform("org.testcontainers:testcontainers-bom:2.0.5"))
     "integrationTestImplementation"("org.testcontainers:testcontainers-junit-jupiter")
@@ -44,7 +46,7 @@ dependencies {
     "integrationTestImplementation"("org.testcontainers:testcontainers-mysql")
     "integrationTestImplementation"("org.postgresql:postgresql:42.7.13")
     "integrationTestImplementation"("com.mysql:mysql-connector-j:9.7.0")
-    "integrationTestImplementation"("org.xerial:sqlite-jdbc:3.53.2.0")
+    "integrationTestImplementation"("org.xerial:sqlite-jdbc:3.53.2.1")
     "integrationTestImplementation"("org.duckdb:duckdb_jdbc:1.5.5.0")
 }
 
@@ -59,6 +61,19 @@ tasks.register<Test>("integrationTest") {
     classpath = sourceSets["integrationTest"].runtimeClasspath
     useJUnitPlatform()
     shouldRunAfter(tasks.test)
+}
+
+// The shared conformance suite (conformance/, see README "Conformance suite"). Its text checks
+// run in `test` and its rows checks in `integrationTest`; both read the suite as data, so it is
+// an input of both tasks, and each prints the runner's per-dialect summary.
+tasks.withType<Test>().configureEach {
+    inputs.dir("conformance").withPropertyName("conformanceSuite").withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("conformance.summary", "build/reports/conformance/$name.txt")
+    addTestOutputListener { descriptor, event ->
+        if (descriptor.className?.contains("Conformance") == true && event.destination == TestOutputEvent.Destination.StdOut) {
+            logger.lifecycle(event.message.trimEnd())
+        }
+    }
 }
 
 tasks.withType<Javadoc> {

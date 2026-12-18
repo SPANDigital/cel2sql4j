@@ -94,19 +94,6 @@ class Cel2SqlCastTest {
                     "CAST(age AS VARCHAR)"),
                 Arguments.of("cast_string_from_var", "string(age)", "BigQuery", BQ,
                     "CAST(age AS STRING)")
-            ),
-            // cast_int_epoch: special epoch extraction per dialect
-            Stream.of(
-                Arguments.of("cast_int_epoch", "int(created_at)", "PostgreSQL", PG,
-                    "EXTRACT(EPOCH FROM created_at)::bigint"),
-                Arguments.of("cast_int_epoch", "int(created_at)", "MySQL", MYSQL,
-                    "UNIX_TIMESTAMP(created_at)"),
-                Arguments.of("cast_int_epoch", "int(created_at)", "SQLite", SQLITE,
-                    "CAST(strftime('%s', created_at) AS INTEGER)"),
-                Arguments.of("cast_int_epoch", "int(created_at)", "DuckDB", DUCKDB,
-                    "EXTRACT(EPOCH FROM created_at)::BIGINT"),
-                Arguments.of("cast_int_epoch", "int(created_at)", "BigQuery", BQ,
-                    "UNIX_SECONDS(created_at)")
             )
         ).flatMap(s -> s);
     }

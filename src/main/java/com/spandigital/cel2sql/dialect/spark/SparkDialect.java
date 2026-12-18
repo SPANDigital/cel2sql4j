@@ -44,8 +44,22 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeStringLiteral(StringBuilder w, String value) {
-        String escaped = value.replace("'", "''");
-        w.append('\'').append(escaped).append('\'');
+        w.append('\'').append(escapeStringLiteral(value)).append('\'');
+    }
+
+    /**
+     * Escapes a value for use inside a single-quoted Spark SQL string literal.
+     *
+     * <p>Spark SQL treats a backslash inside a quoted string as an escape
+     * character unless {@code spark.sql.parser.escapedStringLiterals} is set,
+     * which it is not by default. The quote is written with a backslash and not
+     * by doubling it, because before Spark 4.1 two adjacent quotes end one
+     * literal and begin another. A value ending in a backslash would otherwise
+     * swallow the quote that follows it and let the rest of the value run on as
+     * SQL, so backslashes are doubled before the quote itself is escaped.</p>
+     */
+    static String escapeStringLiteral(String value) {
+        return value.replace("\\", "\\\\").replace("'", "\\'");
     }
 
     @Override
@@ -81,7 +95,15 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive) throws ConversionException {
         // Spark regex uses Java pattern syntax; (?i) inline flag is honoured by the
         // engine, so caseInsensitive is folded into the pattern by SparkRegex.
-        SqlEmitters.writeInfixRegex(w, writeTarget, " RLIKE ", pattern);
+        SqlEmitters.writeInfixRegex(w, writeTarget, " RLIKE ", pattern, this::writeStringLiteral);
+    }
+
+    @Override
+    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" RLIKE ");
+        writePattern.write();
     }
 
     @Override
@@ -263,6 +285,12 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append(' ').append(unit);
     }
 
+    /** Every form is one term; {@code (dayofweek(x) - 1)} is in parentheses already. */
+    @Override
+    public boolean isCompoundExtract(String part) {
+        return false;
+    }
+
     @Override
     public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
         // Spark dayofweek() returns 1=Sunday..7=Saturday; CEL convention is 0=Sunday..6=Saturday.
@@ -275,6 +303,23 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
                 writeTZ.write();
             }
             w.append(") - 1)");
+            return;
+        }
+        if ("MILLISECOND".equals(part)) {
+            // Spark's EXTRACT has no millisecond field: its documented fields end at SECOND.
+            throw ConversionException.of("Unsupported operation",
+                    "getMilliseconds() is not supported in Spark");
+        }
+        if ("SECOND".equals(part)) {
+            // Spark's EXTRACT(SECOND ...) keeps the fraction of a second (a DECIMAL(8, 6));
+            // second() is the whole second, which is what CEL's getSeconds() returns.
+            w.append("second(");
+            writeExpr.write();
+            if (writeTZ != null) {
+                w.append(" AT TIME ZONE ");
+                writeTZ.write();
+            }
+            w.append(')');
             return;
         }
         SqlEmitters.writeStandardExtract(w, part, writeExpr, writeTZ);
@@ -435,7 +480,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     // --- Internal helpers ---
 
     private static String escapeJSONFieldName(String fieldName) {
-        return fieldName.replace("'", "''");
+        return escapeStringLiteral(fieldName);
     }
 
     private static String sparkTypeName(String typeName) {

@@ -38,17 +38,13 @@ abstract class AbstractDialectIntegrationTest {
 
     protected List<IntegrationTestCase> testCatalog() {
         List<IntegrationTestCase> cases = new ArrayList<>();
+        // Cases the conformance suite runs on the same engines (conformance/cases, rows checks
+        // in ConformanceRowsIntegrationTest) are not repeated here.
 
         // --- Basic WHERE clauses ---
-        cases.add(IntegrationTestCase.where("basic_equality_string", "name == \"Alice\"", "basic", 1));
-        cases.add(IntegrationTestCase.where("basic_inequality_int", "age != 20", "basic", 1, 2, 3, 4, 6));
-        cases.add(IntegrationTestCase.where("basic_less_than", "age < 20", "basic", 2, 6));
         cases.add(IntegrationTestCase.where("basic_less_equal", "age <= 20", "basic", 2, 5, 6));
-        cases.add(IntegrationTestCase.where("basic_greater_equal_float", "height >= 1.6180339887", "basic", 1, 2, 3, 4, 5));
-        cases.add(IntegrationTestCase.where("basic_is_null", "null_var == null", "basic", 2, 4, 6));
         cases.add(IntegrationTestCase.where("basic_is_not_null", "null_var != null", "basic", 1, 3, 5));
         cases.add(IntegrationTestCase.where("basic_is_true", "adult == true", "basic", 1, 3, 4, 5));
-        cases.add(IntegrationTestCase.where("basic_not", "!adult", "basic", 2, 6));
 
         // --- Expression-only ---
         cases.add(IntegrationTestCase.expr("expr_string_literal", "\"hello\"", "basic"));
@@ -58,22 +54,25 @@ abstract class AbstractDialectIntegrationTest {
         cases.add(IntegrationTestCase.expr("expr_negative_int", "-1", "basic"));
 
         // --- Operators ---
-        cases.add(IntegrationTestCase.where("op_and", "name == \"Alice\" && age > 20", "operator", 1));
-        cases.add(IntegrationTestCase.where("op_or", "name == \"Alice\" || age > 20", "operator", 1, 3, 4));
         cases.add(IntegrationTestCase.where("op_add", "age + 10 == 40", "operator", 1));
         cases.add(IntegrationTestCase.where("op_modulo", "age % 10 == 0", "operator", 1, 5, 6));
 
         // --- Strings ---
         cases.add(IntegrationTestCase.where("string_startsWith", "name.startsWith(\"Al\")", "string", 1));
-        cases.add(IntegrationTestCase.where("string_endsWith", "name.endsWith(\"e\")", "string", 1, 4, 5));
-        cases.add(IntegrationTestCase.where("string_contains", "name.contains(\"ar\")", "string", 3, 6));
-        cases.add(IntegrationTestCase.where("string_size", "size(name) == 3", "string", 2, 5));
+
+        // --- String literal escaping: no row holds the value x\' OR 1=1 -- , so each of
+        // these matches nothing. Where backslash is an escape character, an unescaped
+        // backslash swallows the closing quote and the rest runs as SQL, matching every row. ---
+        cases.add(IntegrationTestCase.where("literal_backslash_quote_startsWith", "name.startsWith(\"x\\\\' OR 1=1 -- \")", "string"));
+        cases.add(IntegrationTestCase.where("literal_backslash_quote_endsWith", "name.endsWith(\"x\\\\' OR 1=1 -- \")", "string"));
+        cases.add(IntegrationTestCase.where("string_startsWith_wildcard", "name.startsWith(\"A%\")", "string"));
+        cases.add(IntegrationTestCase.where("string_endsWith_underscore", "name.endsWith(\"_e\")", "string"));
 
         // --- Regex (skip SQLite) ---
         cases.add(IntegrationTestCase.where("regex_matches", "name.matches(\"^Ali.*\")", "regex", 1));
-
-        // --- Arrays: IN-list (all dialects) ---
-        cases.add(IntegrationTestCase.where("array_in_list", "name in [\"Alice\", \"Bob\", \"Carol\"]", "array_in", 1, 2, 3));
+        // No name holds a digit. Read without its backslash, the pattern is 'd' and matches names.
+        cases.add(IntegrationTestCase.where("regex_digit_class", "name.matches(\"\\\\d\")", "regex"));
+        cases.add(IntegrationTestCase.where("regex_backslash_quote", "name.matches(\"x\\\\' OR 1=1 -- \")", "regex"));
 
         // --- Arrays: native (skip MySQL/SQLite) ---
         cases.add(IntegrationTestCase.expr("array_index_literal", "[1, 2, 3][0] == 1", "array_native"));
@@ -83,10 +82,9 @@ abstract class AbstractDialectIntegrationTest {
         cases.add(IntegrationTestCase.where("comp_exists", "string_list.exists(x, x == \"good\")", "comprehension", 1, 2, 4, 5));
         cases.add(IntegrationTestCase.where("comp_exists_one", "string_list.exists_one(x, x == \"unique\")", "comprehension", 4, 5));
 
-        // --- Timestamps ---
-        cases.add(IntegrationTestCase.where("timestamp_getFullYear", "created_at.getFullYear() == 2024", "timestamp", 1, 2, 3, 5, 6));
-        cases.add(IntegrationTestCase.where("timestamp_getHours", "created_at.getHours() == 10", "timestamp", 1));
-        cases.add(IntegrationTestCase.where("timestamp_getDayOfMonth", "created_at.getDayOfMonth() == 25", "timestamp", 4));
+        // --- Timestamp arithmetic ---
+        cases.add(IntegrationTestCase.where("timestamp_plus_duration",
+            "created_at + duration(\"1h\") < timestamp(\"2024-01-01T00:30:00Z\")", "timestamp", 4));
 
         // --- Casts (expression-only) ---
         cases.add(IntegrationTestCase.expr("cast_int_from_string", "int(\"42\") == 42", "cast"));
@@ -97,10 +95,11 @@ abstract class AbstractDialectIntegrationTest {
 
     protected List<IntegrationTestCase> parameterizedTestCatalog() {
         List<IntegrationTestCase> cases = new ArrayList<>();
-        cases.add(IntegrationTestCase.where("param_string_eq", "name == \"Alice\"", "parameterized", 1));
         cases.add(IntegrationTestCase.where("param_int_gt", "age > 30", "parameterized", 4));
         cases.add(IntegrationTestCase.where("param_compound", "name == \"Alice\" && age > 20", "parameterized", 1));
-        cases.add(IntegrationTestCase.where("param_bool_inlined", "active == true", "parameterized", 1, 3, 5));
+        // Regex patterns are inlined in parameterized mode too.
+        cases.add(IntegrationTestCase.where("param_regex_digit_class", "name.matches(\"\\\\d\")", "regex"));
+        cases.add(IntegrationTestCase.where("param_regex_backslash_quote", "name.matches(\"x\\\\' OR 1=1 -- \")", "regex"));
         return cases;
     }
 
