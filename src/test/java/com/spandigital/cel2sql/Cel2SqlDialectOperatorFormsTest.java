@@ -65,7 +65,8 @@ class Cel2SqlDialectOperatorFormsTest {
      * On DuckDB before 2.0, {@code ->>} binds more loosely than an operator to its left, so a
      * single-step access is parenthesized wherever something may precede it. It stays bare as
      * the left operand of a comparison that is the whole condition or a whole parenthesized
-     * group. Other dialects never change.
+     * group, except as the element of {@code in} (json/json_in_list in the conformance suite).
+     * Other dialects never change.
      */
     static Stream<Arguments> jsonComparisonOperand() {
         return Stream.of(
@@ -73,7 +74,6 @@ class Cel2SqlDialectOperatorFormsTest {
             c("page.title != \"test\"", "DuckDB", DUCKDB, "page->>'title' != 'test'"),
             c("page.title == null", "DuckDB", DUCKDB, "page->>'title' IS NULL"),
             c("page[\"title\"] == \"test\"", "DuckDB", DUCKDB, "page->>'title' = 'test'"),
-            c("page.title in [\"a\", \"b\"]", "DuckDB", DUCKDB, "page->>'title' = ANY(['a', 'b'])"),
             // Parenthesized: right of an operator, or a comparison that is not the whole condition.
             c("\"test\" != page.title", "DuckDB", DUCKDB, "'test' != (page->>'title')"),
             c("\"a\" < page.title", "DuckDB", DUCKDB, "'a' < (page->>'title')"),

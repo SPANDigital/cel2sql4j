@@ -101,6 +101,72 @@ public interface Dialect {
     /** Writes the LIKE escape clause. */
     void writeLikeEscape(StringBuilder w);
 
+    /**
+     * Writes CEL's {@code target.startsWith(prefix)} where the prefix is an expression, not a
+     * literal: a {@code LIKE} whose pattern escapes the LIKE metacharacters of the prefix at run
+     * time and appends {@code %}. The default is
+     * {@code target LIKE REPLACE(REPLACE(REPLACE(prefix, '\', '\\'), '%', '\%'), '_', '\_') || '%'}
+     * followed by {@link #writeLikeEscape}, with every literal written by
+     * {@link #writeStringLiteral}. A dialect where {@code ||} does not join strings overrides it:
+     * MySQL writes {@code CONCAT(<escaped prefix>, '%')}.
+     */
+    default void writeStartsWithExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePrefix)
+            throws ConversionException {
+        writeTarget.write();
+        w.append(" LIKE ");
+        writeEscapedLikePrefix(w, writePrefix);
+        w.append(" || ");
+        writeStringLiteral(w, "%");
+        writeLikeEscape(w);
+    }
+
+    /**
+     * Writes {@code REPLACE(REPLACE(REPLACE(prefix, '\', '\\'), '%', '\%'), '_', '\_')}, the
+     * prefix with the LIKE metacharacters escaped by a backslash, for
+     * {@link #writeStartsWithExpression}.
+     */
+    default void writeEscapedLikePrefix(StringBuilder w, SqlWriter writePrefix) throws ConversionException {
+        w.append("REPLACE(REPLACE(REPLACE(");
+        writePrefix.write();
+        w.append(", ");
+        writeStringLiteral(w, "\\");
+        w.append(", ");
+        writeStringLiteral(w, "\\\\");
+        w.append("), ");
+        writeStringLiteral(w, "%");
+        w.append(", ");
+        writeStringLiteral(w, "\\%");
+        w.append("), ");
+        writeStringLiteral(w, "_");
+        w.append(", ");
+        writeStringLiteral(w, "\\_");
+        w.append(')');
+    }
+
+    /**
+     * Writes the 1-based position of {@code needle} in {@code haystack}, 0 when it is absent.
+     * The default is {@code POSITION(needle IN haystack)}. SQLite has no {@code POSITION} and
+     * writes {@code INSTR(haystack, needle)}; BigQuery writes {@code STRPOS(haystack, needle)}.
+     */
+    default void writeStringPosition(StringBuilder w, SqlWriter writeNeedle, SqlWriter writeHaystack)
+            throws ConversionException {
+        w.append("POSITION(");
+        writeNeedle.write();
+        w.append(" IN ");
+        writeHaystack.write();
+        w.append(')');
+    }
+
+    /**
+     * Writes the reverse of a string: {@code REVERSE(x)}, the default. SQLite has no such
+     * function and refuses it.
+     */
+    default void writeReverse(StringBuilder w, SqlWriter writeStr) throws ConversionException {
+        w.append("REVERSE(");
+        writeStr.write();
+        w.append(')');
+    }
+
     /** Writes an array membership test. */
     void writeArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException;
 
@@ -108,6 +174,21 @@ public interface Dialect {
 
     /** Writes a cast to numeric type. */
     void writeCastToNumeric(StringBuilder w);
+
+    /**
+     * Writes a JSON value whose CEL type is a number as a number: the extracted text that
+     * {@code writeValue} writes, converted wherever it appears (compared with a literal or an
+     * expression, or an operand of arithmetic). The default is {@code (value)} followed by
+     * {@link #writeCastToNumeric}: {@code (x->>'k')::numeric}, {@code (x->>'$.k') + 0}.
+     * BigQuery, which has no {@code ::} cast, writes {@code CAST(value AS FLOAT64)}
+     * (cel2sql-conformance SPEC.md, "JSON numbers").
+     */
+    default void writeJSONNumber(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append('(');
+        writeValue.write();
+        w.append(')');
+        writeCastToNumeric(w);
+    }
 
     /** Writes a type name for CAST expressions. */
     void writeTypeName(StringBuilder w, String celTypeName);
@@ -211,6 +292,21 @@ public interface Dialect {
      */
     default void writeJSONComparisonOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
             throws ConversionException {
+        writeJSONPathAccess(w, writeBase, path, isFinal);
+    }
+
+    /**
+     * Writes a JSON access, as {@link #writeJSONPathAccess} does, that is an operand of string
+     * concatenation. The default is {@link #writeJSONPathAccess}. PostgreSQL overrides it:
+     * {@code ->>} and {@code ||} have the same precedence there and associate to the left, so
+     * {@code 'x' || page->>'title'} is {@code ('x' || page)->>'title'}, and the right operand
+     * is parenthesized. DuckDB writes {@link #writeJSONComparisonOperand}, because before 2.0
+     * its {@code ->>} binds more loosely than an operator on either side.
+     *
+     * @param leftOperand true for the left operand of the concatenation
+     */
+    default void writeJSONConcatOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal,
+                                        boolean leftOperand) throws ConversionException {
         writeJSONPathAccess(w, writeBase, path, isFinal);
     }
 
@@ -384,6 +480,47 @@ public interface Dialect {
         w.append("NOT EXISTS (SELECT 1 FROM ");
         writeBody.write();
         w.append(')');
+    }
+
+    /**
+     * Writes a reference to the element of a comprehension, the variable that
+     * {@link #writeComprehensionSource} named {@code iterVar}. The default is the bare name,
+     * which is right where the source yields the element as a column of that name
+     * ({@code UNNEST(x) AS iterVar}). MySQL and SQLite name the row of a table function
+     * ({@code JSON_TABLE(...) AS x}, {@code json_each(...) AS x}), so the element is its
+     * {@code value} column: {@code x.value}.
+     */
+    default void writeComprehensionElement(StringBuilder w, String iterVar) {
+        w.append(iterVar);
+    }
+
+    /**
+     * Writes the source of a comprehension over an array held in JSON (a JSON column, or a value
+     * inside a JSON column or variable), with each element as text, named {@code iterVar} as
+     * {@link #writeComprehensionSource} names it. The default is
+     * {@link #writeJSONArrayElements} with {@code asText} followed by {@code AS iterVar}:
+     * {@code jsonb_array_elements_text(x) AS iterVar} on PostgreSQL. DuckDB overrides it for its
+     * column alias, {@code UNNEST(CAST(x AS VARCHAR[])) AS _t(iterVar)}.
+     *
+     * @param isJSONB whether the value is {@code jsonb} rather than {@code json}, where the
+     *                dialect tells them apart
+     */
+    default void writeJSONArrayComprehensionSource(StringBuilder w, SqlWriter writeArray, boolean isJSONB,
+                                                   String iterVar) throws ConversionException {
+        writeJSONArrayElements(w, isJSONB, true, writeArray);
+        w.append(" AS ").append(iterVar);
+    }
+
+    /**
+     * Whether a {@code map()} or {@code filter()} that is the range of another comprehension is
+     * written as a derived table, {@code (SELECT <element> AS value FROM <source> [WHERE ...]) AS y},
+     * instead of an array the outer comprehension unnests. The default is false. MySQL answers
+     * true: {@code JSON_TABLE} cannot take a subquery that refers to a column of the outer query
+     * ("Unknown column ... in 'a table function argument'"), and the outer comprehension refers
+     * to the rows of the derived table by {@link #writeComprehensionElement}, {@code y.value}.
+     */
+    default boolean writesComprehensionRangeAsDerivedTable() {
+        return false;
     }
 
     /** Writes the prefix before the transform expression in an array-building subquery. */

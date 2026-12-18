@@ -105,6 +105,17 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         // No-op: BigQuery uses backslash as the default escape character, no ESCAPE keyword needed
     }
 
+    /** BigQuery has no {@code POSITION ... IN}: {@code STRPOS(haystack, needle)}. */
+    @Override
+    public void writeStringPosition(StringBuilder w, SqlWriter writeNeedle, SqlWriter writeHaystack)
+            throws ConversionException {
+        w.append("STRPOS(");
+        writeHaystack.write();
+        w.append(", ");
+        writeNeedle.write();
+        w.append(')');
+    }
+
     @Override
     public void writeArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
         writeElem.write();
@@ -118,6 +129,14 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeCastToNumeric(StringBuilder w) {
         w.append("::FLOAT64");
+    }
+
+    /** BigQuery has no {@code ::} cast: {@code CAST(value AS FLOAT64)}. */
+    @Override
+    public void writeJSONNumber(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS FLOAT64)");
     }
 
     @Override
@@ -221,16 +240,17 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException {
-        w.append("UNNEST(JSON_QUERY_ARRAY(");
+        // JSON_VALUE_ARRAY gives each element as text; JSON_QUERY_ARRAY keeps them JSON.
+        w.append(asText ? "UNNEST(JSON_VALUE_ARRAY(" : "UNNEST(JSON_QUERY_ARRAY(");
         writeExpr.write();
         w.append("))");
     }
 
     @Override
     public void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("COALESCE(ARRAY_LENGTH(JSON_QUERY_ARRAY(");
+        w.append("ARRAY_LENGTH(JSON_QUERY_ARRAY(");
         writeExpr.write();
-        w.append(")), 0)");
+        w.append("))");
     }
 
     @Override

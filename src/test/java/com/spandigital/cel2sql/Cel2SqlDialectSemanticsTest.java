@@ -16,6 +16,7 @@ import dev.cel.compiler.CelCompiler;
 import dev.cel.compiler.CelCompilerFactory;
 import dev.cel.extensions.CelExtensions;
 import dev.cel.parser.CelStandardMacro;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -292,5 +293,37 @@ class Cel2SqlDialectSemanticsTest {
     @MethodSource("zoneElsewhere")
     void zoneElsewhere(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
         assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    // ===== string positions =====
+
+    /**
+     * The position of a substring goes through Dialect.writeStringPosition: SQLite has no POSITION
+     * (INSTR), BigQuery no POSITION ... IN (STRPOS). indexOf without an offset is in the
+     * conformance suite (strings/index_of); these are the forms it does not assert.
+     */
+    static Stream<Arguments> stringPosition() {
+        return Stream.of(
+            c("name.indexOf(\"o\", 1) == 2", "SQLite", SQLITE,
+                "CASE WHEN INSTR(SUBSTRING(name, 1 + 1), 'o') > 0 THEN INSTR(SUBSTRING(name, 1 + 1), 'o') + 1 - 1 ELSE -1 END = 2"),
+            c("name.indexOf(\"o\", 1) == 2", "BigQuery", BQ,
+                "CASE WHEN STRPOS(SUBSTRING(name, 1 + 1), 'o') > 0 THEN STRPOS(SUBSTRING(name, 1 + 1), 'o') + 1 - 1 ELSE -1 END = 2"),
+            c("name.lastIndexOf(suffix) == 1", "BigQuery", BQ,
+                "CASE WHEN STRPOS(REVERSE(name), REVERSE(suffix)) > 0 THEN LENGTH(name)"
+                    + " - STRPOS(REVERSE(name), REVERSE(suffix)) - LENGTH(suffix) + 1 ELSE -1 END = 1"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("stringPosition")
+    void stringPosition(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    /** SQLite has no REVERSE, so lastIndexOf, which reverses both strings, is refused like reverse(). */
+    @Test
+    void sqliteRefusesLastIndexOf() {
+        assertThatThrownBy(() -> convert("name.lastIndexOf(suffix) == 1", SQLITE))
+            .isInstanceOf(ConversionException.class)
+            .hasMessage("Unsupported operation");
     }
 }

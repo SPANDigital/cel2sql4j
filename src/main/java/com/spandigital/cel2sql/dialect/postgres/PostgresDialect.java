@@ -185,6 +185,23 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         SqlEmitters.writeArrowJsonAccess(w, writeBase, fieldName, isFinal, PostgresDialect::escapeJSONFieldName);
     }
 
+    /**
+     * {@code ->>} and {@code ||} have the same precedence and associate to the left, so a JSON
+     * access that is the right operand of {@code ||} is parenthesized:
+     * {@code 'x' || (page->>'title')}, not {@code ('x' || page)->>'title'}.
+     */
+    @Override
+    public void writeJSONConcatOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal,
+                                       boolean leftOperand) throws ConversionException {
+        if (leftOperand) {
+            writeJSONPathAccess(w, writeBase, path, isFinal);
+            return;
+        }
+        w.append('(');
+        writeJSONPathAccess(w, writeBase, path, isFinal);
+        w.append(')');
+    }
+
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         writeBase.write();
@@ -216,7 +233,9 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
-        w.append("jsonb_extract_path_text(");
+        // Not jsonb_extract_path_text: it gives SQL NULL for a key whose value is JSON null,
+        // and such a key is present. jsonb_extract_path gives the JSON value null.
+        w.append("jsonb_extract_path(");
         writeRoot.write();
         for (String segment : pathSegments) {
             w.append(", '").append(escapeJSONFieldName(segment)).append('\'');

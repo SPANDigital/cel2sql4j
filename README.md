@@ -199,8 +199,23 @@ operand of a comparison that is the whole condition or a whole parenthesized gro
 | `product.price > 1.5 && product.metadata.brand == "Acme"` | `product.price > 1.5 AND (product.metadata->>'brand') = 'Acme'` |
 | `product.metadata.brand == "Acme" \|\| product.attributes.size == "M"` | `(product.metadata->>'brand') = 'Acme' OR (product.attributes->>'size') = 'M'` |
 
-This applies to `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS NULL`/`IS TRUE`, `IN` and `= ANY`. Other
-dialects read every form correctly and are unchanged.
+This applies to `=`, `!=`, `<`, `<=`, `>`, `>=` and `IS NULL`/`IS TRUE`. The element of `in`
+(`IN`, `= ANY`) and an operand of string concatenation are parenthesized wherever they are:
+`(page->>'title') = ANY(['home', 'test'])`, `'x' || (page->>'title')`. On PostgreSQL `->>` and
+`||` have the same precedence, so a JSON access that is the right operand of `||` is
+parenthesized there too. Other dialects read every form correctly and are unchanged.
+
+**Lists and numbers held in JSON.** A list inside a JSON column or variable, or a JSON column the
+schema marks as an array, is read as JSON and its elements as text: `doc.labels.exists(l, l == "x")`
+is `EXISTS (SELECT 1 FROM jsonb_array_elements_text(doc->'labels') AS l WHERE l = 'x')` on
+PostgreSQL, `UNNEST(CAST(doc->'labels' AS VARCHAR[])) AS _t(l)` on DuckDB,
+`UNNEST(JSON_VALUE_ARRAY(...))` on BigQuery and `EXPLODE(from_json(..., 'ARRAY<STRING>'))` on
+Spark; `size(doc.labels)` is `COALESCE(jsonb_array_length(doc->'labels'), 0)`. A JSON value whose
+CEL type is a number (a value of a `map<string,int>` variable) is converted wherever it is
+compared or used in arithmetic: `(m->>'k')::numeric`, `(m->>'$.k') + 0` (MySQL, SQLite, Spark),
+`(m->>'k')::DOUBLE` (DuckDB), `CAST(JSON_VALUE(m, '$.k') AS FLOAT64)` (BigQuery); as an operand of
+`*`, `/` or `%` it is parenthesized. `has()` of a nested key is true when the key holds JSON null
+(`jsonb_extract_path(...) IS NOT NULL` on PostgreSQL).
 
 ### Configuration Options
 
@@ -253,7 +268,7 @@ ConvertResult res = Cel2Sql.convertParameterized(ast, opts -> opts
 | String manipulation | `lowerAscii`, `upperAscii`, `trim`, `charAt`, `indexOf`, `lastIndexOf`, `substring`, `replace`, `reverse`, `split`, `join`, `format` |
 | Type conversion | `bool`, `bytes`, `double`, `int`, `string`, `duration`, `timestamp` |
 | Timestamp extraction | `getFullYear`, `getMonth`, `getDate`, `getDayOfMonth`, `getDayOfYear`, `getDayOfWeek`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds` |
-| Comprehensions | `all`, `exists`, `exists_one`, `map`, `filter` |
+| Comprehensions | `all`, `exists`, `exists_one`, `map`, `filter` (at most three nested; a fourth throws `ConversionException`) |
 
 > **Note on `format()`** &mdash; supported on PostgreSQL (via `FORMAT()`), BigQuery (via `FORMAT()`),
 > SQLite and DuckDB (via `printf()`). MySQL throws because it has no printf-style FORMAT.
@@ -276,6 +291,11 @@ something else there:
 | `name.matches("(?i)^alice$")` | MySQL, BigQuery | `REGEXP_LIKE(name, '^alice$', 'i')`, `REGEXP_CONTAINS(name, '(?i)^alice$')` | MySQL's `REGEXP` follows the column's collation, which may compare case-sensitively; `REGEXP_CONTAINS` has no match option and reads the flag in the pattern |
 | `name.matches(pattern)` (not a literal) | all with regex | `name ~ pattern`, `name REGEXP pattern`, `regexp_matches(name, pattern)`, `REGEXP_CONTAINS(name, pattern)`, `name RLIKE pattern` | The pattern is passed unchanged, with the operator each dialect uses for a literal pattern; it cannot be checked or translated |
 | `name.split(" ")` | MySQL, SQLite | `ConversionException` | Neither has a function that splits a string into an array |
+| `tags + string_list` (lists) | SQLite | `ConversionException` | A list is JSON text there and SQLite has no function that joins two JSON arrays; `\|\|` would join the text, `[1][2,3]` |
+| `name.reverse()`, `name.lastIndexOf(s)` | SQLite | `ConversionException` | SQLite has no `REVERSE` |
+| `name.indexOf("o")` | SQLite, BigQuery | `INSTR(name, 'o')`, `STRPOS(name, 'o')` inside the `CASE` | Neither has `POSITION(… IN …)` |
+| `name.startsWith(p)` (not a literal) | all | `name LIKE REPLACE(REPLACE(REPLACE(p, '\', '\\'), '%', '\%'), '_', '\_') \|\| '%' ESCAPE …` (`CONCAT(…, '%')` on MySQL) | The prefix's `LIKE` metacharacters are escaped at run time; `POSITION` does not exist on SQLite |
+| `xs.exists(x, …)` | MySQL, SQLite | `JSON_TABLE(xs, '$[*]' COLUMNS(value TEXT PATH '$')) AS x … x.value`, `json_each(xs) AS x … x.value` | The source names the row; the element is its `value` column. On MySQL a `map()` or `filter()` that is the range of another comprehension is a derived table, `(SELECT … AS value FROM … ) AS y`, because `JSON_TABLE` cannot take a subquery that refers to the outer row |
 
 **Timestamp accessors** return what the CEL language definition says, whatever the database's
 own field of the same name returns:
