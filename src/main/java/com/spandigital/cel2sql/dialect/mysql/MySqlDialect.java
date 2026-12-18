@@ -264,9 +264,10 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException {
+        // A TEXT column is NULL for an element that is an object; a JSON column keeps it.
         w.append("JSON_TABLE(");
         writeExpr.write();
-        w.append(", '$[*]' COLUMNS(value TEXT PATH '$'))");
+        w.append(asText ? ", '$[*]' COLUMNS(value TEXT PATH '$'))" : ", '$[*]' COLUMNS(value JSON PATH '$'))");
     }
 
     @Override
@@ -436,6 +437,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
      */
     @Override
     public boolean writesComprehensionRangeAsDerivedTable() {
+        return true;
+    }
+
+    /** True: {@code JSON_TABLE(doc->>'$.labels', ...)}, the form the conformance suite expects. */
+    @Override
+    public boolean readsJSONArrayComprehensionRangeAsText() {
         return true;
     }
 

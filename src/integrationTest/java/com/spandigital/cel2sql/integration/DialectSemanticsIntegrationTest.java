@@ -584,4 +584,37 @@ class DialectSemanticsIntegrationTest {
         assertThat(productIds(engine, "size(product.tags) > 1")).containsExactly(1L);
         assertThat(productIds(engine, "size(product.tags) == 0")).containsExactly(3L, 5L);
     }
+
+    // ===== JSON lists (suite v0.6.0 defect classes, forms the suite does not assert) =====
+
+    /** The elements of an array of objects are JSON values, whose fields are read as from a column. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void fieldsOfJsonArrayElements(String engine) throws Exception {
+        for (String column : new String[] {"items", "parts"}) {
+            assertThat(productIds(engine, "product." + column + ".exists(i, i.sku.code == \"A1\")"))
+                .as("%s on %s", column, engine).containsExactly(1L);
+            assertThat(productIds(engine, "product." + column + ".exists(i, has(i.sku))"))
+                .as("%s on %s", column, engine).containsExactly(1L, 2L, 5L);
+            assertThat(productIds(engine, "product." + column + ".all(i, has(i.sku))"))
+                .as("%s on %s", column, engine).containsExactly(1L, 2L, 3L, 5L);
+        }
+    }
+
+    /** A list two keys into a JSON column whose CEL type is dyn, in exists() and exists_one(). */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void comprehensionOverADynJsonList(String engine) throws Exception {
+        assertThat(productIds(engine, "product.metadata.specs.finishes.exists(f, f == \"matte\")")).containsExactly(1L);
+        assertThat(productIds(engine, "product.attributes.specs.finishes.exists(f, f == \"matte\")")).containsExactly(2L);
+        assertThat(productIds(engine, "product.metadata.labels.exists_one(l, l == \"new\")")).containsExactly(1L);
+    }
+
+    /** has() on a path of two keys into a json (not jsonb) column, which has no jsonb_extract_path. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void hasOnANestedPathOfAJsonColumn(String engine) throws Exception {
+        assertThat(productIds(engine, "has(product.attributes.specs.finishes)")).containsExactly(1L, 2L, 5L);
+        assertThat(productIds(engine, "has(product.metadata.specs.finishes)")).containsExactly(1L, 2L, 5L);
+    }
 }

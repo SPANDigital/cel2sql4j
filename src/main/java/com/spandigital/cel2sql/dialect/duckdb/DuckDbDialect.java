@@ -262,7 +262,17 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONArrayComprehensionSource(StringBuilder w, SqlWriter writeArray, boolean isJSONB,
                                                   String iterVar) throws ConversionException {
-        writeJSONArrayElements(w, isJSONB, true, writeArray);
+        writeJSONArrayComprehensionSource(w, writeArray, isJSONB, true, iterVar);
+    }
+
+    /**
+     * {@code UNNEST(CAST(x AS VARCHAR[])) AS _t(iterVar)} for elements as text, and
+     * {@code UNNEST(CAST(x AS JSON[])) AS _t(iterVar)} for elements as JSON values.
+     */
+    @Override
+    public void writeJSONArrayComprehensionSource(StringBuilder w, SqlWriter writeArray, boolean isJSONB,
+                                                  boolean asText, String iterVar) throws ConversionException {
+        writeJSONArrayElements(w, isJSONB, asText, writeArray);
         w.append(" AS _t(").append(iterVar).append(')');
     }
 

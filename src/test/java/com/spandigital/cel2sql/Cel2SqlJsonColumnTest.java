@@ -54,7 +54,9 @@ class Cel2SqlJsonColumnTest {
         new FieldSchema("metadata", "jsonb", false, 0, null, true, true, null),
         new FieldSchema("attributes", "json", false, 0, null, true, false, null),
         new FieldSchema("tags", "jsonb", true, 1, null, true, true, "text"),
-        new FieldSchema("labels", "json", true, 1, null, true, false, "text"))));
+        new FieldSchema("labels", "json", true, 1, null, true, false, "text"),
+        new FieldSchema("items", "jsonb", true, 1, null, true, true, "jsonb"),
+        new FieldSchema("parts", "json", true, 1, null, true, false, "json"))));
 
     private static CelCompiler productCompiler() {
         Map<String, CelType> fields = new LinkedHashMap<>();
@@ -63,6 +65,8 @@ class Cel2SqlJsonColumnTest {
         fields.put("attributes", SimpleType.DYN);
         fields.put("tags", ListType.create(SimpleType.STRING));
         fields.put("labels", ListType.create(SimpleType.STRING));
+        fields.put("items", ListType.create(SimpleType.DYN));
+        fields.put("parts", ListType.create(SimpleType.DYN));
         StructType product = StructType.create("product", ImmutableSet.copyOf(fields.keySet()),
             f -> Optional.ofNullable(fields.get(f)));
         return CelCompilerFactory.standardCelCompilerBuilder()
@@ -229,5 +233,47 @@ class Cel2SqlJsonColumnTest {
     void jsonAccessInConcatenation(String cel, Dialect dialect, String expected) throws Exception {
         assertThat(Cel2Sql.convert(CelHelper.compile(countsCompiler(), cel),
             ConvertOptions.defaults().withDialect(dialect).withJsonVariables("counts", "page"))).isEqualTo(expected);
+    }
+
+    // Lists held in JSON (conformance SPEC.md, "JSON lists"). has() on a two-key path under the
+    // element, and exists() over a dyn list one key into a column, are in the suite
+    // (json/json_array_objects_has_nested*, json/json_dyn_list_exists*). These are the other
+    // forms of the same two defects: a field of the element compared, has() of one key under it,
+    // all(), a nested dyn list, and has() on a path into a json (not jsonb) column.
+
+    static Stream<Arguments> jsonLists() {
+        String field = "product.items.exists(i, i.sku.code == \"A1\")";
+        String hasOne = "product.items.exists(i, has(i.sku))";
+        String hasOneJson = "product.parts.exists(p, has(p.sku))";
+        String allNested = "product.parts.all(p, has(p.sku.code))";
+        String shadowed = "product.items.exists(i, has(i.sku) && [\"a\"].exists(i, i == \"a\"))";
+        String dynNested = "product.attributes.specs.finishes.exists(f, f == \"matte\")";
+        String dynOne = "product.metadata.labels.exists_one(l, l == \"new\")";
+        String hasJsonColumn = "has(product.attributes.specs.color)";
+        return Stream.of(
+            Arguments.of(field, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i->'sku'->>'code' = 'A1')"),
+            Arguments.of(field, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.items, '$[*]' COLUMNS(value JSON PATH '$')) AS i WHERE i.value->>'$.sku.code' = 'A1') > 0"),
+            Arguments.of(field, SQLITE, "EXISTS (SELECT 1 FROM json_each(product.items) AS i WHERE json_extract(json_extract(i.value, '$.sku'), '$.code') = 'A1')"),
+            Arguments.of(field, DUCKDB, "EXISTS (SELECT 1 FROM UNNEST(CAST(product.items AS JSON[])) AS _t(i) WHERE (i->'sku'->>'code') = 'A1')"),
+            Arguments.of(hasOne, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i ? 'sku')"),
+            Arguments.of(hasOneJson, PG, "EXISTS (SELECT 1 FROM json_array_elements(product.parts) AS p WHERE p->'sku' IS NOT NULL)"),
+            Arguments.of(hasOne, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.items, '$[*]' COLUMNS(value JSON PATH '$')) AS i WHERE JSON_CONTAINS_PATH(i.value, 'one', '$.sku')) > 0"),
+            Arguments.of(allNested, PG, "NOT EXISTS (SELECT 1 FROM json_array_elements(product.parts) AS p WHERE NOT (p->'sku'->'code' IS NOT NULL))"),
+            Arguments.of(allNested, DUCKDB, "NOT EXISTS (SELECT 1 FROM UNNEST(CAST(product.parts AS JSON[])) AS _t(p) WHERE NOT (json_exists(p, '$.sku.code')))"),
+            Arguments.of(shadowed, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i ? 'sku' AND EXISTS (SELECT 1 FROM UNNEST(ARRAY['a']) AS i WHERE i = 'a'))"),
+            Arguments.of(dynNested, PG, "EXISTS (SELECT 1 FROM json_array_elements_text(product.attributes->'specs'->'finishes') AS f WHERE f = 'matte')"),
+            Arguments.of(dynNested, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.attributes->>'$.specs.finishes', '$[*]' COLUMNS(value TEXT PATH '$')) AS f WHERE f.value = 'matte') > 0"),
+            Arguments.of(dynNested, DUCKDB, "EXISTS (SELECT 1 FROM UNNEST(CAST((product.attributes->'specs'->'finishes') AS VARCHAR[])) AS _t(f) WHERE f = 'matte')"),
+            Arguments.of(dynNested, BQ, "EXISTS (SELECT 1 FROM UNNEST(JSON_VALUE_ARRAY(JSON_QUERY(JSON_QUERY(product.attributes, '$.specs'), '$.finishes'))) AS f WHERE f = 'matte')"),
+            Arguments.of(dynNested, SPARK, "EXISTS (SELECT 1 FROM EXPLODE(from_json(get_json_object(get_json_object(product.attributes, '$.specs'), '$.finishes'), 'ARRAY<STRING>')) AS f WHERE f = 'matte')"),
+            Arguments.of(dynOne, PG, "(SELECT COUNT(*) FROM jsonb_array_elements_text(product.metadata->'labels') AS l WHERE l = 'new') = 1"),
+            Arguments.of(hasJsonColumn, PG, "product.attributes->'specs'->'color' IS NOT NULL"),
+            Arguments.of("has(product.metadata.specs.color)", PG, "jsonb_extract_path(product.metadata, 'specs', 'color') IS NOT NULL"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("jsonLists")
+    void jsonLists(String cel, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).isEqualTo(expected);
     }
 }

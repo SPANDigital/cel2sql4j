@@ -359,6 +359,21 @@ public interface Dialect {
     /** Writes a JSON path extraction function. */
     void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException;
 
+    /**
+     * Writes the presence test of a path of two or more keys in a JSON value, {@code has(x.a.b)},
+     * knowing whether the value is {@code jsonb}. The default ignores {@code isJSONB} and calls
+     * {@link #writeJSONExtractPath(StringBuilder, List, SqlWriter)}. PostgreSQL overrides it:
+     * {@code json} has no {@code jsonb_extract_path}, so there it is a chain of {@code ->},
+     * {@code x->'a'->'b' IS NOT NULL}.
+     *
+     * @param isJSONB whether the value is {@code jsonb} rather than {@code json}, where the
+     *                dialect tells them apart
+     */
+    default void writeJSONExtractPath(StringBuilder w, boolean isJSONB, List<String> pathSegments,
+                                      SqlWriter writeRoot) throws ConversionException {
+        writeJSONExtractPath(w, pathSegments, writeRoot);
+    }
+
     /** Writes a JSON array membership test for the IN operator. */
     void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException;
 
@@ -535,6 +550,39 @@ public interface Dialect {
                                                    String iterVar) throws ConversionException {
         writeJSONArrayElements(w, isJSONB, true, writeArray);
         w.append(" AS ").append(iterVar);
+    }
+
+    /**
+     * Writes the source of a comprehension over an array held in JSON, as
+     * {@link #writeJSONArrayComprehensionSource(StringBuilder, SqlWriter, boolean, String)} does
+     * when {@code asText} is true. When it is false each element is a JSON value, as for an
+     * array of objects whose fields the comprehension reads ({@code items.exists(i, has(i.sku))}):
+     * the default is {@link #writeJSONArrayElements} without {@code asText} followed by
+     * {@code AS iterVar}, {@code jsonb_array_elements(x) AS iterVar} on PostgreSQL.
+     *
+     * @param isJSONB whether the value is {@code jsonb} rather than {@code json}, where the
+     *                dialect tells them apart
+     * @param asText  whether each element is given as text rather than as JSON
+     */
+    default void writeJSONArrayComprehensionSource(StringBuilder w, SqlWriter writeArray, boolean isJSONB,
+                                                   boolean asText, String iterVar) throws ConversionException {
+        if (asText) {
+            writeJSONArrayComprehensionSource(w, writeArray, isJSONB, iterVar);
+            return;
+        }
+        writeJSONArrayElements(w, isJSONB, false, writeArray);
+        w.append(" AS ").append(iterVar);
+    }
+
+    /**
+     * Whether the array that a comprehension over a list held in JSON ranges over is read with
+     * its last step as text ({@code doc->>'$.labels'}) rather than as JSON
+     * ({@code doc->'$.labels'}). The default is false. MySQL answers true: {@code JSON_TABLE}
+     * takes the text of a JSON array as well as the JSON value, and the text is the form the
+     * conformance suite expects there.
+     */
+    default boolean readsJSONArrayComprehensionRangeAsText() {
+        return false;
     }
 
     /**

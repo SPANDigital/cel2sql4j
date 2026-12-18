@@ -19,10 +19,9 @@
 # A reason begins "Text only" when the SQL is valid and, where it can be run,
 # selects the expected rows on every engine version the suite's SPEC.md lists
 # (PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and
-# 2.0.0), checked by running it on each. The real defects that suites v0.4.0
-# and v0.5.0 exposed are fixed, and their entries removed. Entries whose reason
-# begins "Real defect" were exposed by suite v0.6.0 and are not yet fixed; their
-# rows were checked on PostgreSQL 16, MySQL 8.0, SQLite and DuckDB 1.5.5 (JDBC).
+# 2.0.0), checked by running it on each. Every entry is text only: the real
+# defects that suites v0.4.0, v0.5.0 and v0.6.0 exposed are fixed, and their
+# entries removed.
 
 # ----- arrays -----
 
@@ -64,52 +63,6 @@
     COALESCE(ARRAY_LENGTH(string_list), 0) = CAST(JSON_VALUE(string_int_map, '$.one') AS FLOAT64),
     where the suite expects ARRAY_LENGTH(string_list) without the COALESCE. A stored array is
     never NULL, so the two forms give the same value.
-
-- id: json/json_list_exists
-  dialects: [mysql]
-  reason: >-
-    Text only. JSON_TABLE reads the list as JSON, doc->'$.labels', where the suite has the
-    unquoted text, doc->>'$.labels':
-    (SELECT COUNT(*) FROM JSON_TABLE(doc->'$.labels', '$[*]' COLUMNS(value TEXT PATH '$')) AS l WHERE l.value = 'x') > 0.
-    The rows check selects the expected rows on MySQL 8.0 and 8.4.
-
-# Real defects exposed by suite v0.6.0 (see the header: these are not text only).
-
-- id: json/json_array_objects_has_nested
-  dialects: [postgresql, mysql, sqlite, duckdb]
-  reason: >-
-    Real defect. has() on a path under the iteration variable of a comprehension over a JSON
-    array of objects is emitted as a column path, and the elements are taken as text:
-    EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.items) AS i WHERE i.sku.code IS NOT NULL)
-    on PostgreSQL, JSON_TABLE(... COLUMNS(value TEXT PATH '$')) ... WHERE i.value.sku.code IS NOT NULL
-    on MySQL, json_each(...) AS i WHERE i.value.sku.code IS NOT NULL on SQLite, and
-    UNNEST(CAST(product.items AS VARCHAR[])) AS _t(i) WHERE i.sku.code IS NOT NULL on DuckDB. The
-    query fails on every engine (PostgreSQL: missing FROM-clause entry for table "sku"; MySQL and
-    SQLite: syntax error near ".code"; DuckDB: binder error).
-
-- id: json/json_array_objects_has_nested_json_column
-  dialects: [postgresql, mysql, sqlite, duckdb]
-  reason: >-
-    Real defect, as json/json_array_objects_has_nested, over the json column product.parts:
-    json_array_elements_text(product.parts) AS p WHERE p.sku.code IS NOT NULL on PostgreSQL; the
-    query fails on every engine.
-
-- id: json/json_dyn_list_exists
-  dialects: [postgresql, duckdb, bigquery, spark]
-  reason: >-
-    Real defect. A comprehension over a list reached through a JSON column as dyn reads the list as
-    text: EXISTS (SELECT 1 FROM UNNEST(product.metadata->>'labels') AS l WHERE l = 'new') on
-    PostgreSQL (fails: function unnest(text) does not exist) and
-    UNNEST(product.metadata->>'labels') AS _t(l) on DuckDB (fails). BigQuery gets
-    UNNEST(JSON_VALUE(product.metadata, '$.labels')) and Spark EXPLODE(get_json_object(...)), both
-    of which unnest a scalar string, not an array, by their documentation.
-
-- id: json/json_dyn_list_exists_json_column
-  dialects: [postgresql, duckdb, bigquery, spark]
-  reason: >-
-    Real defect, as json/json_dyn_list_exists, over the json column product.attributes:
-    UNNEST(product.attributes->>'labels') on PostgreSQL (fails: function unnest(text) does not exist)
-    and DuckDB (fails); JSON_VALUE on BigQuery and get_json_object without from_json on Spark.
 
 # ----- operators -----
 
