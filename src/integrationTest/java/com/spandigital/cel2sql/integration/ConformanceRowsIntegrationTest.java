@@ -7,13 +7,16 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DynamicNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
+import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.Properties;
 import java.util.stream.Stream;
 
@@ -25,6 +28,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * DuckDB, every case's generated SQL is run against the suite's own fixtures
  * ({@code conformance/fixtures/ddl/<engine>.sql}) and must select the rows the case lists, with
  * inline literals and again with bound parameters.
+ *
+ * <p>OpenSearch is opt-in, as its node is large and slow to start: {@code CEL2SQL4J_OPENSEARCH_URL}
+ * names a running node (its indices for the suite's datasets are replaced), and
+ * {@code CEL2SQL4J_TEST_OPENSEARCH=1} starts the version SPEC.md lists as the suite's CI does (one
+ * node, no security plugin, a 512 MB heap). Its fixtures are {@code fixtures/opensearch}; a query
+ * that the SQL plugin runs on its legacy engine only fails. Without either, its rows checks are
+ * skipped.</p>
  *
  * <p>The text checks of {@code ConformanceTest} are repeated here for these four dialects, so
  * that one case on one dialect is judged as a whole against {@code conformance/gaps.yaml}: this
@@ -46,8 +56,11 @@ class ConformanceRowsIntegrationTest {
         .withUsername("test")
         .withPassword("test");
 
+    private static final String OPENSEARCH_IMAGE = "opensearchproject/opensearch:3.5.0";
+
     private static Suite suite;
     private static ConformanceEngines engines;
+    private static GenericContainer<?> opensearch;
 
     @BeforeAll
     static void setUp() throws Exception {
@@ -64,12 +77,41 @@ class ConformanceRowsIntegrationTest {
         engines.add("mysql", DriverManager.getConnection(mysql.getJdbcUrl(), mysqlProperties));
         engines.add("sqlite", DriverManager.getConnection("jdbc:sqlite::memory:"));
         engines.add("duckdb", DriverManager.getConnection("jdbc:duckdb:"));
+        addOpenSearch();
+    }
+
+    private static void addOpenSearch() throws Exception {
+        String url = System.getenv("CEL2SQL4J_OPENSEARCH_URL");
+        if (url == null || url.isBlank()) {
+            if (!"1".equals(System.getenv("CEL2SQL4J_TEST_OPENSEARCH"))) {
+                engines.openSearchUnavailable(
+                    "set CEL2SQL4J_TEST_OPENSEARCH=1 or CEL2SQL4J_OPENSEARCH_URL to run OpenSearch");
+                return;
+            }
+            opensearch = new GenericContainer<>(OPENSEARCH_IMAGE)
+                .withExposedPorts(9200)
+                .withEnv("discovery.type", "single-node")
+                .withEnv("DISABLE_SECURITY_PLUGIN", "true")
+                .withEnv("DISABLE_INSTALL_DEMO_CONFIG", "true")
+                .withEnv("OPENSEARCH_JAVA_OPTS", "-Xms512m -Xmx512m")
+                .waitingFor(Wait.forHttp("/_cluster/health?wait_for_status=yellow").forPort(9200)
+                    .withStartupTimeout(Duration.ofMinutes(5)));
+            opensearch.start();
+            url = "http://" + opensearch.getHost() + ":" + opensearch.getMappedPort(9200);
+        }
+        engines.addOpenSearch(url);
     }
 
     @AfterAll
     static void tearDown() throws SQLException {
-        if (engines != null) {
-            engines.close();
+        try {
+            if (engines != null) {
+                engines.close();
+            }
+        } finally {
+            if (opensearch != null) {
+                opensearch.stop();
+            }
         }
     }
 
@@ -92,7 +134,8 @@ class ConformanceRowsIntegrationTest {
         System.out.println("conformance engines: PostgreSQL " + engines.scalar("postgresql", "SHOW server_version")
             + "; MySQL " + engines.scalar("mysql", "SELECT VERSION()")
             + "; SQLite " + engines.scalar("sqlite", "SELECT sqlite_version()")
-            + "; DuckDB " + engines.scalar("duckdb", "SELECT version()"));
+            + "; DuckDB " + engines.scalar("duckdb", "SELECT version()")
+            + (engines.openSearchVersion() == null ? "" : "; OpenSearch " + engines.openSearchVersion()));
     }
 
     @Test

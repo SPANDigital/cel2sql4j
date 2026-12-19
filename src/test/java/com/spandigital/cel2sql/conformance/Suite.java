@@ -38,8 +38,12 @@ public final class Suite {
     public static final List<String> DIALECTS =
         List.of("postgresql", "mysql", "sqlite", "duckdb", "bigquery", "spark", "opensearch");
 
-    /** The dialects whose SQL the suite also executes. */
-    public static final List<String> ENGINES = List.of("postgresql", "mysql", "sqlite", "duckdb");
+    /**
+     * The dialects whose SQL the suite also executes. The first four load
+     * {@code fixtures/ddl/<engine>.sql}; OpenSearch loads {@code fixtures/opensearch} and runs
+     * only where a node is available.
+     */
+    public static final List<String> ENGINES = List.of("postgresql", "mysql", "sqlite", "duckdb", "opensearch");
 
     /** One test case. */
     public record Case(
