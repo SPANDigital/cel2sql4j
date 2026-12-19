@@ -111,18 +111,59 @@ class OpenSearchDialectTest {
 
     @Test
     void comprehensionForms() throws Exception {
-        d.writeComprehensionExists(w, () -> {
-            d.writeUnnest(w, writeTo("p.variants"));
-            w.append(" AS v WHERE v.sku = 'A'");
-        });
-        assertThat(w.toString()).isEqualTo("EXISTS (SELECT * FROM p.variants AS v WHERE v.sku = 'A')");
+        assertThat(d.existsAsFieldPredicate()).isTrue();
+        d.writeNestedField(w, writeTo("p.variants.sku"), writeTo("p.variants"));
+        assertThat(w.toString()).isEqualTo("nested(p.variants.sku, p.variants)");
 
+        // PartiQL EXISTS runs on the plugin's legacy engine only: never written.
         w.setLength(0);
+        assertUnsupported(() -> d.writeComprehensionExists(w, writeTo("p.variants AS v WHERE v.sku = 'A'")));
         assertUnsupported(() -> d.writeComprehensionNotExists(w, writeTo("p.variants AS v WHERE NOT (v.qty > 0)")));
+        assertUnsupported(() -> d.writeUnnest(w, writeTo("p.variants")));
+    }
 
+    @Test
+    void booleanComparisons() throws Exception {
+        d.writeBoolComparison(w, writeTo("adult"), true, false);
+        assertThat(w.toString()).isEqualTo("adult = true");
         w.setLength(0);
-        d.writeComprehensionElement(w, "v");
-        assertThat(w.toString()).isEqualTo("v");
+        d.writeBoolComparison(w, writeTo("adult"), false, false);
+        assertThat(w.toString()).isEqualTo("adult = false");
+        w.setLength(0);
+        d.writeBoolComparison(w, writeTo("adult"), true, true);
+        assertThat(w.toString()).isEqualTo("NOT adult = true");
+        w.setLength(0);
+        d.writeBoolComparison(w, writeTo("adult"), false, true);
+        assertThat(w.toString()).isEqualTo("NOT adult = false");
+        assertThat(d.pushesNegationDown()).isTrue();
+    }
+
+    @Test
+    void stringForms() throws Exception {
+        assertThat(d.affixMatchUsesLike()).isFalse();
+        d.writeStartsWith(w, writeTo("name"), writeTo("'a'"), false);
+        assertThat(w.toString()).isEqualTo("LOCATE('a', name) = 1");
+        w.setLength(0);
+        d.writeStartsWith(w, writeTo("name"), writeTo("'a'"), true);
+        assertThat(w.toString()).isEqualTo("LOCATE('a', name) != 1");
+        w.setLength(0);
+        d.writeEndsWith(w, writeTo("name"), writeTo("'z'"), false);
+        assertThat(w.toString()).isEqualTo("LOCATE(REVERSE('z'), REVERSE(name)) = 1");
+        w.setLength(0);
+        d.writeNegatedContains(w, writeTo("name"), writeTo("'li'"));
+        assertThat(w.toString()).isEqualTo("LOCATE('li', name) <= 0");
+        w.setLength(0);
+        d.writeSubstringIntArg(w, writeTo("3"));
+        assertThat(w.toString()).isEqualTo("3");
+        w.setLength(0);
+        d.writeSubstringIntArg(w, writeTo("age - 30"));
+        assertThat(w.toString()).isEqualTo("CAST(age - 30 AS INT)");
+        assertThat(d.castsIndexOfOffsetSum()).isTrue();
+        w.setLength(0);
+        d.writeUnaryMinus(w, writeTo("age"));
+        assertThat(w.toString()).isEqualTo("0 - age");
+        assertThat(d.isCompoundUnaryMinus()).isTrue();
+        assertUnsupported(() -> d.writeStringLength(w, writeTo("name")));
     }
 
     @Test
@@ -130,13 +171,10 @@ class OpenSearchDialectTest {
         d.writeJSONFieldAccess(w, writeTo("p.metadata"), "brand", true);
         assertThat(w.toString()).isEqualTo("p.metadata.brand");
 
-        w.setLength(0);
-        d.writeJSONExistence(w, false, "brand", writeTo("p.metadata"));
-        assertThat(w.toString()).isEqualTo("p.metadata.brand IS NOT NULL");
-
-        w.setLength(0);
-        d.writeJSONExtractPath(w, List.of("specs", "color"), writeTo("p.metadata"));
-        assertThat(w.toString()).isEqualTo("p.metadata.specs.color IS NOT NULL");
+        // A JSON null is not indexed, so has() of a JSON key cannot be told from a missing key.
+        assertThat(d.supportsJSONKeyPresence()).isFalse();
+        assertUnsupported(() -> d.writeJSONExistence(w, false, "brand", writeTo("p.metadata")));
+        assertUnsupported(() -> d.writeJSONExtractPath(w, List.of("specs", "color"), writeTo("p.metadata")));
 
         w.setLength(0);
         assertThatThrownBy(() -> d.writeJSONFieldAccess(w, writeTo("p.metadata"), "bad'name", true))
@@ -179,8 +217,16 @@ class OpenSearchDialectTest {
         assertThatThrownBy(() -> d.convertRegex("(?=x)")).isInstanceOf(ConversionException.class);
         assertThatThrownBy(() -> d.convertRegex("(?s)x")).isInstanceOf(ConversionException.class);
 
+        // REGEXP matches the whole string: the pattern is wrapped to match any part of it.
         d.writeRegexMatch(w, writeTo("name"), "it's", false);
-        assertThat(w.toString()).isEqualTo("(name REGEXP 'it''s') = 1");
+        assertThat(w.toString()).isEqualTo("(name REGEXP '[\\\\s\\\\S]*(?:it''s)[\\\\s\\\\S]*') = 1");
+        w.setLength(0);
+        d.writeNegatedRegexMatch(w, writeTo("name"), "a+", false);
+        assertThat(w.toString()).isEqualTo("(name REGEXP '[\\\\s\\\\S]*(?:a+)[\\\\s\\\\S]*') != 1");
+        w.setLength(0);
+        d.writeRegexMatchExpression(w, writeTo("name"), writeTo("pattern"));
+        assertThat(w.toString())
+            .isEqualTo("(name REGEXP CONCAT('[\\\\s\\\\S]*(?:', pattern, ')[\\\\s\\\\S]*')) = 1");
     }
 
     @Test
@@ -213,15 +259,34 @@ class OpenSearchDialectTest {
         return Stream.of(
             Arguments.of("name == \"Alice\"", "name = 'Alice'"),
             Arguments.of("adult", "adult = true"),
-            Arguments.of("!adult", "NOT adult = true"),
+            Arguments.of("!adult", "adult = false"),
+            Arguments.of("adult != true", "NOT adult = true"),
+            Arguments.of("!(adult == true)", "NOT adult = true"),
+            Arguments.of("!(name == \"a\")", "name != 'a'"),
+            Arguments.of("!(age < 3 || age >= 9)", "age >= 3 AND age < 9"),
+            Arguments.of("active && !(age > 3 && name == \"a\")", "active = true AND (age <= 3 OR name != 'a')"),
+            Arguments.of("!!adult", "adult = true"),
+            Arguments.of("!(name in [\"a\", \"b\"])", "name != 'a' AND name != 'b'"),
+            Arguments.of("!name.startsWith(\"a\")", "LOCATE('a', name) != 1"),
+            Arguments.of("!name.endsWith(\"z\")", "LOCATE(REVERSE('z'), REVERSE(name)) != 1"),
+            Arguments.of("!name.contains(\"li\")", "LOCATE('li', name) <= 0"),
+            Arguments.of("!name.matches(\"a+\")", "(name REGEXP '[\\\\s\\\\S]*(?:a+)[\\\\s\\\\S]*') != 1"),
+            Arguments.of("tags.exists(t, t == \"a\")", "tags = 'a'"),
+            Arguments.of("tags.exists(t, \"a\" < t)", "tags > 'a'"),
+            Arguments.of("!tags.exists(t, t == \"a\")", "NOT tags = 'a'"),
+            Arguments.of("[\"a\", \"b\"].exists(t, name.startsWith(t))", "(LOCATE('a', name) = 1 OR LOCATE('b', name) = 1)"),
+            Arguments.of("-age < 3", "0 - age < 3"),
+            Arguments.of("3 - -age > 1", "3 - (0 - age) > 1"),
             Arguments.of("age > 18 && active", "age > 18 AND active = true"),
             Arguments.of("adult ? 1 : 2", "CASE WHEN adult = true THEN 1 ELSE 2 END"),
-            Arguments.of("adult == true", "adult IS TRUE"),
+            Arguments.of("adult == true", "adult = true"),
+            Arguments.of("adult == false", "adult = false"),
             Arguments.of("name + \"_x\" == \"a_x\"", "CONCAT(name, '_x') = 'a_x'"),
             Arguments.of("name.contains(\"li\")", "LOCATE('li', name) > 0"),
-            // The LIKE escape goes through the string literal, whose backslash is doubled, as in Go.
-            Arguments.of("name.startsWith(\"a%\")", "name LIKE 'a\\\\%%'"),
-            Arguments.of("name.matches(\"^a.*z$\")", "(name REGEXP '^a.*z$') = 1"),
+            // LIKE ignores case: LOCATE, which takes the prefix as it is.
+            Arguments.of("name.startsWith(\"a%\")", "LOCATE('a%', name) = 1"),
+            Arguments.of("name.endsWith(\"z\")", "LOCATE(REVERSE('z'), REVERSE(name)) = 1"),
+            Arguments.of("name.matches(\"^a.*z$\")", "(name REGEXP '[\\\\s\\\\S]*(?:^a.*z$)[\\\\s\\\\S]*') = 1"),
             Arguments.of("name in [\"a\", \"b\"]", "name IN ('a', 'b')"),
             Arguments.of("age % 2 == 0", "MOD(age, 2) = 0"),
             Arguments.of("created_at.getDayOfWeek() == 1", "DAYOFWEEK(created_at) - 1 = 1"),
@@ -250,6 +315,16 @@ class OpenSearchDialectTest {
         "tags.filter(t, t == \"a\").size() > 0",
         "tags.map(t, t + \"x\").size() > 0",
         "tags.all(t, t == \"a\")",
+        "tags.exists(t, t != \"a\")",
+        "tags.exists(t, t == name)",
+        "tags.exists(t, t.startsWith(\"a\"))",
+        "tags.exists(t, t > \"a\" && t < \"c\")",
+        "tags.exists(t, tags.exists(u, t == u))",
+        "!tags.all(t, t == \"a\")",
+        "!has(page.title)",
+        "has(page.title)",
+        "size(name) > 3",
+        "!(adult ? active : adult)",
         "\"a\" in tags",
         "size(tags) > 0",
         "tags[0] == \"a\"",
@@ -258,6 +333,24 @@ class OpenSearchDialectTest {
     void unsupportedConversions(String cel) {
         assertThatThrownBy(() -> Cel2Sql.convert(CelHelper.compile(cel), opts -> opts.withDialect(d)))
             .isInstanceOf(ConversionException.class);
+    }
+
+    /** SUBSTRING takes INTEGER positions; a CEL int is a LONG, so a bound that is not a literal is cast. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "name.substring(age - 30) == 'x'       | SUBSTRING(name, CAST(age - 30 AS INT) + 1) = 'x'",
+        "name.substring(1, age) == 'x'         | SUBSTRING(name, 2, CAST(age AS INT) - 1) = 'x'",
+        "name.substring(age, 3) == 'x'         | SUBSTRING(name, CAST(age AS INT) + 1, 3 - CAST(age AS INT)) = 'x'",
+        "name.charAt(age) == 'x'               | SUBSTRING(name, CAST(age AS INT) + 1, 1) = 'x'",
+        "name.substring(1, 3) == 'x'           | SUBSTRING(name, 2, 2) = 'x'",
+    })
+    void substringBoundsAreIntegers(String cel, String want) throws Exception {
+        CelCompiler compiler = CelCompilerFactory.standardCelCompilerBuilder()
+            .addLibraries(CelExtensions.strings())
+            .addVar("name", SimpleType.STRING)
+            .addVar("age", SimpleType.INT)
+            .build();
+        assertThat(Cel2Sql.convert(CelHelper.compile(compiler, cel), opts -> opts.withDialect(d))).isEqualTo(want);
     }
 
     @Test

@@ -219,6 +219,9 @@ class Converter {
     // read as a JSON access, as from a JSON column.
     private final Map<String, Boolean> jsonElementVars = new HashMap<>();
     private int paramCount;
+    // The ids of the operands of AND being written: a disjunction that a negation pushed down to
+    // the leaves gives there is parenthesized (Dialect.pushesNegationDown).
+    private final Set<Long> andOperands = new java.util.HashSet<>();
     // The expression that is a whole expression on its own: the condition, or the content of
     // a pair of parentheses that visitMaybeNested wrote. Nothing precedes its first token in
     // the same expression, which decides whether a JSON access may be left bare (see
@@ -465,6 +468,11 @@ class Converter {
      */
     private boolean isMapType(CelType type) {
         return type != null && type.kind() == CelKind.MAP;
+    }
+
+    /** Whether a type is a map or {@code dyn}: the operand of a {@code has()} of a JSON or map key. */
+    private boolean isMapOrDyn(CelType type) {
+        return type != null && (type.kind() == CelKind.MAP || type.kind() == CelKind.DYN);
     }
 
     /**
@@ -723,6 +731,11 @@ class Converter {
         CelExpr operand = sel.operand();
         String field = sel.field();
 
+        if (!dialect.supportsJSONKeyPresence() && isMapOrDyn(getType(operand))) {
+            throw unsupportedFeature("has() on a field of a JSON or map value is not supported by the "
+                    + dialect.name() + " dialect");
+        }
+
         // A path under the element of a comprehension whose elements are JSON values is tested
         // as on a JSON column, with the element in place of the column.
         String rootName = getRootIdentName(operand);
@@ -886,6 +899,11 @@ class Converter {
         }
 
         if (LOGICAL_AND.equals(fun) || LOGICAL_OR.equals(fun)) {
+            if (LOGICAL_AND.equals(fun)) {
+                // A disjunction that a negation pushed down gives here is parenthesized.
+                andOperands.add(lhs.id());
+                andOperands.add(rhs.id());
+            }
             visitPredicateOperand(expr, lhs);
             str.append(' ').append(sqlOp).append(' ');
             visitPredicateOperand(expr, rhs);
@@ -927,23 +945,13 @@ class Converter {
 
         // Handle boolean comparisons: IS TRUE / IS NOT TRUE / IS FALSE / IS NOT FALSE
         if (isBoolLiteral(rhs)) {
-            boolean val = rhs.constant().booleanValue();
-            visitComparisonOperand(expr, lhs, true);
-            if (isEquals) {
-                str.append(val ? " IS TRUE" : " IS FALSE");
-            } else {
-                str.append(val ? " IS NOT TRUE" : " IS NOT FALSE");
-            }
+            dialect.writeBoolComparison(str, () -> visitComparisonOperand(expr, lhs, true),
+                    rhs.constant().booleanValue(), !isEquals);
             return;
         }
         if (isBoolLiteral(lhs)) {
-            boolean val = lhs.constant().booleanValue();
-            visitComparisonOperand(expr, rhs, true);
-            if (isEquals) {
-                str.append(val ? " IS TRUE" : " IS FALSE");
-            } else {
-                str.append(val ? " IS NOT TRUE" : " IS NOT FALSE");
-            }
+            dialect.writeBoolComparison(str, () -> visitComparisonOperand(expr, rhs, true),
+                    lhs.constant().booleanValue(), !isEquals);
             return;
         }
 
@@ -1120,18 +1128,189 @@ class Converter {
     private void visitCallUnary(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
         CelExpr arg = call.args().get(0);
+        if (dialect.pushesNegationDown()) {
+            visitNegated(arg, andOperands.contains(expr.id()));
+            return;
+        }
         str.append("NOT ");
         visitPredicateOperand(expr, arg);
     }
 
     /**
-     * Converts CEL negation {@code -x} to SQL {@code -x}.
+     * Converts CEL negation {@code -x} to SQL by {@link Dialect#writeUnaryMinus}: {@code -x}, or
+     * {@code 0 - x} on OpenSearch. A negative number literal is a constant, never a negation.
      */
     private void visitCallNegate(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
         CelExpr arg = call.args().get(0);
-        str.append('-');
-        visitMaybeNested(expr, arg);
+        dialect.writeUnaryMinus(str, () -> visitMaybeNested(expr, arg));
+    }
+
+    // ========================================================================
+    // Negation pushed down to the leaves (Dialect.pushesNegationDown)
+    // ========================================================================
+
+    /** The operator of the negation of each comparison. */
+    private static final Map<String, String> INVERSE_COMPARISONS = Map.of(
+            EQUALS, NOT_EQUALS, NOT_EQUALS, EQUALS,
+            LESS, GREATER_EQUALS, GREATER_EQUALS, LESS,
+            GREATER, LESS_EQUALS, LESS_EQUALS, GREATER);
+
+    /** The operator of each comparison with its operands swapped. */
+    private static final Map<String, String> MIRRORED_COMPARISONS = Map.of(
+            EQUALS, EQUALS, LESS, GREATER, GREATER, LESS, LESS_EQUALS, GREATER_EQUALS,
+            GREATER_EQUALS, LESS_EQUALS);
+
+    private static ConversionException unsupportedFeature(String details) {
+        return ConversionException.of("Unsupported dialect feature", details);
+    }
+
+    /**
+     * Writes the negation of the predicate {@code expr} where the dialect
+     * {@link Dialect#pushesNegationDown}: De Morgan's laws for {@code AND} and {@code OR}, the
+     * inverse operator for a comparison, and the negated form of the other leaves it knows
+     * (cel2sql-conformance SPEC.md, "OpenSearch", "Negation"). {@code inAnd} is true when the
+     * result is an operand of {@code AND}, where a disjunction is put in parentheses. Anything
+     * else fails with "Unsupported dialect feature".
+     */
+    private void visitNegated(CelExpr expr, boolean inAnd) throws ConversionException {
+        depth++;
+        try {
+            if (depth > maxDepth) {
+                throw new ConversionException(ErrorMessages.CONVERSION_FAILED,
+                        "maximum recursion depth " + maxDepth + " exceeded");
+            }
+            writeNegated(expr, inAnd);
+        } finally {
+            depth--;
+        }
+    }
+
+    private void writeNegated(CelExpr expr, boolean inAnd) throws ConversionException {
+        if (isBooleanField(expr)) {
+            dialect.writeBoolComparison(str, () -> visit(expr), false, false);
+            return;
+        }
+        if (expr.getKind() == Kind.COMPREHENSION) {
+            visitComprehension(expr, true);
+            return;
+        }
+        if (expr.getKind() == Kind.CALL) {
+            CelCall call = expr.call();
+            String fun = call.function();
+            switch (fun) {
+                case NOT_STRICTLY_FALSE -> {
+                    writeNegated(call.args().get(0), inAnd);
+                    return;
+                }
+                case LOGICAL_NOT -> {
+                    // NOT NOT a is a.
+                    CelExpr operand = call.args().get(0);
+                    boolean parens = inAnd && operand.getKind() == Kind.CALL
+                            && LOGICAL_OR.equals(operand.call().function());
+                    if (parens) {
+                        str.append('(');
+                    }
+                    visitPredicate(operand);
+                    if (parens) {
+                        str.append(')');
+                    }
+                    return;
+                }
+                case LOGICAL_AND -> {
+                    // NOT (a AND b) is NOT a OR NOT b.
+                    if (inAnd) {
+                        str.append('(');
+                    }
+                    visitNegated(call.args().get(0), false);
+                    str.append(" OR ");
+                    visitNegated(call.args().get(1), false);
+                    if (inAnd) {
+                        str.append(')');
+                    }
+                    return;
+                }
+                case LOGICAL_OR -> {
+                    // NOT (a OR b) is NOT a AND NOT b.
+                    visitNegated(call.args().get(0), true);
+                    str.append(" AND ");
+                    visitNegated(call.args().get(1), true);
+                    return;
+                }
+                case EQUALS, NOT_EQUALS, LESS, LESS_EQUALS, GREATER, GREATER_EQUALS -> {
+                    // The comparison with the inverse operator; the same node otherwise, so its
+                    // operands keep their types.
+                    CelExpr inverse = CelExpr.ofCall(expr.id(), call.target(), INVERSE_COMPARISONS.get(fun), call.args());
+                    CelExpr outer = wholeExpr;
+                    if (wholeExpr == expr) {
+                        wholeExpr = inverse;
+                    }
+                    try {
+                        visit(inverse);
+                    } finally {
+                        wholeExpr = outer;
+                    }
+                    return;
+                }
+                case IN, OLD_IN -> {
+                    writeNegatedIn(expr);
+                    return;
+                }
+                case CONTAINS -> {
+                    callContains(expr, true);
+                    return;
+                }
+                case STARTS_WITH -> {
+                    callStartsWith(expr, true);
+                    return;
+                }
+                case ENDS_WITH -> {
+                    callEndsWith(expr, true);
+                    return;
+                }
+                case MATCHES -> {
+                    callMatches(expr, true);
+                    return;
+                }
+                default -> { }
+            }
+        }
+        throw unsupportedFeature("the " + dialect.name() + " dialect pushes NOT down to the leaves of its "
+                + "operand and has no negated form of this one");
+    }
+
+    /**
+     * Writes {@code !(x in [a, b])} as {@code x != a AND x != b}: a negated membership test
+     * against a non-empty list literal of numbers or strings only.
+     */
+    private void writeNegatedIn(CelExpr in) throws ConversionException {
+        CelExpr elem = in.call().args().get(0);
+        CelExpr collection = in.call().args().get(1);
+        if (collection.getKind() != Kind.LIST || collection.list().elements().isEmpty()
+                || !collection.list().elements().stream().allMatch(this::isNumberOrStringLiteral)) {
+            throw unsupportedFeature("a negated membership test needs a non-empty list literal of numbers "
+                    + "or strings on the " + dialect.name() + " dialect");
+        }
+        List<CelExpr> elements = collection.list().elements();
+        for (int i = 0; i < elements.size(); i++) {
+            if (i > 0) {
+                str.append(" AND ");
+            }
+            visitInElement(in, elem);
+            str.append(" != ");
+            visit(elements.get(i));
+        }
+    }
+
+    /** Whether {@code expr} is a string, int, uint or double literal. */
+    private boolean isNumberOrStringLiteral(CelExpr expr) {
+        if (expr.getKind() != Kind.CONSTANT) {
+            return false;
+        }
+        return switch (expr.constant().getKind()) {
+            case STRING_VALUE, INT64_VALUE, UINT64_VALUE, DOUBLE_VALUE -> true;
+            default -> false;
+        };
     }
 
     // ========================================================================
@@ -1267,6 +1446,9 @@ class Converter {
 
         // Map: check key existence via ? operator or similar
         if (isMapType(collectionType)) {
+            if (!dialect.supportsJSONKeyPresence()) {
+                throw unsupportedFeature("a key of a map is not supported by the " + dialect.name() + " dialect");
+            }
             // For maps, "key in map" becomes: map ? 'key'
             if (shouldUseJSONPath(collection) || isJSONObjectFieldAccess(collection)) {
                 dialect.writeJSONExistence(str, true, getStringValue(elem), () -> visit(collection));
@@ -1381,24 +1563,69 @@ class Converter {
      * Converts str.contains(substr) to POSITION(substr IN str) > 0.
      */
     private void callContains(CelExpr expr) throws ConversionException {
+        callContains(expr, false);
+    }
+
+    /** {@code negated} (only where the dialect pushes negation down) writes its negation. */
+    private void callContains(CelExpr expr, boolean negated) throws ConversionException {
         CelCall call = expr.call();
         CelExpr target = call.target().orElseThrow(() ->
                 new ConversionException(ErrorMessages.INVALID_ARGUMENTS, "contains() requires a target"));
         CelExpr needle = call.args().get(0);
 
+        if (negated) {
+            dialect.writeNegatedContains(str, () -> visit(target), () -> visit(needle));
+            return;
+        }
         dialect.writeContains(str,
                 () -> visit(target),
                 () -> visit(needle));
     }
 
     /**
+     * Writes {@code startsWith()} ({@code prefix}) or {@code endsWith()} with the dialect's own
+     * form where it does not use {@code LIKE} ({@link Dialect#affixMatchUsesLike}). The affix is
+     * taken as it is: a literal is written by {@link Dialect#writeStringLiteral}, inline also in
+     * parameterized mode, as a {@code LIKE} pattern is.
+     */
+    private void writeAffixMatch(CelExpr target, CelExpr affix, boolean prefix, boolean negated)
+            throws ConversionException {
+        SqlWriter writeAffix = isStringLiteral(affix)
+                ? () -> dialect.writeStringLiteral(str, affix.constant().stringValue())
+                : () -> visit(affix);
+        if (prefix) {
+            dialect.writeStartsWith(str, () -> visit(target), writeAffix, negated);
+        } else {
+            dialect.writeEndsWith(str, () -> visit(target), writeAffix, negated);
+        }
+    }
+
+    /** Fails for a negated {@code LIKE} affix match: no dialect that pushes negation down uses one. */
+    private void refuseNegatedLikeAffix(String name) throws ConversionException {
+        throw unsupportedFeature("a negated " + name + "() is not supported by the " + dialect.name()
+                + " dialect, which pushes NOT down but writes it with LIKE");
+    }
+
+    /**
      * Converts str.startsWith(prefix) to str LIKE 'prefix%' ESCAPE.
      */
     private void callStartsWith(CelExpr expr) throws ConversionException {
+        callStartsWith(expr, false);
+    }
+
+    private void callStartsWith(CelExpr expr, boolean negated) throws ConversionException {
         CelCall call = expr.call();
         CelExpr target = call.target().orElseThrow(() ->
                 new ConversionException(ErrorMessages.INVALID_ARGUMENTS, "startsWith() requires a target"));
         CelExpr prefix = call.args().get(0);
+
+        if (!dialect.affixMatchUsesLike()) {
+            writeAffixMatch(target, prefix, true, negated);
+            return;
+        }
+        if (negated) {
+            refuseNegatedLikeAffix("startsWith");
+        }
 
         if (isStringLiteral(prefix)) {
             String pattern = escapeLikePattern(prefix.constant().stringValue());
@@ -1416,10 +1643,22 @@ class Converter {
      * Converts str.endsWith(suffix) to str LIKE '%suffix' ESCAPE.
      */
     private void callEndsWith(CelExpr expr) throws ConversionException {
+        callEndsWith(expr, false);
+    }
+
+    private void callEndsWith(CelExpr expr, boolean negated) throws ConversionException {
         CelCall call = expr.call();
         CelExpr target = call.target().orElseThrow(() ->
                 new ConversionException(ErrorMessages.INVALID_ARGUMENTS, "endsWith() requires a target"));
         CelExpr suffix = call.args().get(0);
+
+        if (!dialect.affixMatchUsesLike()) {
+            writeAffixMatch(target, suffix, false, negated);
+            return;
+        }
+        if (negated) {
+            refuseNegatedLikeAffix("endsWith");
+        }
 
         if (isStringLiteral(suffix)) {
             String pattern = escapeLikePattern(suffix.constant().stringValue());
@@ -1442,6 +1681,11 @@ class Converter {
      * Converts str.matches(regex) to dialect-specific regex match.
      */
     private void callMatches(CelExpr expr) throws ConversionException {
+        callMatches(expr, false);
+    }
+
+    /** {@code negated} (only where the dialect pushes negation down) writes its negation. */
+    private void callMatches(CelExpr expr, boolean negated) throws ConversionException {
         CelCall call = expr.call();
         // CEL defines both the member form name.matches(re) and the function form matches(name, re).
         CelExpr target;
@@ -1466,7 +1710,13 @@ class Converter {
         if (isStringLiteral(pattern)) {
             String re2Pattern = pattern.constant().stringValue();
             RegexResult result = dialect.convertRegex(re2Pattern);
-            dialect.writeRegexMatch(str, () -> visit(target), result.pattern(), result.caseInsensitive());
+            if (negated) {
+                dialect.writeNegatedRegexMatch(str, () -> visit(target), result.pattern(), result.caseInsensitive());
+            } else {
+                dialect.writeRegexMatch(str, () -> visit(target), result.pattern(), result.caseInsensitive());
+            }
+        } else if (negated) {
+            dialect.writeNegatedRegexMatchExpression(str, () -> visit(target), () -> visit(pattern));
         } else {
             // A pattern that is not a literal is passed to the engine unchanged.
             dialect.writeRegexMatchExpression(str, () -> visit(target), () -> visit(pattern));
@@ -1635,7 +1885,11 @@ class Converter {
             str.append(" > 0 THEN ");
             position.write();
             str.append(" + ");
-            visit(offset);
+            if (!literalOffset && dialect.castsIndexOfOffsetSum()) {
+                dialect.writeSubstringIntArg(str, () -> visit(offset));
+            } else {
+                visit(offset);
+            }
             str.append(" - 1 ELSE -1 END");
         }
     }
@@ -2296,10 +2550,30 @@ class Converter {
      * dispatches to the appropriate handler.
      */
     private void visitComprehension(CelExpr expr) throws ConversionException {
+        visitComprehension(expr, false);
+    }
+
+    /**
+     * Visits a comprehension; {@code negated} (only where the dialect pushes negation down)
+     * writes the negation of an {@code exists()} that the dialect writes as a field predicate.
+     */
+    private void visitComprehension(CelExpr expr, boolean negated) throws ConversionException {
         enterComprehension();
         try {
             CelComprehension comp = expr.comprehension();
             ComprehensionKind kind = identifyComprehension(comp);
+
+            if (dialect.existsAsFieldPredicate()) {
+                if (kind != ComprehensionKind.EXISTS) {
+                    throw unsupportedComprehension(kind.name().toLowerCase(java.util.Locale.ROOT)
+                            + "() has no form without a subquery");
+                }
+                writeExistsAsFieldPredicate(comp, negated);
+                return;
+            }
+            if (negated) {
+                throw unsupportedComprehension("a negated comprehension");
+            }
 
             withElementMode(comp, () -> {
                 if (!dialect.supportsSubqueryExpressions()
@@ -2323,6 +2597,274 @@ class Converter {
         } finally {
             comprehensionDepth--;
         }
+    }
+
+    // ========================================================================
+    // exists() without a subquery (Dialect.existsAsFieldPredicate)
+    // ========================================================================
+
+    private ConversionException unsupportedComprehension(String what) {
+        return unsupportedFeature(what + " is not supported by the " + dialect.name() + " dialect");
+    }
+
+    /** What the elements of a list are, for {@link #writeExistsAsFieldPredicate}. */
+    private enum ElementKind { SCALAR, OBJECT, UNKNOWN }
+
+    /**
+     * One comparison of the element of a comprehension, or of a field path of it ({@code keys}),
+     * with a constant; {@code function} is the operator with the element on the left.
+     */
+    private record ElementComparison(String function, List<String> keys, CelExpr constant) {}
+
+    /**
+     * Writes {@code exists()} as a predicate on the list itself (cel2sql-conformance SPEC.md,
+     * "OpenSearch", "Comprehensions"):
+     * <ul>
+     *   <li>over a list literal, the {@code OR} of the predicate with each element in place of
+     *       the variable, in parentheses;</li>
+     *   <li>over a list of scalars (a field), one comparison of the element with a constant: that
+     *       comparison on the field, the field on the left; {@code NOT} before it when
+     *       {@code negated};</li>
+     *   <li>over a list of objects (a field), one comparison of a field of the element with a
+     *       constant: that comparison on {@link Dialect#writeNestedField}.</li>
+     * </ul>
+     * A list held in JSON compared with a number is a JSON number ({@link Dialect#writeJSONNumber}).
+     * Anything else fails with "Unsupported dialect feature".
+     */
+    private void writeExistsAsFieldPredicate(CelComprehension comp, boolean negated) throws ConversionException {
+        CelExpr range = comp.iterRange();
+        String iterVar = comp.iterVar();
+        CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
+        if (containsComprehension(predicate)) {
+            throw unsupportedComprehension("a comprehension inside another");
+        }
+        if (range.getKind() == Kind.LIST) {
+            if (negated) {
+                throw unsupportedComprehension("a negated exists() over a list literal");
+            }
+            List<CelExpr> elements = range.list().elements();
+            if (elements.isEmpty()) {
+                throw unsupportedComprehension("exists() over an empty list");
+            }
+            str.append('(');
+            for (int i = 0; i < elements.size(); i++) {
+                if (i > 0) {
+                    str.append(" OR ");
+                }
+                visitPredicate(substituteIdent(predicate, iterVar, elements.get(i)));
+            }
+            str.append(')');
+            return;
+        }
+        ElementComparison comparison = elementComparison(iterVar, predicate);
+        if (comparison == null || !isFieldPath(range)) {
+            throw unsupportedComprehension("exists() other than one comparison of the element, or of a field of "
+                    + "it, with a constant over a field");
+        }
+        ElementKind kind = elementKind(range);
+        SqlWriter writeField;
+        if (comparison.keys().isEmpty()) {
+            if (kind == ElementKind.OBJECT) {
+                throw unsupportedComprehension("exists() comparing an object element as a whole");
+            }
+            writeField = () -> visit(range);
+            if (negated) {
+                str.append("NOT ");
+            }
+        } else {
+            if (kind == ElementKind.SCALAR) {
+                throw unsupportedComprehension("exists() reading a field of a scalar element");
+            }
+            if (negated) {
+                // The must_not of NOT selects a document with an element that lacks the field.
+                throw unsupportedComprehension("a negated exists() over a list of objects");
+            }
+            for (String key : comparison.keys()) {
+                dialect.validateFieldName(key);
+            }
+            SqlWriter writePath = () -> {
+                visit(range);
+                for (String key : comparison.keys()) {
+                    str.append('.').append(key);
+                }
+            };
+            writeField = () -> dialect.writeNestedField(str, writePath, () -> visit(range));
+        }
+        CelExpr constant = comparison.constant();
+        boolean number = constant.constant().getKind() != CelConstant.Kind.STRING_VALUE;
+        if (number && isJSONArrayRange(range)) {
+            dialect.writeJSONNumber(str, writeField);
+        } else {
+            writeField.write();
+        }
+        str.append(' ').append(REVERSE_BINARY_OP_MAP.get(comparison.function())).append(' ');
+        visit(constant);
+    }
+
+    /**
+     * For a predicate that is one comparison ({@code == < <= > >=}) of the element
+     * {@code iterVar}, or of a field path of it, with a string or number literal: the operator
+     * with the element on the left ({@code 5 < x} is {@code x > 5}), the keys and the literal.
+     * Null for anything else.
+     */
+    private ElementComparison elementComparison(String iterVar, CelExpr predicate) {
+        if (predicate.getKind() != Kind.CALL || predicate.call().args().size() != 2) {
+            return null;
+        }
+        String fun = predicate.call().function();
+        if (!MIRRORED_COMPARISONS.containsKey(fun)) {
+            return null;
+        }
+        CelExpr lhs = predicate.call().args().get(0);
+        CelExpr rhs = predicate.call().args().get(1);
+        List<String> keys = elementKeys(lhs, iterVar);
+        if (keys != null && isNumberOrStringLiteral(rhs)) {
+            return new ElementComparison(fun, keys, rhs);
+        }
+        keys = elementKeys(rhs, iterVar);
+        if (keys != null && isNumberOrStringLiteral(lhs)) {
+            return new ElementComparison(MIRRORED_COMPARISONS.get(fun), keys, lhs);
+        }
+        return null;
+    }
+
+    /** No keys for the variable {@code iterVar} itself, its field names for {@code iterVar.a.b}, else null. */
+    private static List<String> elementKeys(CelExpr expr, String iterVar) {
+        List<String> keys = new ArrayList<>();
+        CelExpr cur = expr;
+        while (cur.getKind() == Kind.SELECT && !cur.select().testOnly()) {
+            keys.add(0, cur.select().field());
+            cur = cur.select().operand();
+        }
+        return cur.getKind() == Kind.IDENT && cur.ident().name().equals(iterVar) ? keys : null;
+    }
+
+    /** Whether {@code expr} is an identifier, or a chain of field selections on one: a field. */
+    private boolean isFieldPath(CelExpr expr) {
+        CelExpr cur = expr;
+        while (cur.getKind() == Kind.SELECT && !cur.select().testOnly()) {
+            cur = cur.select().operand();
+        }
+        return cur.getKind() == Kind.IDENT && !iterVars.contains(cur.ident().name());
+    }
+
+    /**
+     * What the elements of the list {@code range} are: from its CEL element type (a struct or a
+     * map is an object, a primitive a scalar), then for a column from its schema
+     * ({@code elementType} json, jsonb or nested, or a nested schema, is an object; another
+     * {@code elementType} a scalar), and {@link ElementKind#UNKNOWN} where nothing says, as for a
+     * list in JSON, typed {@code dyn}. A map is no list: its {@code exists()} ranges over keys.
+     */
+    private ElementKind elementKind(CelExpr range) throws ConversionException {
+        CelType type = getType(range);
+        if (type != null && type.kind() == CelKind.MAP) {
+            throw unsupportedComprehension("exists() over the keys of a map");
+        }
+        if (type instanceof ListType listType) {
+            switch (listType.elemType().kind()) {
+                case STRUCT, MAP -> {
+                    return ElementKind.OBJECT;
+                }
+                case BOOL, INT, UINT, DOUBLE, STRING, BYTES, TIMESTAMP, DURATION -> {
+                    return ElementKind.SCALAR;
+                }
+                default -> { }
+            }
+        }
+        if (!shouldUseJSONPath(range)) {
+            TableAndField tf = getTableAndFieldFromSelectChain(range);
+            boolean column = range.getKind() == Kind.IDENT
+                    || (range.getKind() == Kind.SELECT && range.select().operand().getKind() == Kind.IDENT);
+            FieldSchema fieldSchema = column && tf != null ? findFieldSchema(tf.table, tf.field) : null;
+            if (fieldSchema != null && fieldSchema.repeated()) {
+                String elementType = fieldSchema.elementType().strip().toLowerCase(java.util.Locale.ROOT);
+                if (!fieldSchema.schema().isEmpty() || elementType.equals("json") || elementType.equals("jsonb")
+                        || elementType.equals("nested")) {
+                    return ElementKind.OBJECT;
+                }
+                if (!elementType.isEmpty()) {
+                    return ElementKind.SCALAR;
+                }
+            }
+        }
+        return ElementKind.UNKNOWN;
+    }
+
+    /** Whether {@code expr} holds a comprehension anywhere in it. */
+    private static boolean containsComprehension(CelExpr expr) {
+        return switch (expr.getKind()) {
+            case COMPREHENSION -> true;
+            case SELECT -> containsComprehension(expr.select().operand());
+            case CALL -> (expr.call().target().isPresent() && containsComprehension(expr.call().target().get()))
+                    || expr.call().args().stream().anyMatch(Converter::containsComprehension);
+            case LIST -> expr.list().elements().stream().anyMatch(Converter::containsComprehension);
+            case MAP -> expr.map().entries().stream()
+                    .anyMatch(e -> containsComprehension(e.key()) || containsComprehension(e.value()));
+            case STRUCT -> expr.struct().entries().stream().anyMatch(e -> containsComprehension(e.value()));
+            default -> false;
+        };
+    }
+
+    /**
+     * A copy of {@code expr} with every identifier {@code name} replaced by {@code replacement}.
+     * Each node keeps its id, so its checked type is unchanged. A comprehension is never inside
+     * (see {@link #containsComprehension}); a map or struct literal that uses the name fails.
+     */
+    private static CelExpr substituteIdent(CelExpr expr, String name, CelExpr replacement) throws ConversionException {
+        switch (expr.getKind()) {
+            case IDENT -> {
+                return expr.ident().name().equals(name) ? replacement : expr;
+            }
+            case SELECT -> {
+                CelSelect sel = expr.select();
+                return expr.toBuilder().setSelect(sel.toBuilder()
+                        .setOperand(substituteIdent(sel.operand(), name, replacement)).build()).build();
+            }
+            case CALL -> {
+                CelCall call = expr.call();
+                Optional<CelExpr> target = call.target().isPresent()
+                        ? Optional.of(substituteIdent(call.target().get(), name, replacement))
+                        : Optional.empty();
+                ImmutableList.Builder<CelExpr> args = ImmutableList.builder();
+                for (CelExpr arg : call.args()) {
+                    args.add(substituteIdent(arg, name, replacement));
+                }
+                return CelExpr.ofCall(expr.id(), target, call.function(), args.build());
+            }
+            case LIST -> {
+                CelList.Builder list = expr.list().toBuilder();
+                for (int i = 0; i < expr.list().elements().size(); i++) {
+                    list.setElement(i, substituteIdent(expr.list().elements().get(i), name, replacement));
+                }
+                return expr.toBuilder().setList(list.build()).build();
+            }
+            case CONSTANT -> {
+                return expr;
+            }
+            default -> {
+                if (mentionsIdent(expr, name)) {
+                    throw ConversionException.of("Unsupported dialect feature",
+                            "exists() over a list literal whose predicate uses the element in a " + expr.getKind());
+                }
+                return expr;
+            }
+        }
+    }
+
+    /** Whether the identifier {@code name} appears anywhere in {@code expr}. */
+    private static boolean mentionsIdent(CelExpr expr, String name) {
+        return switch (expr.getKind()) {
+            case IDENT -> expr.ident().name().equals(name);
+            case SELECT -> mentionsIdent(expr.select().operand(), name);
+            case CALL -> (expr.call().target().isPresent() && mentionsIdent(expr.call().target().get(), name))
+                    || expr.call().args().stream().anyMatch(a -> mentionsIdent(a, name));
+            case LIST -> expr.list().elements().stream().anyMatch(e -> mentionsIdent(e, name));
+            case MAP -> expr.map().entries().stream()
+                    .anyMatch(e -> mentionsIdent(e.key(), name) || mentionsIdent(e.value(), name));
+            case STRUCT -> expr.struct().entries().stream().anyMatch(e -> mentionsIdent(e.value(), name));
+            case COMPREHENSION -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -3163,7 +3705,8 @@ class Converter {
      * operator precedence.
      */
     private void visitMaybeNested(CelExpr parent, CelExpr child) throws ConversionException {
-        boolean needsParens = isComplexOperatorWithRespectTo(parent, child) || isCompoundAccessorIn(parent, child);
+        boolean needsParens = isComplexOperatorWithRespectTo(parent, child) || isCompoundAccessorIn(parent, child)
+                || isCompoundUnaryMinusIn(parent, child);
         if (!needsParens) {
             visit(child);
             return;
@@ -3269,6 +3812,23 @@ class Converter {
         boolean baseIsJSONAccess = (base.getKind() == Kind.SELECT && shouldUseJSONPath(base))
                 || (base.getKind() == Kind.CALL && INDEX.equals(base.call().function()));
         return !baseIsJSONAccess;
+    }
+
+    /**
+     * Whether {@code child} is a unary minus whose SQL is more than one term
+     * ({@link Dialect#isCompoundUnaryMinus}, OpenSearch's {@code 0 - x}) and {@code parent} an
+     * arithmetic operator or unary minus, where it must be parenthesized:
+     * {@code a - (0 - x)}, {@code (0 - x) * 2}.
+     */
+    private boolean isCompoundUnaryMinusIn(CelExpr parent, CelExpr child) {
+        if (!dialect.isCompoundUnaryMinus() || child.getKind() != Kind.CALL
+                || !NEGATE.equals(child.call().function()) || parent.getKind() != Kind.CALL) {
+            return false;
+        }
+        return switch (parent.call().function()) {
+            case ADD, SUBTRACT, MULTIPLY, DIVIDE, MODULO, NEGATE -> true;
+            default -> false;
+        };
     }
 
     /**

@@ -164,12 +164,31 @@ for (IndexRecommendation rec : result.recommendations()) {
 ### OpenSearch Index Mappings
 
 OpenSearch is a search engine, not a relational database: its SQL has no arrays, no JSON
-functions and no subqueries as values. Object fields are addressed by dot path and `nested`
-fields are queried with `EXISTS (SELECT * FROM parent.nested AS n WHERE …)`. Bytes literals,
-`split()`/`join()`, list indexing, `size()` of a list, list `+`, `format()`, `all()`,
-`exists_one()`, `map()`, `filter()`, membership in anything but a literal list, and timestamp
-accessors with a time zone throw `ConversionException("Unsupported dialect feature")`. A boolean
-field used as a condition is written `active = true`, since the SQL plugin ignores a bare one.
+functions and no subqueries as values. Object fields are addressed by dot path. The SQL written is
+what the SQL plugin's current engine runs (the rules of the conformance suite's SPEC.md,
+"OpenSearch", checked on OpenSearch 3.5.0):
+
+- A boolean field used as a condition is `active = true`; `x == true` is `x = true`, `x != true`
+  is `NOT x = true` and `!active` is `active = false` (no `IS TRUE`/`IS FALSE`).
+- `NOT` is a `must_not` query that also selects documents whose field is missing, so `!` is pushed
+  down to the leaves: `!(a && b)` is `NOT a OR NOT b`, a comparison takes the inverse operator
+  (`page.title != 'test'`), `!(x in [a, b])` is `x != a AND x != b`. Any other operand of `!`
+  is unsupported.
+- `exists()` is a predicate on the multi-valued field: `tags.exists(t, t == "a")` is
+  `tags = 'a'`, `[17, 45].exists(a, a == age)` is `(17 = age OR 45 = age)`, and over a `nested`
+  field (a list of objects) `p.variants.exists(v, v.sku == "A")` is
+  `nested(p.variants.sku, p.variants) = 'A'`. Only one comparison of the element (or of one field
+  of it) with a constant is translated.
+- `startsWith`/`endsWith` are `LOCATE(p, s) = 1` and `LOCATE(REVERSE(q), REVERSE(s)) = 1`
+  (`LIKE` ignores case); `matches` is `(s REGEXP '[\\s\\S]*(?:p)[\\s\\S]*') = 1`, since `REGEXP`
+  matches the whole string; unary minus of a column is `0 - x`; a `SUBSTRING` bound that is not
+  a literal is `CAST(x AS INT)`.
+
+Bytes literals, `split()`/`join()`, list indexing, `size()` of a list or a string (`LENGTH`
+counts bytes), `lastIndexOf()`, list `+`, `format()`, `all()`, `exists_one()`, `map()`,
+`filter()`, any other `exists()`, `has()` on a JSON or map key (a JSON null is not indexed),
+membership in anything but a literal list, and timestamp accessors with a time zone throw
+`ConversionException("Unsupported dialect feature")`.
 
 `OpenSearchTypeProvider` builds schemas from an index mapping (the body of
 `GET /<index>/_mapping`) and declares them to the CEL compiler. It does not call OpenSearch
@@ -190,13 +209,14 @@ CelCompiler compiler = CelCompilerFactory.standardCelCompilerBuilder()
 CelAbstractSyntaxTree ast = compiler.compile(
     "p.dims.width > 10.0 && p.variants.exists(v, v.sku == 'A')").getAst();
 String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(new OpenSearchDialect()));
-// => "p.dims.width > 10.0 AND EXISTS (SELECT * FROM p.variants AS v WHERE v.sku = 'A')"
+// => "p.dims.width > 10.0 AND nested(p.variants.sku, p.variants) = 'A'"
 ```
 
 Keyword and text fields are `string`, integer types `int`, floating-point types `double`,
 `boolean` `bool`, `binary` `bytes`, `date` and `date_nanos` `timestamp`, and anything else
 `dyn`. An `object` field (or one with `properties` and no type) is a struct named by its path
-(`products.dims`); a `nested` field is a list of such structs; a `flat_object` is a JSON field.
+(`products.dims`, or `logs.2024.dims` for an index whose name holds dots); a `nested` field is a
+list of such structs; a `flat_object` is a JSON field.
 `OpenSearchTypeProvider.parseMapping(json)` turns just the `"mappings"` object into field schemas.
 
 ### JSON/JSONB Field Schemas
@@ -405,7 +425,7 @@ cel2sql4j enforces several caps to keep generated SQL safe and bounded:
 | **DuckDB** | `$1, $2` | `regexp_matches()` (RE2) | `ANY()`, `UNNEST()` | `->`, `->>`, `json_` | ART |
 | **BigQuery** | `@p1, @p2` | `REGEXP_CONTAINS` | `UNNEST()`, arrays | `JSON_VALUE`, `JSON_QUERY` | CLUSTERING, SEARCH_INDEX |
 | **Apache Spark** | `?, ?` | `RLIKE` (Java regex) | `array()`, `array_contains` | `get_json_object`, `from_json` | storage-specific (none emitted) |
-| **OpenSearch** | `?, ?` | `(x REGEXP p) = 1` (Java regex) | `IN (...)` of a literal list; nested fields via `EXISTS (SELECT * FROM …)` | dot path (`a.b.c`) | none (OpenSearch indexes every field) |
+| **OpenSearch** | `?, ?` | `(x REGEXP '[\\s\\S]*(?:p)[\\s\\S]*') = 1` (Java regex) | `IN (...)` of a literal list; `exists()` as `field = v` or `nested(list.f, list) = v` | dot path (`a.b.c`) | none (OpenSearch indexes every field) |
 
 ## CEL Expression Examples
 
@@ -459,14 +479,17 @@ database. The suite's `SPEC.md` defines the format and what a runner must do.
 ```bash
 ./gradlew test --tests "*ConformanceTest*"                 # SQL text, parameters and errors, all dialects
 ./gradlew integrationTest --tests "*ConformanceRows*"      # the same, plus rows, on PostgreSQL, MySQL, SQLite and DuckDB
+CEL2SQL4J_TEST_OPENSEARCH=1 ./gradlew integrationTest     # also rows on OpenSearch 3.5.0 (a container)
+CEL2SQL4J_OPENSEARCH_URL=http://localhost:9200 ./gradlew integrationTest   # or on a running node
 ```
 
 Both are part of `./gradlew build` and `./gradlew integrationTest`, and both print a summary per
 dialect. A case that fails without being listed in `gaps.yaml` fails the build, and so does a
 listed case that passes: to close a gap, fix the library and remove its entry in the same change.
 Listed cases are reported as skipped tests with the reason, never as passes. Cases that need the
-SQL date and time types of the Go library are skipped and are not gaps. OpenSearch is checked as
-text only, as the suite prescribes; no OpenSearch engine runs its rows.
+SQL date and time types of the Go library are skipped and are not gaps. The OpenSearch rows checks
+are opt-in, since the node is large and slow to start: the suite's `fixtures/opensearch` indices are
+loaded into it, and a query that the SQL plugin runs only on its legacy engine fails.
 
 ## Origin
 

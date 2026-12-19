@@ -20,13 +20,21 @@ import java.util.Set;
  * ({@code POST _plugins/_sql}). Its grammar is MySQL-flavoured, but it is a search engine, not
  * a relational database: there are no array values, no JSON functions, no array-building
  * subqueries and no user-managed indexes. Object fields are addressed by dot path
- * ({@code a.b.c}) and nested fields are queried PartiQL-style, with
- * {@code EXISTS (SELECT * FROM parent.nested AS n WHERE ...)}.</p>
+ * ({@code a.b.c}).</p>
+ *
+ * <p>The SQL written is what the plugin's current engine runs, by the rules of the
+ * cel2sql-conformance suite's SPEC.md, "OpenSearch" (settled on OpenSearch 3.5.0): no
+ * {@code IS TRUE}/{@code IS FALSE}, {@code nested(path, condition)} or PartiQL {@code EXISTS},
+ * which run on the legacy engine only; negation pushed down to the leaves, since {@code NOT} is
+ * a {@code must_not} query ({@link #pushesNegationDown}); {@code exists()} as a predicate on the
+ * multi-valued field ({@link #existsAsFieldPredicate}); {@code REGEXP} patterns wrapped to match
+ * any part of the string; {@code LOCATE} in place of {@code LIKE}, which ignores case.</p>
  *
  * <p>Features OpenSearch SQL cannot express (bytes literals, {@code split()}/{@code join()},
  * list indexing and length, {@code all()}, {@code exists_one()}, {@code map()},
- * {@code filter()}, membership in a multi-valued field, time zones) throw a
- * {@link ConversionException} whose user message is {@value #UNSUPPORTED}.</p>
+ * {@code filter()}, membership in a multi-valued field, time zones, {@code has()} on a JSON or
+ * map key, the length of a string, {@code format()}) throw a {@link ConversionException} whose
+ * user message is {@value #UNSUPPORTED}.</p>
  *
  * <p>Ported from the Go {@code dialect/opensearch/dialect.go} implementation. It implements
  * {@link IndexAdvisor} only to return no recommendations, as Spark does: OpenSearch indexes
@@ -111,32 +119,69 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         throw unsupported("list concatenation");
     }
 
+    /** Matches any character, a line break included: {@code .} does not. */
+    private static final String ANY = "[\\s\\S]*";
+
     /**
-     * Writes {@code (target REGEXP 'pattern') = 1}. The plugin's {@code REGEXP} returns an
-     * integer, not a boolean, so a bare {@code REGEXP} in {@code WHERE} fails with "wrong result
-     * type instead of boolean"; the comparison makes it a predicate. The pattern keeps any inline
-     * {@code (?i)} flag, which the Java regex engine honours, so {@code caseInsensitive} is
-     * ignored.
+     * Writes {@code (target REGEXP '[\s\S]*(?:pattern)[\s\S]*') = 1}. The plugin's
+     * {@code REGEXP} returns an integer, not a boolean, so a bare {@code REGEXP} in {@code WHERE}
+     * fails with "wrong result type instead of boolean"; the comparison makes it a predicate.
+     * {@code REGEXP} is Java's {@code Pattern.matches}, which matches the whole string, where
+     * CEL's {@code matches()} matches any part of it, so the pattern is wrapped; the group keeps
+     * an alternation inside it, and {@code ^} and {@code $} keep their meaning. The pattern keeps
+     * any inline {@code (?i)} flag, which the Java regex engine honours, so
+     * {@code caseInsensitive} is ignored.
      */
     @Override
     public void writeRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive)
             throws ConversionException {
-        w.append('(');
-        writeTarget.write();
-        w.append(" REGEXP ");
-        writeStringLiteral(w, pattern);
-        w.append(") = 1");
+        writeLiteralRegexMatch(w, writeTarget, pattern, false);
     }
 
-    /** Writes {@code (target REGEXP pattern) = 1} for a pattern that is not a literal. */
+    /** Writes {@link #writeRegexMatch} with {@code != 1}: a missing field is not selected. */
     @Override
-    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+    public void writeNegatedRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive)
+            throws ConversionException {
+        writeLiteralRegexMatch(w, writeTarget, pattern, true);
+    }
+
+    private void writeLiteralRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean negated)
             throws ConversionException {
         w.append('(');
         writeTarget.write();
         w.append(" REGEXP ");
+        writeStringLiteral(w, ANY + "(?:" + pattern + ")" + ANY);
+        w.append(negated ? ") != 1" : ") = 1");
+    }
+
+    /**
+     * Writes {@code (target REGEXP CONCAT('[\s\S]*(?:', pattern, ')[\s\S]*')) = 1} for a
+     * pattern that is not a literal, wrapped as {@link #writeRegexMatch} wraps a literal.
+     */
+    @Override
+    public void writeRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        writeColumnRegexMatch(w, writeTarget, writePattern, false);
+    }
+
+    /** Writes {@link #writeRegexMatchExpression} with {@code != 1}. */
+    @Override
+    public void writeNegatedRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        writeColumnRegexMatch(w, writeTarget, writePattern, true);
+    }
+
+    private void writeColumnRegexMatch(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern, boolean negated)
+            throws ConversionException {
+        w.append('(');
+        writeTarget.write();
+        w.append(" REGEXP CONCAT(");
+        writeStringLiteral(w, ANY + "(?:");
+        w.append(", ");
         writePattern.write();
-        w.append(") = 1");
+        w.append(", ");
+        writeStringLiteral(w, ")" + ANY);
+        w.append(negated ? ")) != 1" : ")) = 1");
     }
 
     /**
@@ -148,6 +193,31 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     public void writeBooleanFieldPredicate(StringBuilder w, SqlWriter writeField) throws ConversionException {
         writeField.write();
         w.append(" = true");
+    }
+
+    /**
+     * Writes {@code x = true}, {@code x = false}, {@code NOT x = true} or {@code NOT x = false}.
+     * {@code IS TRUE}, {@code IS NOT TRUE} and {@code IS FALSE} run on the legacy engine only.
+     * {@code NOT x = true} is a {@code must_not} query, which, like {@code IS NOT TRUE}, selects a
+     * document whose {@code x} is NULL or missing.
+     */
+    @Override
+    public void writeBoolComparison(StringBuilder w, SqlWriter writeExpr, boolean value, boolean isNot)
+            throws ConversionException {
+        if (isNot) {
+            w.append("NOT ");
+        }
+        writeExpr.write();
+        w.append(value ? " = true" : " = false");
+    }
+
+    /**
+     * Returns true: {@code NOT c} is a {@code must_not} query, which selects every document that
+     * {@code c} does not match, one whose field is missing or null included.
+     */
+    @Override
+    public boolean pushesNegationDown() {
+        return true;
     }
 
     /**
@@ -307,15 +377,19 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     }
 
     /**
-     * Writes {@code base.field IS NOT NULL}. OpenSearch does not distinguish a missing field from
-     * one explicitly set to null.
+     * Returns false: OpenSearch does not index a JSON null, so a key whose value is null cannot be
+     * told from a missing key, where CEL's {@code has()} is true of it.
      */
+    @Override
+    public boolean supportsJSONKeyPresence() {
+        return false;
+    }
+
+    /** Throws; see {@link #supportsJSONKeyPresence}. */
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase)
             throws ConversionException {
-        validateFieldName(fieldName);
-        writeBase.write();
-        w.append('.').append(fieldName).append(" IS NOT NULL");
+        throw unsupported("has() on a field of a JSON or map value");
     }
 
     /**
@@ -334,18 +408,11 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         throw unsupported("array length");
     }
 
-    /** Writes {@code root.seg1.seg2 IS NOT NULL}. */
+    /** Throws; see {@link #supportsJSONKeyPresence}. */
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot)
             throws ConversionException {
-        for (String segment : pathSegments) {
-            validateFieldName(segment);
-        }
-        writeRoot.write();
-        for (String segment : pathSegments) {
-            w.append('.').append(segment);
-        }
-        w.append(" IS NOT NULL");
+        throw unsupported("has() on a field of a JSON or map value");
     }
 
     /**
@@ -450,11 +517,115 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     /** Writes {@code LOCATE(needle, haystack) > 0}. */
     @Override
     public void writeContains(StringBuilder w, SqlWriter writeHaystack, SqlWriter writeNeedle) throws ConversionException {
+        writeLocate(w, writeNeedle, writeHaystack, ") > 0");
+    }
+
+    /**
+     * Writes {@code LOCATE(needle, haystack) <= 0}, the inverse comparison: {@code LOCATE} of a
+     * missing field is NULL, which no comparison selects.
+     */
+    @Override
+    public void writeNegatedContains(StringBuilder w, SqlWriter writeHaystack, SqlWriter writeNeedle)
+            throws ConversionException {
+        writeLocate(w, writeNeedle, writeHaystack, ") <= 0");
+    }
+
+    /** Returns false: {@code LIKE} ignores case, on a {@code keyword} too. */
+    @Override
+    public boolean affixMatchUsesLike() {
+        return false;
+    }
+
+    /**
+     * Writes {@code LOCATE(prefix, target) = 1} ({@code != 1} negated). {@code LOCATE} compares
+     * exactly and takes its argument as it is, so {@code %}, {@code _} and {@code \} need only
+     * the escaping of a string literal.
+     */
+    @Override
+    public void writeStartsWith(StringBuilder w, SqlWriter writeTarget, SqlWriter writePrefix, boolean negated)
+            throws ConversionException {
+        writeLocate(w, writePrefix, writeTarget, negated ? ") != 1" : ") = 1");
+    }
+
+    /**
+     * Writes {@code LOCATE(REVERSE(suffix), REVERSE(target)) = 1} ({@code != 1} negated): the
+     * suffix is a prefix of the reversed string. {@code REVERSE} counts characters.
+     */
+    @Override
+    public void writeEndsWith(StringBuilder w, SqlWriter writeTarget, SqlWriter writeSuffix, boolean negated)
+            throws ConversionException {
+        writeLocate(w, () -> writeReverse(w, writeSuffix), () -> writeReverse(w, writeTarget),
+                negated ? ") != 1" : ") = 1");
+    }
+
+    private static void writeLocate(StringBuilder w, SqlWriter writeNeedle, SqlWriter writeHaystack, String rest)
+            throws ConversionException {
         w.append("LOCATE(");
         writeNeedle.write();
         w.append(", ");
         writeHaystack.write();
-        w.append(") > 0");
+        w.append(rest);
+    }
+
+    /**
+     * Throws: {@code LENGTH} counts bytes, and there is no {@code CHAR_LENGTH} or
+     * {@code CHARACTER_LENGTH} ("unsupported method: CHAR_LENGTH"). So {@code size()} of a
+     * string fails, and so does {@code lastIndexOf()}, which needs the length of the string.
+     */
+    @Override
+    public void writeStringLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        throw unsupported("the length of a string (LENGTH counts bytes)");
+    }
+
+    /**
+     * Writes an integer literal as it is and anything else as {@code CAST(x AS INT)}:
+     * {@code SUBSTRING} takes {@code INTEGER} positions, and a CEL int is a {@code LONG}
+     * ("substring function expected {[STRING,INTEGER],[STRING,INTEGER,INTEGER]}, but got
+     * [STRING,LONG]").
+     */
+    @Override
+    public void writeSubstringIntArg(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        int start = w.length();
+        writeExpr.write();
+        String value = w.substring(start);
+        if (INTEGER_LITERAL.matcher(value).matches()) {
+            return;
+        }
+        w.setLength(start);
+        w.append("CAST(").append(value).append(" AS INT)");
+    }
+
+    private static final java.util.regex.Pattern INTEGER_LITERAL = java.util.regex.Pattern.compile("-?\\d+");
+
+    /** {@link #writeSubstringIntArg} alone: {@code CAST(x AS INT)} keeps the start in one piece. */
+    @Override
+    public void writeSubstringIntSubtrahend(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        writeSubstringIntArg(w, writeExpr);
+    }
+
+    /**
+     * Returns true: the branches of a {@code CASE} must have one type ("All result types of CASE
+     * clause must be the same, but found [LONG, INTEGER]").
+     */
+    @Override
+    public boolean castsIndexOfOffsetSum() {
+        return true;
+    }
+
+    /**
+     * Writes {@code 0 - x}: a unary minus of anything but a number literal does not parse ("err
+     * find condition class com.alibaba.druid.sql.ast.expr.SQLUnaryExpr").
+     */
+    @Override
+    public void writeUnaryMinus(StringBuilder w, SqlWriter writeOperand) throws ConversionException {
+        w.append("0 - ");
+        writeOperand.write();
+    }
+
+    /** Returns true: {@code 0 - x} is two terms. */
+    @Override
+    public boolean isCompoundUnaryMinus() {
+        return true;
     }
 
     /** Throws: OpenSearch SQL has no array values to split into. */
@@ -485,30 +656,46 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     // --- Comprehensions ---
 
     /**
-     * Writes {@code EXISTS (SELECT * FROM <body>)}, the form the plugin documents for nested
-     * fields and rewrites to a nested query.
+     * Returns true: {@code EXISTS (SELECT * FROM parent.field AS x WHERE ...)} runs on the legacy
+     * engine only, which rejects it over a multi-valued field, and the plugin has no {@code FROM}
+     * over a literal list. A comparison of a multi-valued field with a constant matches a
+     * document if any value matches, which is what {@code exists()} means.
      */
     @Override
-    public void writeComprehensionExists(StringBuilder w, SqlWriter writeBody) throws ConversionException {
-        w.append("EXISTS (SELECT * FROM ");
-        writeBody.write();
-        w.append(')');
+    public boolean existsAsFieldPredicate() {
+        return true;
     }
 
     /**
-     * Throws. {@code NOT EXISTS} itself is accepted, but the body of an {@code all()}
-     * comprehension is {@code WHERE NOT (<predicate>)} and the plugin's nested-query handler
-     * rejects {@code NOT} inside the subquery, so the form can never run.
+     * Writes {@code nested(list.field, list)}. The second argument names the nested field;
+     * without it the plugin takes the parent of the field to be the nested field, which fails for
+     * a field more than one step down.
      */
     @Override
-    public void writeComprehensionNotExists(StringBuilder w, SqlWriter writeBody) throws ConversionException {
-        throw unsupported("all() comprehension (NOT inside a nested subquery)");
+    public void writeNestedField(StringBuilder w, SqlWriter writeField, SqlWriter writeList) throws ConversionException {
+        w.append("nested(");
+        writeField.write();
+        w.append(", ");
+        writeList.write();
+        w.append(')');
     }
 
-    /** Writes the source bare: a nested field is iterated as {@code parent.field AS alias}, with no table function. */
+    /** Unreachable: {@link #existsAsFieldPredicate} is true. */
+    @Override
+    public void writeComprehensionExists(StringBuilder w, SqlWriter writeBody) throws ConversionException {
+        throw unsupported("a comprehension as a subquery");
+    }
+
+    /** Unreachable: {@link #existsAsFieldPredicate} is true. */
+    @Override
+    public void writeComprehensionNotExists(StringBuilder w, SqlWriter writeBody) throws ConversionException {
+        throw unsupported("a comprehension as a subquery");
+    }
+
+    /** Unreachable: {@link #existsAsFieldPredicate} is true. */
     @Override
     public void writeUnnest(StringBuilder w, SqlWriter writeSource) throws ConversionException {
-        writeSource.write();
+        throw unsupported("a comprehension as a subquery");
     }
 
     /** Unreachable: {@link #supportsSubqueryExpressions} is false. */

@@ -18,7 +18,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The databases the conformance suite's rows checks run on.
+ * The databases the conformance suite's rows checks run on: JDBC connections for the engines
+ * with SQL fixtures, and an {@link OpenSearchEngine} when a node is available.
  *
  * <p>Each engine is a single JDBC connection, not a pool: the fixture SQL sets the session time
  * zone, so the suite's SPEC.md requires the queries to run in the session that loaded the
@@ -30,6 +31,8 @@ final class ConformanceEngines implements ConformanceRunner.RowsEngines, AutoClo
 
     private final Suite suite;
     private final Map<String, Connection> connections = new LinkedHashMap<>();
+    private OpenSearchEngine openSearch;
+    private String openSearchUnavailable = "no OpenSearch node";
 
     ConformanceEngines(Suite suite) {
         this.suite = suite;
@@ -42,6 +45,24 @@ final class ConformanceEngines implements ConformanceRunner.RowsEngines, AutoClo
     void add(String engine, Connection connection) throws SQLException, IOException {
         connections.put(engine, connection);
         loadFixtures(connection, suite.ddl(engine));
+    }
+
+    /**
+     * Adds the OpenSearch engine: loads {@code fixtures/opensearch} into the node at {@code url},
+     * replacing the indices of the suite's datasets.
+     */
+    void addOpenSearch(String url) throws IOException, InterruptedException {
+        openSearch = new OpenSearchEngine(url, suite.dir());
+    }
+
+    /** Why the OpenSearch rows checks do not run, when no node was added. */
+    void openSearchUnavailable(String reason) {
+        openSearchUnavailable = reason;
+    }
+
+    /** The version of the OpenSearch node, or null without one. */
+    String openSearchVersion() {
+        return openSearch == null ? null : openSearch.version();
     }
 
     /**
@@ -69,11 +90,17 @@ final class ConformanceEngines implements ConformanceRunner.RowsEngines, AutoClo
 
     @Override
     public String unavailable(String engine) {
+        if ("opensearch".equals(engine)) {
+            return openSearch != null ? null : openSearchUnavailable;
+        }
         return connections.containsKey(engine) ? null : "no connection to " + engine;
     }
 
     @Override
-    public List<Long> queryIds(String engine, String query, List<Object> params) throws SQLException {
+    public List<Long> queryIds(String engine, String query, List<Object> params) throws Exception {
+        if ("opensearch".equals(engine)) {
+            return openSearch.queryIds(query, params);
+        }
         Connection connection = connections.get(engine);
         if (params == null) {
             try (Statement stmt = connection.createStatement()) {

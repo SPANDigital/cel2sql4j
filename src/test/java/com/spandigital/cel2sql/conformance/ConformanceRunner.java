@@ -390,7 +390,10 @@ public final class ConformanceRunner {
     private void checkRows(UnitResult u, String engine, String label, Suite.Rows rows, String where, List<Object> params) {
         // The dataset name was checked against fixtures/datasets.yaml, and the condition is the
         // output under test: it must run exactly as generated.
-        String query = "SELECT id FROM " + rows.dataset() + " WHERE " + where;
+        // On OpenSearch the index is aliased to its own name, as SPEC.md prescribes: the plugin's
+        // current engine resolves the qualifier of product.metadata.brand only when it is an alias.
+        String table = "opensearch".equals(engine) ? rows.dataset() + " AS " + rows.dataset() : rows.dataset();
+        String query = "SELECT id FROM " + table + " WHERE " + where;
         Set<Long> want = new TreeSet<>(rows.ids());
         try {
             Set<Long> got = new TreeSet<>(engines.queryIds(engine, query, params));
