@@ -110,6 +110,115 @@ public interface Dialect {
         writeField.write();
     }
 
+    /**
+     * Writes the comparison of an expression with a boolean literal: CEL {@code x == true},
+     * {@code x == false}, or with {@code isNot} {@code x != true}, {@code x != false}. The
+     * default is {@code x IS [NOT] TRUE} or {@code x IS [NOT] FALSE}, which treat NULL as
+     * neither. OpenSearch, whose current SQL engine has no {@code IS TRUE} or {@code IS FALSE},
+     * writes {@code x = true}, {@code x = false}, {@code NOT x = true} and {@code NOT x = false}:
+     * its {@code NOT} selects a document whose {@code x} is NULL or missing, as
+     * {@code IS NOT TRUE} does (cel2sql-conformance SPEC.md, "OpenSearch", "Booleans").
+     *
+     * @param value the boolean literal
+     * @param isNot true for {@code !=}
+     */
+    default void writeBoolComparison(StringBuilder w, SqlWriter writeExpr, boolean value, boolean isNot)
+            throws ConversionException {
+        writeExpr.write();
+        w.append(isNot ? " IS NOT " : " IS ").append(value ? "TRUE" : "FALSE");
+    }
+
+    /**
+     * Whether CEL's {@code !} is written by pushing the negation down to the leaves of its
+     * operand instead of as {@code NOT (...)}. The default is false.
+     *
+     * <p>Where true, {@code !(a && b)} is {@code NOT a OR NOT b} (in parentheses as an operand
+     * of {@code AND}), {@code !(a || b)} is {@code NOT a AND NOT b}, {@code !!a} is {@code a}, a
+     * comparison takes the inverse operator ({@code =} and {@code !=}, {@code <} and
+     * {@code >=}, {@code >} and {@code <=}; {@code IS NULL} and {@code IS NOT NULL}; with a
+     * boolean literal, {@link #writeBoolComparison} with the other {@code isNot}),
+     * {@code x in [a, b]} is {@code x != a AND x != b}, a boolean column {@code b} is
+     * {@code writeBoolComparison(b, false, false)}, {@code contains()}, {@code startsWith()},
+     * {@code endsWith()} and {@code matches()} take their negated forms
+     * ({@link #writeNegatedContains}, {@link #writeStartsWith} and {@link #writeEndsWith} with
+     * {@code negated}, {@link #writeNegatedRegexMatch}, {@link #writeNegatedRegexMatchExpression}),
+     * and an {@code exists()} that {@link #existsAsFieldPredicate} writes as a comparison on a
+     * list of scalars keeps {@code NOT} before it. Any other operand of {@code !} fails with
+     * "Unsupported dialect feature".</p>
+     *
+     * <p>OpenSearch answers true: its {@code NOT c} is a {@code must_not} query, which selects
+     * every document that {@code c} does not match, one whose field is missing or null included,
+     * where SQL's {@code NOT} selects nothing for a NULL operand (cel2sql-conformance SPEC.md,
+     * "OpenSearch", "Negation").</p>
+     */
+    default boolean pushesNegationDown() {
+        return false;
+    }
+
+    /**
+     * Writes the negation of {@link #writeContains}, only where {@link #pushesNegationDown}. The
+     * default is {@code NOT} before it.
+     */
+    default void writeNegatedContains(StringBuilder w, SqlWriter writeHaystack, SqlWriter writeNeedle)
+            throws ConversionException {
+        w.append("NOT ");
+        writeContains(w, writeHaystack, writeNeedle);
+    }
+
+    /**
+     * Writes the negation of {@link #writeRegexMatch}, only where {@link #pushesNegationDown}.
+     * The default is {@code NOT} before it.
+     */
+    default void writeNegatedRegexMatch(StringBuilder w, SqlWriter writeTarget, String pattern, boolean caseInsensitive)
+            throws ConversionException {
+        w.append("NOT ");
+        writeRegexMatch(w, writeTarget, pattern, caseInsensitive);
+    }
+
+    /**
+     * Writes the negation of {@link #writeRegexMatchExpression}, only where
+     * {@link #pushesNegationDown}. The default is {@code NOT} before it.
+     */
+    default void writeNegatedRegexMatchExpression(StringBuilder w, SqlWriter writeTarget, SqlWriter writePattern)
+            throws ConversionException {
+        w.append("NOT ");
+        writeRegexMatchExpression(w, writeTarget, writePattern);
+    }
+
+    /**
+     * Whether {@code startsWith()} and {@code endsWith()} are written with {@code LIKE}. The
+     * default is true. Where false the converter calls {@link #writeStartsWith} and
+     * {@link #writeEndsWith} instead; OpenSearch answers false, since its {@code LIKE} ignores
+     * case (cel2sql-conformance SPEC.md, "OpenSearch", "Strings").
+     */
+    default boolean affixMatchUsesLike() {
+        return true;
+    }
+
+    /**
+     * Writes {@code target.startsWith(prefix)}, or its negation with {@code negated}, where
+     * {@link #affixMatchUsesLike} is false. {@code writePrefix} writes any string expression; a
+     * literal prefix is written by {@link #writeStringLiteral}, inline also in parameterized
+     * mode, as a {@code LIKE} pattern is. The default throws. OpenSearch writes
+     * {@code LOCATE(prefix, target) = 1} ({@code != 1} negated).
+     */
+    default void writeStartsWith(StringBuilder w, SqlWriter writeTarget, SqlWriter writePrefix, boolean negated)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "startsWith() without LIKE is not implemented by the " + name() + " dialect");
+    }
+
+    /**
+     * Writes {@code target.endsWith(suffix)}, or its negation with {@code negated}, as
+     * {@link #writeStartsWith} does. The default throws. OpenSearch writes
+     * {@code LOCATE(REVERSE(suffix), REVERSE(target)) = 1}.
+     */
+    default void writeEndsWith(StringBuilder w, SqlWriter writeTarget, SqlWriter writeSuffix, boolean negated)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "endsWith() without LIKE is not implemented by the " + name() + " dialect");
+    }
+
     /** Writes the LIKE escape clause. */
     void writeLikeEscape(StringBuilder w);
 
@@ -203,6 +312,37 @@ public interface Dialect {
         w.append('(');
         writeSubstringIntArg(w, writeExpr);
         w.append(')');
+    }
+
+    /**
+     * Whether the offset of {@code indexOf(s, offset)} that is not a literal is also written by
+     * {@link #writeSubstringIntArg} where it is added back to the position, not only as the
+     * {@code SUBSTRING} start. The default is false. OpenSearch answers true: the branches of a
+     * {@code CASE} must have one type there, and its {@code SUBSTRING} position is an
+     * {@code INTEGER} where a CEL int is a {@code LONG}.
+     */
+    default boolean castsIndexOfOffsetSum() {
+        return false;
+    }
+
+    /**
+     * Writes CEL's unary minus of an operand that is not a number literal (a negative number
+     * literal is always written as it is). The default is {@code -x}. OpenSearch, whose SQL
+     * plugin cannot parse a unary minus of anything but a number, writes {@code 0 - x}; see
+     * {@link #isCompoundUnaryMinus}.
+     */
+    default void writeUnaryMinus(StringBuilder w, SqlWriter writeOperand) throws ConversionException {
+        w.append('-');
+        writeOperand.write();
+    }
+
+    /**
+     * Whether the SQL of {@link #writeUnaryMinus} has an operator at its top level, as
+     * {@code 0 - x} has: the converter then parenthesizes it as an operand of
+     * {@code + - * / %} and of unary minus. The default is false.
+     */
+    default boolean isCompoundUnaryMinus() {
+        return false;
     }
 
     /** Writes an array membership test. */
@@ -357,6 +497,18 @@ public interface Dialect {
         dialect.writeJSONFieldAccess(w,
                 () -> writeJSONPathStep(dialect, w, writeBase, path, length - 1, false),
                 path.get(length - 1), isFinal);
+    }
+
+    /**
+     * Whether {@code has()} can test a key of a JSON value or a map (an operand whose CEL type
+     * is a map or {@code dyn}), and {@code "k" in map} the key of a map. The default is true.
+     * OpenSearch answers false: it does not index a JSON null, so a key whose value is null
+     * cannot be told from a missing key, where CEL's {@code has()} is true of it
+     * (cel2sql-conformance SPEC.md, "OpenSearch", "has()"). The converter then fails with
+     * "Unsupported dialect feature".
+     */
+    default boolean supportsJSONKeyPresence() {
+        return true;
     }
 
     /** Writes a JSON key existence check. */
@@ -607,6 +759,44 @@ public interface Dialect {
      */
     default boolean writesComprehensionRangeAsDerivedTable() {
         return false;
+    }
+
+    /**
+     * Whether {@code exists()} is written without a subquery, as a predicate on the list itself,
+     * for an engine that has no subquery over a list. The default is false.
+     *
+     * <p>Where true, only {@code exists()} is translated, in three shapes; {@code all()},
+     * {@code exists_one()}, {@code map()}, {@code filter()}, a comprehension inside another and
+     * any other {@code exists()} fail with "Unsupported dialect feature"
+     * (cel2sql-conformance SPEC.md, "OpenSearch", "Comprehensions"):</p>
+     * <ul>
+     *   <li>over a list of scalars, one comparison ({@code == < <= > >=}) of the element with a
+     *       constant is that comparison on the list, the list on the left:
+     *       {@code string_list = 'good'} (a multi-valued field matches when any value does);</li>
+     *   <li>over a list literal, the {@code OR} of the predicate with each element in place of
+     *       the variable, in parentheses: {@code (17 = age OR 45 = age)};</li>
+     *   <li>over a list of objects, one comparison of a field of the element with a constant is
+     *       that comparison on {@link #writeNestedField}.</li>
+     * </ul>
+     *
+     * <p>Whether a list holds scalars or objects is read from its CEL element type (a struct or a
+     * map is an object), then from its schema ({@code elementType} json, jsonb or nested, or a
+     * nested schema), and otherwise, for a list in JSON, from the predicate.</p>
+     */
+    default boolean existsAsFieldPredicate() {
+        return false;
+    }
+
+    /**
+     * Writes a field of the elements of a list of objects, compared as a whole where
+     * {@link #existsAsFieldPredicate}: {@code writeField} writes {@code list.field} and
+     * {@code writeList} the list. The default throws. OpenSearch writes
+     * {@code nested(list.field, list)}.
+     */
+    default void writeNestedField(StringBuilder w, SqlWriter writeField, SqlWriter writeList)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "a field of a list of objects is not supported by the " + name() + " dialect");
     }
 
     /** Writes the prefix before the transform expression in an array-building subquery. */

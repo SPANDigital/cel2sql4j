@@ -229,11 +229,13 @@ class OpenSearchTypeProviderTest {
 
     static Stream<Arguments> endToEnd() {
         return Stream.of(
+            // A nested field is a list of objects (its CEL type is a list of structs): exists()
+            // with one comparison of a field of the element is a comparison on nested().
             Arguments.of("p.dims.width > 10.0 && p.variants.exists(v, v.sku == \"A\")",
-                "p.dims.width > 10.0 AND EXISTS (SELECT * FROM p.variants AS v WHERE v.sku = 'A')"),
-            Arguments.of("p.variants.exists(v, v.qty > 0 && v.attrs.color == \"red\")",
-                "EXISTS (SELECT * FROM p.variants AS v WHERE v.qty > 0 AND v.attrs.color = 'red')"),
-            Arguments.of("!p.active || p.stock == 0", "NOT p.active = true OR p.stock = 0"),
+                "p.dims.width > 10.0 AND nested(p.variants.sku, p.variants) = 'A'"),
+            Arguments.of("p.variants.exists(v, v.attrs.color == \"red\")",
+                "nested(p.variants.attrs.color, p.variants) = 'red'"),
+            Arguments.of("!p.active || p.stock == 0", "p.active = false OR p.stock = 0"),
             Arguments.of("p.name in [\"a\", \"b\"] && p.created_at < timestamp(\"2024-06-01T00:00:00Z\")",
                 "p.name IN ('a', 'b') AND p.created_at < CAST('2024-06-01T00:00:00Z' AS TIMESTAMP)"),
             Arguments.of("has(p.dims.height)", "p.dims.height IS NOT NULL"));
@@ -246,9 +248,20 @@ class OpenSearchTypeProviderTest {
         assertThat(Cel2Sql.convert(ast, opts -> opts.withDialect(new OpenSearchDialect()))).isEqualTo(want);
     }
 
-    @Test
-    void allIsRejected() throws Exception {
-        CelAbstractSyntaxTree ast = compiler().compile("p.variants.all(v, v.qty > 0)").getAst();
+    /**
+     * all(), two comparisons that may match two different elements, comparing an object element
+     * as a whole, and the negation of exists() over a list of objects have no form on the
+     * plugin's current engine.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "p.variants.all(v, v.qty > 0)",
+        "p.variants.exists(v, v.qty > 0 && v.attrs.color == \"red\")",
+        "p.variants.exists(v, v.qty != 0)",
+        "!p.variants.exists(v, v.qty > 0)",
+    })
+    void unsupportedComprehensions(String cel) throws Exception {
+        CelAbstractSyntaxTree ast = compiler().compile(cel).getAst();
         assertThatThrownBy(() -> Cel2Sql.convert(ast, opts -> opts.withDialect(new OpenSearchDialect())))
             .isInstanceOf(ConversionException.class);
     }
