@@ -98,6 +98,18 @@ public interface Dialect {
         writePattern.write();
     }
 
+    /**
+     * Writes a boolean column (an identifier or a field selection whose CEL type is
+     * {@code bool}) that is used directly as a predicate: the whole condition, an operand of
+     * {@code AND}/{@code OR}/{@code NOT}, the condition of a conditional, or a comprehension's
+     * predicate. The default writes the column bare, which every engine but OpenSearch accepts.
+     * OpenSearch ignores a bare boolean column and rejects {@code NOT column}, so it writes
+     * {@code column = true}.
+     */
+    default void writeBooleanFieldPredicate(StringBuilder w, SqlWriter writeField) throws ConversionException {
+        writeField.write();
+    }
+
     /** Writes the LIKE escape clause. */
     void writeLikeEscape(StringBuilder w);
 
@@ -644,4 +656,16 @@ public interface Dialect {
 
     /** Indicates whether index analysis is supported. */
     boolean supportsIndexAnalysis();
+
+    /**
+     * Indicates whether a subquery may appear as a value expression: {@code ARRAY(SELECT ...)},
+     * {@code (SELECT collect_list(...))} or {@code (SELECT COUNT(*) ...) = 1}. The
+     * {@code filter()}, {@code map()} and {@code exists_one()} comprehensions are written in
+     * that form, so the converter rejects them for a dialect that answers false. The default is
+     * true; OpenSearch, which allows a subquery only inside an {@code EXISTS} or {@code IN}
+     * predicate, answers false.
+     */
+    default boolean supportsSubqueryExpressions() {
+        return true;
+    }
 }

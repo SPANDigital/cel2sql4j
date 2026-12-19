@@ -7,6 +7,7 @@ import com.spandigital.cel2sql.dialect.Dialect;
 import com.spandigital.cel2sql.dialect.bigquery.BigQueryDialect;
 import com.spandigital.cel2sql.dialect.duckdb.DuckDbDialect;
 import com.spandigital.cel2sql.dialect.mysql.MySqlDialect;
+import com.spandigital.cel2sql.dialect.opensearch.OpenSearchDialect;
 import com.spandigital.cel2sql.dialect.postgres.PostgresDialect;
 import com.spandigital.cel2sql.dialect.spark.SparkDialect;
 import com.spandigital.cel2sql.dialect.sqlite.SqliteDialect;
@@ -80,14 +81,15 @@ public final class ConformanceRunner {
         };
     }
 
-    /** The dialects this library implements. It has no OpenSearch dialect. */
+    /** The dialects this library implements: all seven of the suite's. */
     private static final Map<String, Supplier<Dialect>> PORT_DIALECTS = Map.of(
         "postgresql", PostgresDialect::new,
         "mysql", MySqlDialect::new,
         "sqlite", SqliteDialect::new,
         "duckdb", DuckDbDialect::new,
         "bigquery", BigQueryDialect::new,
-        "spark", SparkDialect::new);
+        "spark", SparkDialect::new,
+        "opensearch", OpenSearchDialect::new);
 
     private static final String KIND_COMPILE_ERROR = "compile-error";
     private static final String SKIP_NOT_IMPLEMENTED = "dialect not implemented";

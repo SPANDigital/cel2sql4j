@@ -9,7 +9,8 @@ public enum DialectName {
     SQLITE("sqlite"),
     DUCKDB("duckdb"),
     BIGQUERY("bigquery"),
-    SPARK("spark");
+    SPARK("spark"),
+    OPENSEARCH("opensearch");
 
     private final String value;
 

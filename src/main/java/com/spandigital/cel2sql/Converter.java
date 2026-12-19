@@ -259,7 +259,7 @@ class Converter {
      */
     String convert() throws ConversionException {
         wholeExpr = ast.getExpr();
-        visit(ast.getExpr());
+        visitPredicate(ast.getExpr());
         return str.toString();
     }
 
@@ -886,9 +886,9 @@ class Converter {
         }
 
         if (LOGICAL_AND.equals(fun) || LOGICAL_OR.equals(fun)) {
-            visitMaybeNested(expr, lhs);
+            visitPredicateOperand(expr, lhs);
             str.append(' ').append(sqlOp).append(' ');
-            visitMaybeNested(expr, rhs);
+            visitPredicateOperand(expr, rhs);
             return;
         }
 
@@ -1102,7 +1102,7 @@ class Converter {
         CelExpr falseExpr = call.args().get(2);
 
         str.append("CASE WHEN ");
-        visit(condition);
+        visitPredicate(condition);
         str.append(" THEN ");
         visit(trueExpr);
         str.append(" ELSE ");
@@ -1121,7 +1121,7 @@ class Converter {
         CelCall call = expr.call();
         CelExpr arg = call.args().get(0);
         str.append("NOT ");
-        visitMaybeNested(expr, arg);
+        visitPredicateOperand(expr, arg);
     }
 
     /**
@@ -2302,6 +2302,13 @@ class Converter {
             ComprehensionKind kind = identifyComprehension(comp);
 
             withElementMode(comp, () -> {
+                if (!dialect.supportsSubqueryExpressions()
+                        && (kind == ComprehensionKind.EXISTS_ONE || kind == ComprehensionKind.MAP
+                            || kind == ComprehensionKind.FILTER)) {
+                    throw ConversionException.of("Unsupported dialect feature",
+                            kind.name().toLowerCase(java.util.Locale.ROOT) + " comprehension requires a subquery "
+                                    + "expression, which the " + dialect.name() + " dialect does not support");
+                }
                 switch (kind) {
                     case ALL -> visitComprehensionAll(comp);
                     case EXISTS -> visitComprehensionExists(comp);
@@ -2627,9 +2634,11 @@ class Converter {
     private void visitConditionWithElement(String iterVar, CelExpr predicate) throws ConversionException {
         CelExpr outer = wholeExpr;
         wholeExpr = predicate;
+        iterVars.push(iterVar);
         try {
-            visitWithElement(iterVar, predicate);
+            visitPredicate(predicate);
         } finally {
+            iterVars.pop();
             wholeExpr = outer;
         }
     }
@@ -3106,6 +3115,48 @@ class Converter {
     // ========================================================================
     // Parenthesization / Precedence Helpers
     // ========================================================================
+
+    /**
+     * Visits an expression that is used as a boolean predicate: the whole condition, an operand
+     * of {@code AND}/{@code OR}/{@code NOT}, the condition of a conditional, or a comprehension's
+     * predicate. A bare boolean column is handed to {@link Dialect#writeBooleanFieldPredicate},
+     * which may have to spell it out as a comparison ({@code active = true} on OpenSearch).
+     */
+    private void visitPredicate(CelExpr expr) throws ConversionException {
+        if (!isBooleanField(expr)) {
+            visit(expr);
+            return;
+        }
+        dialect.writeBooleanFieldPredicate(str, () -> visit(expr));
+    }
+
+    /**
+     * Visits an operand of {@code AND}, {@code OR} or {@code NOT}: a bare boolean column by
+     * {@link #visitPredicate}, which never needs parentheses, anything else by
+     * {@link #visitMaybeNested}.
+     */
+    private void visitPredicateOperand(CelExpr parent, CelExpr child) throws ConversionException {
+        if (isBooleanField(child)) {
+            visitPredicate(child);
+            return;
+        }
+        visitMaybeNested(parent, child);
+    }
+
+    /**
+     * Whether {@code expr} is a boolean column: an identifier, or a field selection that is not a
+     * {@code has()} test, whose CEL type is {@code bool}.
+     */
+    private boolean isBooleanField(CelExpr expr) {
+        if (expr.getKind() == Kind.SELECT) {
+            if (expr.select().testOnly()) {
+                return false;
+            }
+        } else if (expr.getKind() != Kind.IDENT) {
+            return false;
+        }
+        return isBoolType(getType(expr));
+    }
 
     /**
      * Visits a child expression, wrapping it in parentheses if needed based on
