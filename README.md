@@ -12,10 +12,11 @@ A Java library that converts [CEL (Common Expression Language)](https://cel.dev/
 [![DuckDB](https://img.shields.io/badge/DuckDB-FFF000?logo=duckdb&logoColor=black)](https://duckdb.org/)
 [![BigQuery](https://img.shields.io/badge/BigQuery-669DF6?logo=googlebigquery&logoColor=white)](https://cloud.google.com/bigquery)
 [![Spark](https://img.shields.io/badge/Apache%20Spark-E25A1C?logo=apachespark&logoColor=white)](https://spark.apache.org/)
+[![OpenSearch](https://img.shields.io/badge/OpenSearch-005EB8?logo=opensearch&logoColor=white)](https://opensearch.org/)
 
 ## Features
 
-- **6 SQL dialects** &mdash; PostgreSQL, MySQL, SQLite, DuckDB, BigQuery, Apache Spark
+- **7 SQL dialects** &mdash; PostgreSQL, MySQL, SQLite, DuckDB, BigQuery, Apache Spark, OpenSearch SQL
 - **Parameterized queries** &mdash; literal values become bound parameters instead of SQL text
 - **Index analysis** &mdash; dialect-specific index recommendations for your query patterns
 - **JSON/JSONB support** &mdash; field access, existence checks, array operations
@@ -87,6 +88,7 @@ import com.spandigital.cel2sql.dialect.duckdb.DuckDbDialect;
 import com.spandigital.cel2sql.dialect.bigquery.BigQueryDialect;
 import com.spandigital.cel2sql.dialect.postgres.PostgresDialect;
 import com.spandigital.cel2sql.dialect.spark.SparkDialect;
+import com.spandigital.cel2sql.dialect.opensearch.OpenSearchDialect;
 
 // PostgreSQL (default)
 String sql = Cel2Sql.convert(ast);
@@ -105,6 +107,9 @@ String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(new BigQueryDialect()
 
 // Apache Spark
 String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(new SparkDialect()));
+
+// OpenSearch SQL (the SQL plugin, POST _plugins/_sql)
+String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(new OpenSearchDialect()));
 ```
 
 ### Parameterized Queries
@@ -155,6 +160,44 @@ for (IndexRecommendation rec : result.recommendations()) {
     System.out.println(rec.reason());      // "Comparison operations on 'name' benefit from..."
 }
 ```
+
+### OpenSearch Index Mappings
+
+OpenSearch is a search engine, not a relational database: its SQL has no arrays, no JSON
+functions and no subqueries as values. Object fields are addressed by dot path and `nested`
+fields are queried with `EXISTS (SELECT * FROM parent.nested AS n WHERE …)`. Bytes literals,
+`split()`/`join()`, list indexing, `size()` of a list, list `+`, `format()`, `all()`,
+`exists_one()`, `map()`, `filter()`, membership in anything but a literal list, and timestamp
+accessors with a time zone throw `ConversionException("Unsupported dialect feature")`. A boolean
+field used as a condition is written `active = true`, since the SQL plugin ignores a bare one.
+
+`OpenSearchTypeProvider` builds schemas from an index mapping (the body of
+`GET /<index>/_mapping`) and declares them to the CEL compiler. It does not call OpenSearch
+itself; fetch the mapping with the client you already use:
+
+```java
+import com.spandigital.cel2sql.opensearch.OpenSearchTypeProvider;
+
+OpenSearchTypeProvider provider = new OpenSearchTypeProvider();
+provider.loadTableSchema("products", mappingResponseJson);   // throws InvalidSchemaException
+
+CelCompiler compiler = CelCompilerFactory.standardCelCompilerBuilder()
+    .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
+    .setTypeProvider(provider)
+    .addVar("p", provider.findType("products").orElseThrow())
+    .build();
+
+CelAbstractSyntaxTree ast = compiler.compile(
+    "p.dims.width > 10.0 && p.variants.exists(v, v.sku == 'A')").getAst();
+String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(new OpenSearchDialect()));
+// => "p.dims.width > 10.0 AND EXISTS (SELECT * FROM p.variants AS v WHERE v.sku = 'A')"
+```
+
+Keyword and text fields are `string`, integer types `int`, floating-point types `double`,
+`boolean` `bool`, `binary` `bytes`, `date` and `date_nanos` `timestamp`, and anything else
+`dyn`. An `object` field (or one with `properties` and no type) is a struct named by its path
+(`products.dims`); a `nested` field is a list of such structs; a `flat_object` is a JSON field.
+`OpenSearchTypeProvider.parseMapping(json)` turns just the `"mappings"` object into field schemas.
 
 ### JSON/JSONB Field Schemas
 
@@ -284,7 +327,7 @@ ConvertResult res = Cel2Sql.convertParameterized(ast, opts -> opts
 > parameters a double is a bound `Double`, unchanged.
 
 > **Note on `format()`** &mdash; supported on PostgreSQL (via `FORMAT()`), BigQuery (via `FORMAT()`),
-> SQLite and DuckDB (via `printf()`). MySQL throws because it has no printf-style FORMAT.
+> SQLite and DuckDB (via `printf()`). MySQL and OpenSearch throw because they have no printf-style FORMAT.
 > Only `%s`, `%d`, `%f` specifiers are accepted; format strings are bounded to 1000 characters.
 
 Some conversions are not the plain SQL form on every dialect, because the plain form means
@@ -362,6 +405,7 @@ cel2sql4j enforces several caps to keep generated SQL safe and bounded:
 | **DuckDB** | `$1, $2` | `regexp_matches()` (RE2) | `ANY()`, `UNNEST()` | `->`, `->>`, `json_` | ART |
 | **BigQuery** | `@p1, @p2` | `REGEXP_CONTAINS` | `UNNEST()`, arrays | `JSON_VALUE`, `JSON_QUERY` | CLUSTERING, SEARCH_INDEX |
 | **Apache Spark** | `?, ?` | `RLIKE` (Java regex) | `array()`, `array_contains` | `get_json_object`, `from_json` | storage-specific (none emitted) |
+| **OpenSearch** | `?, ?` | `(x REGEXP p) = 1` (Java regex) | `IN (...)` of a literal list; nested fields via `EXISTS (SELECT * FROM …)` | dot path (`a.b.c`) | none (OpenSearch indexes every field) |
 
 ## CEL Expression Examples
 
@@ -420,9 +464,9 @@ database. The suite's `SPEC.md` defines the format and what a runner must do.
 Both are part of `./gradlew build` and `./gradlew integrationTest`, and both print a summary per
 dialect. A case that fails without being listed in `gaps.yaml` fails the build, and so does a
 listed case that passes: to close a gap, fix the library and remove its entry in the same change.
-Listed cases are reported as skipped tests with the reason, never as passes. OpenSearch, which
-cel2sql4j does not implement, and cases that need the SQL date and time types of the Go library
-are skipped and are not gaps.
+Listed cases are reported as skipped tests with the reason, never as passes. Cases that need the
+SQL date and time types of the Go library are skipped and are not gaps. OpenSearch is checked as
+text only, as the suite prescribes; no OpenSearch engine runs its rows.
 
 ## Origin
 
