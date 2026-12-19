@@ -225,13 +225,27 @@ public final class OpenSearchTypeProvider implements CelTypeProvider {
         };
     }
 
-    /** Resolves a dotted struct name (index, or index.field.subfield) to the schema at that path. */
+    /**
+     * Resolves a dotted struct name (index, or index.field.subfield) to the schema at that path.
+     * An index name may itself hold dots ({@code logs.2024}), so the index is the longest
+     * registered name that the struct name is, or begins with followed by a dot; the rest are
+     * field names.
+     */
     private Optional<Schema> findSchema(String typeName) {
-        String[] parts = typeName.split("\\.", -1);
-        Schema current = schemas.get(parts[0]);
-        if (current == null) {
+        String index = null;
+        for (String name : schemas.keySet()) {
+            boolean prefix = typeName.equals(name)
+                    || (typeName.startsWith(name) && typeName.charAt(name.length()) == '.');
+            if (prefix && (index == null || name.length() > index.length())) {
+                index = name;
+            }
+        }
+        if (index == null) {
             return Optional.empty();
         }
+        Schema current = schemas.get(index);
+        String rest = typeName.substring(index.length());
+        String[] parts = rest.isEmpty() ? new String[] {""} : rest.split("\\.", -1);
         for (int i = 1; i < parts.length; i++) {
             Optional<FieldSchema> field = current.findField(parts[i]);
             if (field.isEmpty() || field.get().schema().isEmpty()) {

@@ -168,6 +168,32 @@ class OpenSearchTypeProviderTest {
             .containsExactlyInAnyOrder("products", "products.dims", "products.variants", "products.variants.attrs");
     }
 
+    /** An index name may hold dots: the struct name resolves to the longest index name it begins with. */
+    @Test
+    void findStructTypeOfAnIndexNameWithDots() throws Exception {
+        List<FieldSchema> mapping = OpenSearchTypeProvider.parseMapping(productsMapping());
+        OpenSearchTypeProvider provider = new OpenSearchTypeProvider(Map.of(
+            "logs", new Schema(List.of(field("id", "long"))),
+            "logs.2024", new Schema(mapping)));
+        StructType index = (StructType) provider.findType("logs.2024").orElseThrow();
+        assertThat(index.name()).isEqualTo("logs.2024");
+        assertThat(index.findField("dims")).isPresent();
+        StructType dims = (StructType) provider.findType("logs.2024.dims").orElseThrow();
+        assertThat(dims.findField("width").map(f -> f.type())).contains(SimpleType.DOUBLE);
+        assertThat(provider.findType("logs")).isPresent();
+        assertThat(provider.findType("logs.2025")).isEmpty();
+        assertThat(provider.findType("logs.2024.missing")).isEmpty();
+        assertThat(provider.findType("logs.2024x")).isEmpty();
+
+        provider.loadTableSchema("app.logs.2024", "{\"app.logs.2024\": {\"mappings\": " + productsMapping() + "}}");
+        CelCompiler compiler = CelCompilerFactory.standardCelCompilerBuilder()
+            .setTypeProvider(provider)
+            .addVar("l", provider.findType("app.logs.2024").orElseThrow())
+            .build();
+        CelAbstractSyntaxTree ast = compiler.compile("l.dims.width > 10.0").getAst();
+        assertThat(Cel2Sql.convert(ast, opts -> opts.withDialect(new OpenSearchDialect()))).isEqualTo("l.dims.width > 10.0");
+    }
+
     @Test
     void findStructFieldNames() throws Exception {
         StructType dims = (StructType) productsProvider().findType("products.dims").orElseThrow();

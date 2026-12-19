@@ -215,7 +215,8 @@ String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(new OpenSearchDialect
 Keyword and text fields are `string`, integer types `int`, floating-point types `double`,
 `boolean` `bool`, `binary` `bytes`, `date` and `date_nanos` `timestamp`, and anything else
 `dyn`. An `object` field (or one with `properties` and no type) is a struct named by its path
-(`products.dims`); a `nested` field is a list of such structs; a `flat_object` is a JSON field.
+(`products.dims`, or `logs.2024.dims` for an index whose name holds dots); a `nested` field is a
+list of such structs; a `flat_object` is a JSON field.
 `OpenSearchTypeProvider.parseMapping(json)` turns just the `"mappings"` object into field schemas.
 
 ### JSON/JSONB Field Schemas

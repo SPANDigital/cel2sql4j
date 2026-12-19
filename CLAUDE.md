@@ -106,7 +106,7 @@ OpenSearch (`dialect/opensearch/`, from Go's `dialect/opensearch`): MySQL-flavou
 - `writeUnaryMinus` is `0 - x`, and `isCompoundUnaryMinus()` parenthesizes it as an operand of arithmetic or unary minus (`Converter.isCompoundUnaryMinusIn`).
 - `writeRegexMatch` wraps the pattern in `[\s\S]*(?:p)[\s\S]*` (`REGEXP` is `Pattern.matches`), a column pattern via `CONCAT`.
 
-`writeArrayMembership` accepts only a single parenthesised literal list. Every feature it cannot express throws `ConversionException("Unsupported dialect feature", …)`. `opensearch/OpenSearchTypeProvider` builds `Schema`s from `GET /<index>/_mapping` JSON (read by the package-private `opensearch/Json`, since the library has no JSON dependency) and is a cel-java `CelTypeProvider`: object fields are structs named by path (`products.dims`), nested fields lists of them.
+`writeArrayMembership` accepts only a single parenthesised literal list. Every feature it cannot express throws `ConversionException("Unsupported dialect feature", …)`. `opensearch/OpenSearchTypeProvider` builds `Schema`s from `GET /<index>/_mapping` JSON (read by the package-private `opensearch/Json`, since the library has no JSON dependency) and is a cel-java `CelTypeProvider`: object fields are structs named by path (`products.dims`; an index name may hold dots, so `findSchema` takes the longest registered index name), nested fields lists of them.
 
 The conformance rows checks run on OpenSearch when `CEL2SQL4J_OPENSEARCH_URL` names a node or `CEL2SQL4J_TEST_OPENSEARCH=1` starts `opensearchproject/opensearch:3.5.0` (`integration/OpenSearchEngine`, which fails a query whose `_explain` has no `root`, i.e. runs on the legacy engine); `OpenSearchFormsIntegrationTest` checks forms the suite does not reach against DuckDB.
 
