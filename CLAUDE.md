@@ -54,37 +54,37 @@ Each dialect package contains:
 - `XxxRegex.java` — RE2 → dialect-native regex conversion with ReDoS protection (except SQLite which doesn't support regex)
 
 Key dialect differences to be aware of:
-| Feature | PostgreSQL | MySQL | SQLite | DuckDB | BigQuery | Spark |
-|---|---|---|---|---|---|---|
-| Param style | `$N` | `?` | `?` | `$N` | `@pN` | `?` |
-| String literal escapes | `'` → `''` | `\` → `\\`, `'` → `''` | `'` → `''` | `'` → `''` | `\` → `\\`, `'` → `\'`, newline → `\n` | `\` → `\\`, `'` → `\'` |
-| String concat | `\|\|` | `CONCAT()` | `\|\|` | `\|\|` | `\|\|` | `concat()` |
-| Array type | native | JSON | JSON | native | native | native (`ARRAY<T>`) |
-| Contains | `POSITION()` | `LOCATE()` | `INSTR()` | `CONTAINS()` | `STRPOS()` | `LOCATE()` |
-| Regex | `~` / `~*` | `REGEXP` / `REGEXP_LIKE(x, p, 'i')` | unsupported | `regexp_matches(x, p[, 'i'])` | `REGEXP_CONTAINS()`, `(?i)` kept in the pattern | `RLIKE` (Java regex) |
-| Regex, pattern not a literal | `x ~ p` | `x REGEXP p` | unsupported | `regexp_matches(x, p)` | `REGEXP_CONTAINS(x, p)` | `x RLIKE p` |
-| List concatenation | `\|\|` | `JSON_MERGE_PRESERVE(a, b)` | throws | `\|\|` | `\|\|` | `\|\|` |
-| `reverse()` | `REVERSE` | `REVERSE` | throws | `REVERSE` | `REVERSE` | `REVERSE` |
-| Substring position (`indexOf`) | `POSITION(n IN h)` | `POSITION` | `INSTR(h, n)` | `POSITION` | `STRPOS(h, n)` | `POSITION` |
-| Comprehension element | `x` (`UNNEST(..) AS x`) | `x.value` (`JSON_TABLE(..) AS x`) | `x.value` (`json_each(..) AS x`) | `x` (`AS _t(x)`) | `x` | `x` (`EXPLODE`) |
-| Comprehension over a JSON array | `jsonb_array_elements_text(a)` | `JSON_TABLE(a, ..)` | `json_each(a)` | `UNNEST(CAST(a AS VARCHAR[]))` | `UNNEST(JSON_VALUE_ARRAY(a))` | `EXPLODE(from_json(a, 'ARRAY<STRING>'))` |
-| JSON number | `(v)::numeric` | `(v) + 0` | `(v) + 0` | `(v)::DOUBLE` | `CAST(v AS FLOAT64)` | `(v) + 0` |
-| `split()` | `STRING_TO_ARRAY` | throws | throws | `STRING_SPLIT` | `SPLIT` | `split` |
-| Modulo | `%` | `%` | `%` | `%` | `MOD(x, y)` | `%` |
-| Negative interval | `INTERVAL '-30 MINUTE'` | `INTERVAL -30 MINUTE` | a `datetime()` modifier | `INTERVAL (-30) MINUTE` | `INTERVAL -30 MINUTE` | `INTERVAL -30 MINUTE` |
-| JSON access | `->>` | `->>'$.k'` | `json_extract` | `->>` | `JSON_VALUE` | `get_json_object` |
-| Nested JSON access | `c->'a'->>'b'` | `c->>'$.a.b'` | `json_extract(json_extract(c, '$.a'), '$.b')` | `(c->'a'->>'b')` | `JSON_VALUE(JSON_QUERY(c, '$.a'), '$.b')` | nested `get_json_object` |
-| `int(bool)` | `CAST AS INTEGER` | `CAST AS SIGNED` | `CAST AS INTEGER` | `CAST AS BIGINT` | `CAST AS INT64` | `CAST AS BIGINT` |
-| `string(bool)` | `CAST AS TEXT` | `CASE WHEN x THEN 'true' WHEN NOT x THEN 'false' END` | same as MySQL | `CAST AS VARCHAR` | `CAST AS STRING` | `CAST AS STRING` |
-| String length | `LENGTH()` | `CHAR_LENGTH()` | `LENGTH()` | `LENGTH()` | `LENGTH()` | `LENGTH()` |
-| Bytes length | `LENGTH()` | `LENGTH()` | `LENGTH()` | `octet_length()` | `LENGTH()` | `LENGTH()` |
-| Bytes literal as `size()` operand | `'\xc3ab'::bytea` | `X'c3ab'` | `X'c3ab'` | `'\xC3\xAB'::BLOB` | `b"\303\253"` | `X'C3AB'` |
-| `getDayOfWeek` (0 = Sunday) | `EXTRACT(DOW …)` | `DAYOFWEEK(x) - 1` | `strftime('%w')` | `EXTRACT(DOW …)` | `(EXTRACT(DAYOFWEEK …) - 1)` | `(dayofweek(x) - 1)` |
-| `getDayOfYear` (from 0) | `EXTRACT(DOY …) - 1` | `DAYOFYEAR(x) - 1` | `strftime('%j') - 1` | `EXTRACT(DOY …) - 1` | `EXTRACT(DAYOFYEAR …) - 1` | `EXTRACT(DOY …) - 1` |
-| `getSeconds` (whole) | `FLOOR(EXTRACT(SECOND …))` | `EXTRACT(SECOND …)` | `strftime('%S')` | `EXTRACT(SECOND …)` | `EXTRACT(SECOND …)` | `second(x)` |
-| `getMilliseconds` (0–999) | `FLOOR(EXTRACT(MILLISECONDS …)) % 1000` | `EXTRACT(MICROSECOND …) DIV 1000` | `substr(strftime('%f'), 4)` | `EXTRACT(MILLISECONDS …) % 1000` | `EXTRACT(MILLISECOND …)` | throws |
-| Accessor with a zone | `AT TIME ZONE` | `CONVERT_TZ(x, '+00:00', tz)` | throws | `AT TIME ZONE` | `AT TIME ZONE` | `AT TIME ZONE` |
-| Index advisor | yes | yes | yes | yes | yes | n/a (storage-specific) |
+| Feature | PostgreSQL | MySQL | SQLite | DuckDB | BigQuery | Spark | OpenSearch |
+|---|---|---|---|---|---|---|---|
+| Param style | `$N` | `?` | `?` | `$N` | `@pN` | `?` | `?` |
+| String literal escapes | `'` → `''` | `\` → `\\`, `'` → `''` | `'` → `''` | `'` → `''` | `\` → `\\`, `'` → `\'`, newline → `\n` | `\` → `\\`, `'` → `\'` | `\` → `\\`, `'` → `''` |
+| String concat | `\|\|` | `CONCAT()` | `\|\|` | `\|\|` | `\|\|` | `concat()` | `CONCAT()` |
+| Array type | native | JSON | JSON | native | native | native (`ARRAY<T>`) | none (literal `IN (…)` lists only) |
+| Contains | `POSITION()` | `LOCATE()` | `INSTR()` | `CONTAINS()` | `STRPOS()` | `LOCATE()` | `LOCATE()` |
+| Regex | `~` / `~*` | `REGEXP` / `REGEXP_LIKE(x, p, 'i')` | unsupported | `regexp_matches(x, p[, 'i'])` | `REGEXP_CONTAINS()`, `(?i)` kept in the pattern | `RLIKE` (Java regex) | `(x REGEXP p) = 1`, `(?i)` kept in the pattern |
+| Regex, pattern not a literal | `x ~ p` | `x REGEXP p` | unsupported | `regexp_matches(x, p)` | `REGEXP_CONTAINS(x, p)` | `x RLIKE p` | `(x REGEXP p) = 1` |
+| List concatenation | `\|\|` | `JSON_MERGE_PRESERVE(a, b)` | throws | `\|\|` | `\|\|` | `\|\|` | throws |
+| `reverse()` | `REVERSE` | `REVERSE` | throws | `REVERSE` | `REVERSE` | `REVERSE` | `REVERSE` |
+| Substring position (`indexOf`) | `POSITION(n IN h)` | `POSITION` | `INSTR(h, n)` | `POSITION` | `STRPOS(h, n)` | `POSITION` | `POSITION` |
+| Comprehension element | `x` (`UNNEST(..) AS x`) | `x.value` (`JSON_TABLE(..) AS x`) | `x.value` (`json_each(..) AS x`) | `x` (`AS _t(x)`) | `x` | `x` (`EXPLODE`) | `x` (`parent.nested AS x`) |
+| Comprehension over a JSON array | `jsonb_array_elements_text(a)` | `JSON_TABLE(a, ..)` | `json_each(a)` | `UNNEST(CAST(a AS VARCHAR[]))` | `UNNEST(JSON_VALUE_ARRAY(a))` | `EXPLODE(from_json(a, 'ARRAY<STRING>'))` | the field itself (`parent.nested AS x`) |
+| JSON number | `(v)::numeric` | `(v) + 0` | `(v) + 0` | `(v)::DOUBLE` | `CAST(v AS FLOAT64)` | `(v) + 0` | `(v)` |
+| `split()` | `STRING_TO_ARRAY` | throws | throws | `STRING_SPLIT` | `SPLIT` | `split` | throws |
+| Modulo | `%` | `%` | `%` | `%` | `MOD(x, y)` | `%` | `MOD(x, y)` |
+| Negative interval | `INTERVAL '-30 MINUTE'` | `INTERVAL -30 MINUTE` | a `datetime()` modifier | `INTERVAL (-30) MINUTE` | `INTERVAL -30 MINUTE` | `INTERVAL -30 MINUTE` | `INTERVAL -30 MINUTE` |
+| JSON access | `->>` | `->>'$.k'` | `json_extract` | `->>` | `JSON_VALUE` | `get_json_object` | dot path `c.k` |
+| Nested JSON access | `c->'a'->>'b'` | `c->>'$.a.b'` | `json_extract(json_extract(c, '$.a'), '$.b')` | `(c->'a'->>'b')` | `JSON_VALUE(JSON_QUERY(c, '$.a'), '$.b')` | nested `get_json_object` | `c.a.b` |
+| `int(bool)` | `CAST AS INTEGER` | `CAST AS SIGNED` | `CAST AS INTEGER` | `CAST AS BIGINT` | `CAST AS INT64` | `CAST AS BIGINT` | `CAST AS LONG` |
+| `string(bool)` | `CAST AS TEXT` | `CASE WHEN x THEN 'true' WHEN NOT x THEN 'false' END` | same as MySQL | `CAST AS VARCHAR` | `CAST AS STRING` | `CAST AS STRING` | `CAST AS STRING` |
+| String length | `LENGTH()` | `CHAR_LENGTH()` | `LENGTH()` | `LENGTH()` | `LENGTH()` | `LENGTH()` | `LENGTH()` |
+| Bytes length | `LENGTH()` | `LENGTH()` | `LENGTH()` | `octet_length()` | `LENGTH()` | `LENGTH()` | `LENGTH()` |
+| Bytes literal as `size()` operand | `'\xc3ab'::bytea` | `X'c3ab'` | `X'c3ab'` | `'\xC3\xAB'::BLOB` | `b"\303\253"` | `X'C3AB'` | throws (no bytes literal) |
+| `getDayOfWeek` (0 = Sunday) | `EXTRACT(DOW …)` | `DAYOFWEEK(x) - 1` | `strftime('%w')` | `EXTRACT(DOW …)` | `(EXTRACT(DAYOFWEEK …) - 1)` | `(dayofweek(x) - 1)` | `DAYOFWEEK(x) - 1` |
+| `getDayOfYear` (from 0) | `EXTRACT(DOY …) - 1` | `DAYOFYEAR(x) - 1` | `strftime('%j') - 1` | `EXTRACT(DOY …) - 1` | `EXTRACT(DAYOFYEAR …) - 1` | `EXTRACT(DOY …) - 1` | `DAYOFYEAR(x) - 1` |
+| `getSeconds` (whole) | `FLOOR(EXTRACT(SECOND …))` | `EXTRACT(SECOND …)` | `strftime('%S')` | `EXTRACT(SECOND …)` | `EXTRACT(SECOND …)` | `second(x)` | `EXTRACT(SECOND …)` |
+| `getMilliseconds` (0–999) | `FLOOR(EXTRACT(MILLISECONDS …)) % 1000` | `EXTRACT(MICROSECOND …) DIV 1000` | `substr(strftime('%f'), 4)` | `EXTRACT(MILLISECONDS …) % 1000` | `EXTRACT(MILLISECOND …)` | throws | `FLOOR(MICROSECOND(x) / 1000)` |
+| Accessor with a zone | `AT TIME ZONE` | `CONVERT_TZ(x, '+00:00', tz)` | throws | `AT TIME ZONE` | `AT TIME ZONE` | `AT TIME ZONE` | throws |
+| Index advisor | yes | yes | yes | yes | yes | n/a (storage-specific) | n/a (OpenSearch indexes every field) |
 
 Every value that ends up inside quotes in the SQL text — string constants, `LIKE` patterns, regex patterns, format strings, JSON key names — must go through the dialect's `writeStringLiteral` (or its `escapeStringLiteral` helper), never through hand-written quote doubling. On MySQL, BigQuery and Spark a backslash is an escape character inside a quoted string, so a value ending in `\` would otherwise swallow the closing quote. Regex patterns and format strings are inlined in parameterized mode too.
 
@@ -95,6 +95,8 @@ Timestamp accessors follow the CEL language definition, not the SQL field of the
 JSON columns from a schema: in `product.metadata.brand`, `product.metadata` is the column (written as it is) and `brand` is the first key. `shouldUseJSONPath(expr)` is true only for a step *into* JSON (its operand is the JSON column or a value inside it), never for the column itself. A select chain is written by `Dialect.writeJSONPathAccess` with all its keys at once; only the last step may be a text extraction. The default chains `writeJSONFieldAccess`; MySQL overrides it with one path (`->` is allowed only after a column) and DuckDB parenthesizes a chain of two or more steps (DuckDB 2.0 reads `a->'k'->>'j' = 'v'` as `a->('k'->>('j' = 'v'))`). On DuckDB before 2.0 `->`/`->>` bind more loosely than any operator to their left (`age > 30 AND page->>'title' = 'test'`, `'test' = page->>'title'` are misread), so an access that is an operand of a comparison (`=`, `!=`, `<`…, `IS NULL/TRUE`, `IN`, `= ANY`) goes through `Converter.visitComparisonOperand`, which calls `Dialect.writeJSONComparisonOperand` (DuckDB parenthesizes a single-step access; the default is `writeJSONPathAccess`) everywhere except as the left operand of a comparison that is the whole condition or a whole parenthesized group (`Converter.wholeExpr`: the root, the child that `visitMaybeNested` puts in parentheses, and the predicate in the `WHERE` of a comprehension's subquery, `Converter.visitConditionWithElement`). This is the rule of the suite's SPEC.md, "JSON access on DuckDB": `page->>'title' = 'test'` and `NOT (page->>'title' = 'test')` stay bare, `'test' = (page->>'title')`, `age > 30 AND (page->>'title') = 'test'` and both sides of an `OR` do not. The element of `in` always takes the comparison-operand form (DuckDB `(page->>'title') = ANY([...])`), and an operand of string concatenation goes through `Dialect.writeJSONConcatOperand` (PostgreSQL parenthesizes the right operand, since `->>` and `||` share a precedence; DuckDB uses its comparison-operand form).
 
 JSON values (suite SPEC.md, "JSON numbers", "Lists on SQLite", "Limits"): a JSON access whose CEL type is numeric, or that meets a number, is written by `Dialect.writeJSONNumber` in comparisons and arithmetic (`Converter.visitNumericOperand`; parenthesized under `*`, `/`, `%`). A list held in JSON (`Converter.isJSONArrayValue`; as a comprehension range also a `dyn` value reached through a JSON column, `Converter.isJSONArrayRange`) is the source of a comprehension through `Dialect.writeJSONArrayComprehensionSource` and its `size()` is `writeJSONArrayLength`. The range is read as JSON (`->`; as text on MySQL, `Dialect.readsJSONArrayComprehensionRangeAsText`). Its elements are text unless the comprehension reads a field of its element (`Converter.jsonElementsOf`): then they are JSON values (the `asText=false` overload of `writeJSONArrayComprehensionSource`), the variable is in `Converter.jsonElementVars`, and a field or `has()` under it is a JSON access with the element in place of the column. A reference to a comprehension's element is written by `Dialect.writeComprehensionElement` (`Converter.iterVars` tracks the variables in scope); MySQL and SQLite name the table-function row (`x.value`). When `Dialect.writesComprehensionRangeAsDerivedTable()` (MySQL), a `map()`/`filter()` that is the range of another comprehension is a derived table `(SELECT … AS value FROM …) AS y`. At most three comprehensions nest (`MAX_COMPREHENSION_DEPTH`). `has()` of a nested JSON key is `Dialect.writeJSONExtractPath(w, isJSONB, …)`: `jsonb_extract_path(...) IS NOT NULL` on a PostgreSQL `jsonb` value (the `_text` form is NULL for JSON null) and a chain of `->` on a `json` one. startsWith with a non-literal prefix is `Dialect.writeStartsWithExpression` (LIKE with the prefix escaped by `writeEscapedLikePrefix`); string positions use `writeStringPosition`, reversal `writeReverse`. A start or length of `SUBSTRING` (the operand of `charAt`, both operands of `substring`, the offset of `indexOf` and `lastIndexOf`) goes through `writeSubstringIntArg`: PostgreSQL has `SUBSTRING(text, integer [, integer])` only and no implicit bigint→integer conversion, so it writes an integer literal as it is and casts anything else (a bound `long`, a BIGINT column) with `CAST(x AS INTEGER)`; the other dialects write it unchanged. A `substring()` start that is not a literal is subtracted in the length through `writeSubstringIntSubtrahend` (in parentheses; PostgreSQL's cast already keeps it whole). `indexOf(s, offset)` searches `SUBSTRING(str, offset + 1)` and adds the offset back; a literal offset is folded into the position (`SUBSTRING(str, 4)` for 3), as a literal start of `substring()` is. `lastIndexOf(s, offset)` searches `SUBSTRING(str, 1, offset + LENGTH(s))` and first tests `LENGTH(str) > offset`. For both, a literal negative offset is refused (`INVALID_ARGUMENTS`).
+
+OpenSearch (`dialect/opensearch/`, from Go's `dialect/opensearch`): MySQL-flavoured SQL for the SQL plugin, with no arrays, no JSON functions and no subquery as a value. `Dialect.supportsSubqueryExpressions()` (default true) is false there, so `Converter.visitComprehension` refuses `exists_one`, `map` and `filter`; `writeComprehensionNotExists` throws, so `all()` is refused too; `exists` over a nested field is `EXISTS (SELECT * FROM p.variants AS v WHERE …)`. A boolean column used as a predicate (the whole condition, an operand of `AND`/`OR`/`NOT`, a `CASE WHEN` condition, a comprehension's predicate: `Converter.visitPredicate`) goes through `Dialect.writeBooleanFieldPredicate` (default: bare), which OpenSearch writes `x = true`, since the plugin ignores a bare one. `writeArrayMembership` accepts only a single parenthesised literal list. Every feature it cannot express throws `ConversionException("Unsupported dialect feature", …)`. `opensearch/OpenSearchTypeProvider` builds `Schema`s from `GET /<index>/_mapping` JSON (read by the package-private `opensearch/Json`, since the library has no JSON dependency) and is a cel-java `CelTypeProvider`: object fields are structs named by path (`products.dims`), nested fields lists of them.
 
 Regex: `convertRegex` strips a leading `(?i)` and reports `caseInsensitive`; `writeRegexMatch` must make the match ignore case (PostgreSQL `~*`, MySQL `REGEXP_LIKE(x, p, 'i')` because `REGEXP` follows the column's collation, DuckDB `regexp_matches(x, p, 'i')`, BigQuery puts `(?i)` back, Spark keeps it in the pattern). A pattern that is not a literal goes to `Dialect.writeRegexMatchExpression` unchanged (default PostgreSQL's `~`). List `+` goes through `Dialect.writeListConcat` (default `||`; MySQL `JSON_MERGE_PRESERVE`, because `||` is logical OR there; SQLite throws `Unsupported operation`, since `||` joins JSON text).
 
@@ -116,7 +118,7 @@ Spark notes: regex passes through unchanged (Spark's engine is `java.util.regex`
 
 - **No name-based numeric cast heuristic.** Upstream removed (in v3.7.1) a heuristic that auto-cast identifiers like `score`, `value`, `count` to `numeric`. cel2sql4j has never had that heuristic — explicit `int(x)`/`double(x)` casts are required.
 - **Single `ConversionException` instead of 16 sentinel errors.** Upstream exports `ErrUnsupportedExpression`, `ErrInvalidFieldName`, etc. for `errors.Is`. The Java port uses one exception class with `userMessage` (safe for end users) and `internalDetails` (for logs) — CWE-209 pattern.
-- **No JDBC schema loaders.** Upstream ships per-dialect `*/provider.go` packages that introspect a live JDBC connection to build `Schema` objects. cel2sql4j users construct `Schema` directly from application metadata.
+- **No JDBC schema loaders.** Upstream ships per-dialect `*/provider.go` packages that introspect a live JDBC connection to build `Schema` objects. cel2sql4j users construct `Schema` directly from application metadata. The exception is OpenSearch: `OpenSearchTypeProvider` builds schemas from mapping JSON the caller fetches (Go's provider calls the OpenSearch client itself).
 - **`format()` is dialect-restricted.** PostgreSQL/BigQuery use `FORMAT()`; SQLite/DuckDB use `printf()`; MySQL throws — it has no portable printf-style equivalent. Only `%s`, `%d`, `%f` are accepted.
 
 ## Test Patterns
