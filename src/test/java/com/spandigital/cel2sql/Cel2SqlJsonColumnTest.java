@@ -105,10 +105,10 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(deeper, DUCKDB, "(product.metadata->'a'->'b'->>'c') = 'x'"),
             Arguments.of(deeper, BQ, "JSON_VALUE(JSON_QUERY(JSON_QUERY(product.metadata, '$.a'), '$.b'), '$.c') = 'x'"),
 
-            Arguments.of(size, PG, "COALESCE(jsonb_array_length(product.tags), 0) > 1"),
-            Arguments.of(size, MYSQL, "COALESCE(JSON_LENGTH(product.tags), 0) > 1"),
-            Arguments.of(size, SQLITE, "COALESCE(json_array_length(product.tags), 0) > 1"),
-            Arguments.of(size, DUCKDB, "COALESCE(json_array_length(product.tags), 0) > 1"),
+            Arguments.of(size, PG, "jsonb_array_length(product.tags) > 1"),
+            Arguments.of(size, MYSQL, "JSON_LENGTH(product.tags) > 1"),
+            Arguments.of(size, SQLITE, "json_array_length(product.tags) > 1"),
+            Arguments.of(size, DUCKDB, "json_array_length(product.tags) > 1"),
 
             // A column that is not JSON, and a JSON (not JSONB) column.
             Arguments.of(plain, PG, "product.name = 'Widget'"),
@@ -258,8 +258,8 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(hasOne, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i ? 'sku')"),
             Arguments.of(hasOneJson, PG, "EXISTS (SELECT 1 FROM json_array_elements(product.parts) AS p WHERE p->'sku' IS NOT NULL)"),
             Arguments.of(hasOne, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.items, '$[*]' COLUMNS(value JSON PATH '$')) AS i WHERE JSON_CONTAINS_PATH(i.value, 'one', '$.sku')) > 0"),
-            Arguments.of(allNested, PG, "NOT EXISTS (SELECT 1 FROM json_array_elements(product.parts) AS p WHERE NOT (p->'sku'->'code' IS NOT NULL))"),
-            Arguments.of(allNested, DUCKDB, "NOT EXISTS (SELECT 1 FROM UNNEST(CAST(product.parts AS JSON[])) AS _t(p) WHERE NOT (json_exists(p, '$.sku.code')))"),
+            Arguments.of(allNested, PG, "FALSE NOT IN (SELECT p->'sku'->'code' IS NOT NULL FROM json_array_elements(product.parts) AS p)"),
+            Arguments.of(allNested, DUCKDB, "FALSE NOT IN (SELECT json_exists(p, '$.sku.code') FROM UNNEST(CAST(product.parts AS JSON[])) AS _t(p))"),
             Arguments.of(shadowed, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i ? 'sku' AND EXISTS (SELECT 1 FROM UNNEST(ARRAY['a']) AS i WHERE i = 'a'))"),
             Arguments.of(dynNested, PG, "EXISTS (SELECT 1 FROM json_array_elements_text(product.attributes->'specs'->'finishes') AS f WHERE f = 'matte')"),
             Arguments.of(dynNested, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.attributes->>'$.specs.finishes', '$[*]' COLUMNS(value TEXT PATH '$')) AS f WHERE f.value = 'matte') > 0"),
@@ -288,8 +288,11 @@ class Cel2SqlJsonColumnTest {
         return Stream.of(
             Arguments.of("product.items.exists_one(i, i.color == \"red\")",
                 "(SELECT COUNT(*) FROM " + src + " WHERE i->>'color' = 'red') = 1"),
-            Arguments.of("product.items.all(i, i.color == \"red\")",
-                "NOT EXISTS (SELECT 1 FROM " + src + " WHERE NOT (i->>'color' = 'red'))"),
+            Arguments.of("product.items.all(i, i.color > \"red\")",
+                "FALSE NOT IN (SELECT (i->>'color') > 'red' FROM " + src + ")"),
+            Arguments.of("product.metadata.labels.all(l, l > \"a\")",
+                "CASE WHEN (product.metadata->'labels') IS NOT NULL THEN NOT EXISTS (SELECT 1 FROM "
+                    + "UNNEST(CAST(product.metadata->'labels' AS VARCHAR[])) AS _t(l) WHERE NOT (l > 'a')) END"),
             Arguments.of("size(product.items.filter(i, i.color == \"red\")) > 0",
                 "COALESCE(array_length(ARRAY(SELECT i FROM " + src + " WHERE i->>'color' = 'red')), 0) > 0"),
             Arguments.of("product.items.exists(i, i.color == \"red\" && i.size == \"M\")",
@@ -306,4 +309,68 @@ class Cel2SqlJsonColumnTest {
     void duckDbComprehensionWhereIsAWholeCondition(String cel, String expected) throws Exception {
         assertThat(convert(cel, DUCKDB)).isEqualTo(expected);
     }
+
+    // Missing keys and JSON null (conformance SPEC.md, suite v0.13.0), in positions the suite does
+    // not assert. The suite asserts FALSE NOT IN at the top and NOT (TRUE IN ...); on MySQL 8.0
+    // and 8.4 the other positions are (form) = TRUE, as a semijoin of the bare form selects nothing.
+
+    static Stream<Arguments> missingKeysAndJsonNull() {
+        String pgItems = "jsonb_array_elements(product.items) AS i";
+        String myItems = "JSON_TABLE(product.items, '$[*]' COLUMNS(value JSON PATH '$')) AS i";
+        String notAll = "!product.items.all(i, i.qty < 10)";
+        String existsIsTrue = "product.items.exists(i, i.qty > 5) == true";
+        String underNotOr = "!(product.name == \"Blank\" || product.items.exists(i, i.qty > 5))";
+        String underNotAnd = "!(product.name != \"Blank\" && product.items.exists(i, i.qty > 5))";
+        String allOfKeyList = "!product.metadata.variants.all(v, v.qty > 1)";
+        String numberIn = "!(product.metadata.delta in [5, -1])";
+        return Stream.of(
+            Arguments.of(notAll, PG, "NOT (FALSE NOT IN (SELECT (i->>'qty')::numeric < 10 FROM " + pgItems + "))"),
+            Arguments.of(notAll, MYSQL,
+                "NOT ((FALSE NOT IN (SELECT (i.value->>'$.qty') + 0 < 10 FROM " + myItems + ")) = TRUE)"),
+            Arguments.of(existsIsTrue, PG, "TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM " + pgItems + ") IS TRUE"),
+            Arguments.of(existsIsTrue, MYSQL,
+                "(TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM " + myItems + ")) = TRUE IS TRUE"),
+            // A conjunct below an odd number of NOTs keeps the plain form on MySQL too.
+            Arguments.of(underNotOr, MYSQL, "NOT (product.name = 'Blank' OR TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
+                + myItems + "))"),
+            Arguments.of(underNotAnd, MYSQL, "NOT (product.name != 'Blank' AND (TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
+                + myItems + ")) = TRUE)"),
+            Arguments.of(underNotAnd, PG, "NOT (product.name != 'Blank' AND TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM "
+                + pgItems + "))"),
+            // all() over a list of objects read from a JSON key: guarded, and plain inside the guard.
+            Arguments.of(allOfKeyList, PG, "NOT (CASE WHEN product.metadata->'variants' IS NOT NULL THEN FALSE NOT IN "
+                + "(SELECT (v->>'qty')::numeric > 1 FROM jsonb_array_elements(product.metadata->'variants') AS v) END)"),
+            Arguments.of(allOfKeyList, MYSQL, "NOT (CASE WHEN product.metadata->'$.variants' IS NOT NULL THEN FALSE NOT IN "
+                + "(SELECT (v.value->>'$.qty') + 0 > 1 FROM JSON_TABLE(product.metadata->>'$.variants', '$[*]' "
+                + "COLUMNS(value JSON PATH '$')) AS v) END)"),
+            // A dyn JSON number in a list of numbers is a number, tested for JSON null away from the top.
+            Arguments.of("product.metadata.delta in [5, -1]", PG,
+                "(product.metadata->>'delta')::numeric = ANY(ARRAY[5, -1])"),
+            Arguments.of(numberIn, PG, "NOT (CASE WHEN jsonb_typeof(product.metadata->'delta') = 'null' THEN FALSE "
+                + "ELSE (product.metadata->>'delta')::numeric = ANY(ARRAY[5, -1]) END)"),
+            Arguments.of(numberIn, SQLITE, "NOT (CASE WHEN json_type(product.metadata, '$.delta') = 'null' THEN FALSE "
+                + "ELSE (json_extract(product.metadata, '$.delta')) + 0 IN (SELECT value FROM json_each(json_array(5, -1))) END)"),
+            Arguments.of(numberIn, DUCKDB, "NOT (CASE WHEN json_type(product.metadata->'delta') = 'NULL' THEN FALSE "
+                + "ELSE (product.metadata->>'delta')::DOUBLE = ANY([5, -1]) END)"),
+            // A field of a JSON column two keys down, and of a json (not jsonb) column.
+            Arguments.of("product.metadata.specs.color != \"red\"", PG,
+                "CASE WHEN jsonb_typeof(product.metadata->'specs'->'color') = 'null' THEN TRUE "
+                    + "ELSE product.metadata->'specs'->>'color' != 'red' END"),
+            Arguments.of("product.metadata.specs.color != \"red\"", SQLITE,
+                "CASE WHEN json_type(json_extract(product.metadata, '$.specs'), '$.color') = 'null' THEN TRUE "
+                    + "ELSE json_extract(json_extract(product.metadata, '$.specs'), '$.color') != 'red' END"),
+            Arguments.of("product.attributes.size != \"M\"", PG,
+                "CASE WHEN json_typeof(product.attributes->'size') = 'null' THEN TRUE "
+                    + "ELSE product.attributes->>'size' != 'M' END"),
+            // map() and filter() of [] are the empty list.
+            Arguments.of("[].map(x, x).filter(y, y != \"a\").exists(z, z == product.name) || product.name == \"b\"",
+                PG, "FALSE OR product.name = 'b'"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("missingKeysAndJsonNull")
+    void missingKeysAndJsonNull(String cel, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).isEqualTo(expected);
+    }
 }
+

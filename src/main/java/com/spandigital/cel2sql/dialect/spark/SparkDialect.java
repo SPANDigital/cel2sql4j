@@ -227,9 +227,33 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("COALESCE(size(from_json(");
+        // size(NULL) is NULL with ANSI mode, the default from Spark 4.0: a missing list is not 0.
+        w.append("size(from_json(");
         writeExpr.write();
-        w.append(", 'ARRAY<STRING>')), 0)");
+        w.append(", 'ARRAY<STRING>'))");
+    }
+
+    /**
+     * {@code is_variant_null(variant_get(parse_json(x), '$.k'))} (Spark 4.0 or later): true for a
+     * JSON null and false for a missing key, where the {@code CASE} takes its {@code ELSE}, which
+     * is NULL there.
+     */
+    @Override
+    public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
+            throws ConversionException {
+        w.append("is_variant_null(variant_get(parse_json(");
+        writeBase.write();
+        w.append("), '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append("'))");
+    }
+
+    /** {@code array_contains} is NULL when the array or the value is NULL. */
+    @Override
+    public boolean jsonArrayMembershipIsNullSafe() {
+        return true;
     }
 
     @Override

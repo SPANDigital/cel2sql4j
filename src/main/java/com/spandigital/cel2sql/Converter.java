@@ -227,6 +227,18 @@ class Converter {
     // the same expression, which decides whether a JSON access may be left bare (see
     // Dialect.writeJSONComparisonOperand).
     private CelExpr wholeExpr;
+    // The ids of the conditions at the top: nothing but AND and OR stands between them and the
+    // top of the WHERE clause, or of the WHERE of a comprehension's subquery. There FALSE and
+    // NULL select the same rows; anywhere else a condition must be NULL exactly where CEL fails
+    // (cel2sql-conformance SPEC.md, "Missing keys and JSON null").
+    private final Set<Long> topExprs = new java.util.HashSet<>();
+    // The ids of the operands of NOT.
+    private final Set<Long> notOperands = new java.util.HashSet<>();
+    // The ids of the conditions that are a conjunct of the WHERE clause, or of a comprehension
+    // subquery's WHERE, once the NOTs above them are pushed down: nothing but NOT, AND below an
+    // even number of NOTs and OR below an odd one stands between them and the top. The value is
+    // the number of NOTs (see Dialect.anyOfSubqueryNeedsTruthTest).
+    private final Map<Long, Integer> negations = new HashMap<>();
 
     // Maximum length of a byte literal that may be inlined into SQL. Each
     // byte expands to roughly 4 characters (e.g. \xDE), so 10 000 bytes ≈ 40 KB
@@ -262,6 +274,8 @@ class Converter {
      */
     String convert() throws ConversionException {
         wholeExpr = ast.getExpr();
+        topExprs.add(ast.getExpr().id());
+        negations.put(ast.getExpr().id(), 0);
         visitPredicate(ast.getExpr());
         return str.toString();
     }
@@ -854,10 +868,18 @@ class Converter {
             case NOT_STRICTLY_FALSE -> {
                 // Unwrap @not_strictly_false - just visit the inner expression
                 if (!call.args().isEmpty()) {
+                    CelExpr arg = call.args().get(0);
                     if (wholeExpr == expr) {
-                        wholeExpr = call.args().get(0);
+                        wholeExpr = arg;
                     }
-                    visit(call.args().get(0));
+                    if (topExprs.contains(expr.id())) {
+                        topExprs.add(arg.id());
+                    }
+                    if (notOperands.contains(expr.id())) {
+                        notOperands.add(arg.id());
+                    }
+                    propagateNegations(expr, arg, false, -1);
+                    visit(arg);
                 }
             }
             default -> visitCallFunc(expr);
@@ -904,6 +926,14 @@ class Converter {
                 andOperands.add(lhs.id());
                 andOperands.add(rhs.id());
             }
+            if (topExprs.contains(expr.id())) {
+                topExprs.add(lhs.id());
+                topExprs.add(rhs.id());
+            }
+            // AND keeps its operands conjuncts below an even number of NOTs, OR below an odd one.
+            int parity = LOGICAL_AND.equals(fun) ? 0 : 1;
+            propagateNegations(expr, lhs, false, parity);
+            propagateNegations(expr, rhs, false, parity);
             visitPredicateOperand(expr, lhs);
             str.append(' ').append(sqlOp).append(' ');
             visitPredicateOperand(expr, rhs);
@@ -955,6 +985,19 @@ class Converter {
             return;
         }
 
+        // == of a dyn JSON value away from the top, and its != everywhere, test for JSON null
+        // first (SPEC.md, "Missing keys and JSON null"): CEL's null == "x" is false and
+        // null != "x" true, where SQL gives NULL.
+        CelExpr dyn = jsonNullOperand(lhs, rhs);
+        if (dyn != null && (!isEquals || !topExprs.contains(expr.id()))) {
+            writeJSONNullGuarded(dyn, !isEquals, () -> writeEquality(expr, lhs, rhs, isEquals));
+            return;
+        }
+        writeEquality(expr, lhs, rhs, isEquals);
+    }
+
+    /** {@code lhs = rhs} or {@code lhs != rhs}, a JSON number converted. */
+    private void writeEquality(CelExpr expr, CelExpr lhs, CelExpr rhs, boolean isEquals) throws ConversionException {
         // Handle JSON field comparison with numeric cast
         if (isJSONFieldRequiringCast(lhs, rhs) || isJSONFieldRequiringCast(rhs, lhs)) {
             visitJSONComparisonWithCast(expr, lhs, rhs, isEquals ? "=" : "!=");
@@ -965,6 +1008,65 @@ class Converter {
         visitComparisonOperand(expr, lhs, true);
         str.append(isEquals ? " = " : " != ");
         visitComparisonOperand(expr, rhs, false);
+    }
+
+    /**
+     * Whether {@code expr} is a value read from a JSON key whose CEL type is {@code dyn}: a field
+     * of a JSON column or of an element of a JSON list, which may be JSON null. A value of a
+     * {@code map<K,V>} variable has the type {@code V} and is not one.
+     */
+    private boolean isDynJSONValue(CelExpr expr) {
+        CelType type = getType(expr);
+        if (type == null || type.kind() != CelKind.DYN) {
+            return false;
+        }
+        return (expr.getKind() == Kind.SELECT && !expr.select().testOnly() && shouldUseJSONPath(expr))
+                || isSingleStepJSONIndex(expr);
+    }
+
+    /** The operand of a comparison that is a dyn JSON value ({@link #isDynJSONValue}) if exactly one is, else null. */
+    private CelExpr jsonNullOperand(CelExpr lhs, CelExpr rhs) {
+        boolean lhsDyn = isDynJSONValue(lhs);
+        boolean rhsDyn = isDynJSONValue(rhs);
+        if (lhsDyn == rhsDyn) {
+            return null;
+        }
+        return lhsDyn ? lhs : rhs;
+    }
+
+    /**
+     * Writes {@code CASE WHEN <value is JSON null> THEN <ifNull> ELSE <comparison> END}
+     * (SPEC.md, "Missing keys and JSON null") for the dyn JSON value {@code value}. A missing key
+     * gives a NULL type, so the {@code ELSE}, and NULL, as CEL fails there. The test is
+     * {@link Dialect#writeJSONNullTest}, which fails where the dialect has none (OpenSearch).
+     * The comparison is not at the start of a condition ({@link #wholeExpr}).
+     */
+    private void writeJSONNullGuarded(CelExpr value, boolean ifNull, SqlWriter writeComparison)
+            throws ConversionException {
+        List<String> path = new ArrayList<>();
+        CelExpr base;
+        if (value.getKind() == Kind.SELECT) {
+            base = value;
+            while (base.getKind() == Kind.SELECT && shouldUseJSONPath(base)) {
+                path.add(0, base.select().field());
+                base = base.select().operand();
+            }
+        } else {
+            base = value.call().args().get(0);
+            path.add(value.call().args().get(1).constant().stringValue());
+        }
+        CelExpr root = base;
+        str.append("CASE WHEN ");
+        dialect.writeJSONNullTest(str, () -> visit(root), path, isJSONBValue(value));
+        str.append(ifNull ? " THEN TRUE ELSE " : " THEN FALSE ELSE ");
+        CelExpr outer = wholeExpr;
+        wholeExpr = null;
+        try {
+            writeComparison.write();
+        } finally {
+            wholeExpr = outer;
+        }
+        str.append(" END");
     }
 
     /**
@@ -1132,6 +1234,8 @@ class Converter {
             visitNegated(arg, andOperands.contains(expr.id()));
             return;
         }
+        notOperands.add(arg.id());
+        propagateNegations(expr, arg, true, -1);
         str.append("NOT ");
         visitPredicateOperand(expr, arg);
     }
@@ -1187,6 +1291,19 @@ class Converter {
     }
 
     private void writeNegated(CelExpr expr, boolean inAnd) throws ConversionException {
+        if (isJSONValueInEmptyList(expr)) {
+            // !(x in []) fails in CEL only where x is missing: x IS NOT NULL. A dyn value may be
+            // JSON null, which no test of the field tells from a missing key (SPEC.md, "Missing
+            // keys and JSON null").
+            CelExpr elem = expr.call().args().get(0);
+            if (isDynJSONValue(elem)) {
+                throw unsupportedFeature("the " + dialect.name() + " dialect cannot tell a JSON null from a "
+                        + "missing key");
+            }
+            visitInElement(expr, elem);
+            str.append(" IS NOT NULL");
+            return;
+        }
         Boolean constant = constantCondition(expr);
         if (constant != null) {
             // A constant condition is negated as the other constant.
@@ -1298,14 +1415,22 @@ class Converter {
                     + "or strings on the " + dialect.name() + " dialect");
         }
         List<CelExpr> elements = collection.list().elements();
-        for (int i = 0; i < elements.size(); i++) {
-            if (i > 0) {
-                str.append(" AND ");
+        SqlWriter writeConjunction = () -> {
+            for (int i = 0; i < elements.size(); i++) {
+                if (i > 0) {
+                    str.append(" AND ");
+                }
+                visitInElement(in, elem);
+                str.append(" != ");
+                visit(elements.get(i));
             }
-            visitInElement(in, elem);
-            str.append(" != ");
-            visit(elements.get(i));
+        };
+        if (isDynJSONValue(elem)) {
+            // CEL's !(null in [...]) is true.
+            writeJSONNullGuarded(elem, true, writeConjunction);
+            return;
         }
+        writeConjunction.write();
     }
 
     /** Whether {@code expr} is a string, int, uint or double literal. */
@@ -1422,19 +1547,36 @@ class Converter {
         CelCall call = expr.call();
         CelExpr elem = call.args().get(0);
         CelExpr collection = call.args().get(1);
+        boolean top = topExprs.contains(expr.id());
+        if (!top && isDynJSONValue(elem)) {
+            // x in list is false for a JSON null x (SPEC.md, "Missing keys and JSON null").
+            writeJSONNullGuarded(elem, false, () -> writeIn(expr, elem, collection, false));
+            return;
+        }
+        writeIn(expr, elem, collection, top);
+    }
 
+    /** Writes {@code elem in collection}; {@code top} when it is at the top ({@link #topExprs}). */
+    private void writeIn(CelExpr expr, CelExpr elem, CelExpr collection, boolean top) throws ConversionException {
         CelType collectionType = getType(collection);
 
-        // x in [] is false whatever x is (SPEC.md, "Empty lists"); where it is a condition,
-        // visitPredicate has written it already.
-        if (isEmptyListLiteral(collection)) {
+        // x in [] is false whatever x is (SPEC.md, "Empty lists"); where it is a condition at
+        // the top, visitPredicate has written it already. Away from the top a JSON value that may
+        // be missing is not: CEL fails on it ("Missing keys and JSON null").
+        if (isEmptyListValue(collection)) {
+            if (!top && isJSONValueElement(elem)) {
+                str.append("CASE WHEN ");
+                visitInElement(expr, elem);
+                str.append(" IS NOT NULL THEN FALSE END");
+                return;
+            }
             str.append("FALSE");
             return;
         }
 
         // Check if the collection is a JSON array field
         if (shouldUseJSONPath(collection)) {
-            visitInJSONArray(expr, elem, collection);
+            visitInJSONArray(expr, elem, collection, top);
             return;
         }
 
@@ -1445,7 +1587,7 @@ class Converter {
             if (tf != null) {
                 FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
                 if (fieldSchema != null && (fieldSchema.isJSON() || fieldSchema.isJSONB())) {
-                    visitInJSONArray(expr, elem, collection);
+                    visitInJSONArray(expr, elem, collection, top);
                     return;
                 }
             }
@@ -1513,9 +1655,15 @@ class Converter {
     }
 
     /**
-     * Handles IN for JSON arrays: elem = ANY(ARRAY(SELECT jsonb_array_elements_text(...)))
+     * Handles IN for JSON arrays: elem = ANY(ARRAY(SELECT jsonb_array_elements_text(...))).
+     * Away from the {@code top}, membership in a list read from a JSON key ({@link #isJSONKeyList})
+     * is guarded, as the list is NULL where the key is missing: {@code CASE WHEN <list> IS NOT
+     * NULL THEN ... END}, with {@code <value> IS NOT NULL AND} first for a JSON value (SPEC.md,
+     * "Missing keys and JSON null"), unless the dialect's form is NULL for a NULL list or value
+     * already ({@link Dialect#jsonArrayMembershipIsNullSafe}).
      */
-    private void visitInJSONArray(CelExpr in, CelExpr elem, CelExpr collection) throws ConversionException {
+    private void visitInJSONArray(CelExpr in, CelExpr elem, CelExpr collection, boolean top)
+            throws ConversionException {
         TableAndField tf = getTableAndFieldFromSelectChain(collection);
         if (tf != null) {
             FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
@@ -1526,28 +1674,70 @@ class Converter {
                 SqlWriter writeArray = shouldUseJSONPath(collection) && collection.getKind() == Kind.SELECT
                         ? () -> visitJSONSelect(collection, false)
                         : () -> visit(collection);
-                if (isJSONValueElement(elem)) {
-                    dialect.writeJSONValueInJSONArray(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
-                } else {
-                    dialect.writeJSONArrayMembership(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
-                }
+                writeJSONListGuarded(in, elem, collection, top, () -> {
+                    if (isJSONValueElement(elem)) {
+                        dialect.writeJSONValueInJSONArray(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
+                    } else {
+                        dialect.writeJSONArrayMembership(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
+                    }
+                });
                 return;
             }
         }
 
         // If no schema found, try nested JSON access
         if (isNestedJSONAccess(collection)) {
-            if (isJSONValueElement(elem)) {
-                dialect.writeJSONValueInJSONArray(str, null, () -> visitInElement(in, elem), () -> visit(collection));
-            } else {
-                dialect.writeNestedJSONArrayMembership(str, () -> visitInElement(in, elem),
-                        () -> visit(collection));
-            }
+            writeJSONListGuarded(in, elem, collection, top, () -> {
+                if (isJSONValueElement(elem)) {
+                    dialect.writeJSONValueInJSONArray(str, null, () -> visitInElement(in, elem),
+                            () -> visit(collection));
+                } else {
+                    dialect.writeNestedJSONArrayMembership(str, () -> visitInElement(in, elem),
+                            () -> visit(collection));
+                }
+            });
             return;
         }
 
         // Fallback to standard array membership
         writeArrayMembership(in, elem, () -> visit(collection));
+    }
+
+    /** Writes the membership {@code writeForm} writes, guarded as {@link #visitInJSONArray} says. */
+    private void writeJSONListGuarded(CelExpr in, CelExpr elem, CelExpr collection, boolean top, SqlWriter writeForm)
+            throws ConversionException {
+        if (top || dialect.jsonArrayMembershipIsNullSafe() || !isJSONKeyList(collection)) {
+            writeForm.write();
+            return;
+        }
+        str.append("CASE WHEN ");
+        if (isJSONValueElement(elem)) {
+            visitInElement(in, elem);
+            str.append(" IS NOT NULL AND ");
+        }
+        writeJSONKeyListGuard(collection);
+        str.append(" THEN ");
+        writeForm.write();
+        str.append(" END");
+    }
+
+    /**
+     * Whether {@code expr} is a list read from a JSON key ({@code doc.labels},
+     * {@code product.metadata.labels}, a field of a JSON element), which is NULL where the key is
+     * missing; not a JSON column itself ({@code product.tags}).
+     */
+    private boolean isJSONKeyList(CelExpr expr) {
+        return expr.getKind() == Kind.SELECT && !expr.select().testOnly() && shouldUseJSONPath(expr);
+    }
+
+    /**
+     * Writes {@code <list> IS NOT NULL} for a list read from a JSON key, the list read as JSON.
+     * On DuckDB {@code IS NOT NULL} binds more tightly than {@code ->}, so the access is written
+     * as a comparison operand, in parentheses.
+     */
+    private void writeJSONKeyListGuard(CelExpr list) throws ConversionException {
+        visitJSONSelect(list, false, true);
+        str.append(" IS NOT NULL");
     }
 
     // ========================================================================
@@ -2629,7 +2819,7 @@ class Converter {
                     throw unsupportedComprehension(kind.name().toLowerCase(java.util.Locale.ROOT)
                             + "() has no form without a subquery");
                 }
-                writeExistsAsFieldPredicate(comp, negated);
+                writeExistsAsFieldPredicate(comp, negated, topExprs.contains(expr.id()));
                 return;
             }
             if (negated) {
@@ -2645,8 +2835,8 @@ class Converter {
                                     + "expression, which the " + dialect.name() + " dialect does not support");
                 }
                 switch (kind) {
-                    case ALL -> visitComprehensionAll(comp);
-                    case EXISTS -> visitComprehensionExists(comp);
+                    case ALL -> writeExistsOrAll(comp, true, expr.id());
+                    case EXISTS -> writeExistsOrAll(comp, false, expr.id());
                     case EXISTS_ONE -> visitComprehensionExistsOne(comp);
                     case MAP -> visitComprehensionMap(comp);
                     case FILTER -> visitComprehensionFilter(comp);
@@ -2692,7 +2882,8 @@ class Converter {
      * A list held in JSON compared with a number is a JSON number ({@link Dialect#writeJSONNumber}).
      * Anything else fails with "Unsupported dialect feature".
      */
-    private void writeExistsAsFieldPredicate(CelComprehension comp, boolean negated) throws ConversionException {
+    private void writeExistsAsFieldPredicate(CelComprehension comp, boolean negated, boolean top)
+            throws ConversionException {
         CelExpr range = comp.iterRange();
         String iterVar = comp.iterVar();
         CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
@@ -2707,6 +2898,10 @@ class Converter {
             if (elements.isEmpty()) {
                 throw unsupportedComprehension("exists() over an empty list");
             }
+            if (top) {
+                // Operands of OR: at the top if the exists() is.
+                topExprs.add(predicate.id());
+            }
             str.append('(');
             for (int i = 0; i < elements.size(); i++) {
                 if (i > 0) {
@@ -2716,6 +2911,11 @@ class Converter {
             }
             str.append(')');
             return;
+        }
+        if (negated && isJSONKeyList(range)) {
+            // A missing list and an empty one both have no values, and the must_not of NOT
+            // selects both (SPEC.md, "Missing keys and JSON null").
+            throw unsupportedComprehension("a negated exists() over a list read from a JSON key");
         }
         ElementComparison comparison = elementComparison(iterVar, predicate);
         if (comparison == null || !isFieldPath(range)) {
@@ -3144,36 +3344,77 @@ class Converter {
     // ========================================================================
 
     /**
-     * Converts list.all(x, predicate) to:
-     * NOT EXISTS (SELECT 1 FROM UNNEST(list) AS x WHERE NOT (predicate))
+     * Writes {@code all()} or {@code exists()} (SPEC.md, "Missing keys and JSON null"); {@code id}
+     * is the comprehension's.
+     *
+     * <p>At the top ({@link #topExprs}), {@code exists()} is
+     * {@code EXISTS (SELECT 1 FROM <source> WHERE p)}; {@code all()} is
+     * {@code NOT EXISTS (SELECT 1 FROM <source> WHERE NOT (p))}, each in the dialect's form. Over a
+     * list of objects whose predicate reads a field of the element ({@link #jsonElementsOf}), NULL
+     * where the element lacks the field, {@code exists()} away from the top is
+     * {@code TRUE IN (SELECT p FROM <source>)} and {@code all()} always
+     * {@code FALSE NOT IN (SELECT p FROM <source>)}: SQL's {@code IN} is NULL where no element
+     * decides and one is NULL, as CEL fails there. Over a list read from a JSON key
+     * ({@link #isJSONKeyList}), NULL where the key is missing, {@code all()}, and {@code exists()}
+     * away from the top, are guarded: {@code CASE WHEN <list> IS NOT NULL THEN ... END}. The
+     * operand of {@code NOT} is then parenthesized.</p>
+     *
+     * <p>Where {@link Dialect#anyOfSubqueryNeedsTruthTest} (MySQL), an {@code IN} form is written
+     * {@code (<form>) = TRUE} except as a conjunct of the {@code WHERE} ({@link #negations}) that
+     * selects the rows the subquery does not match ({@code TRUE IN} below an odd number of NOTs,
+     * {@code FALSE NOT IN} below an even one), and inside the guard.</p>
      */
-    private void visitComprehensionAll(CelComprehension comp) throws ConversionException {
+    private void writeExistsOrAll(CelComprehension comp, boolean isAll, long id) throws ConversionException {
         CelExpr iterRange = comp.iterRange();
         String iterVar = comp.iterVar();
         CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
-
-        dialect.writeComprehensionNotExists(str, () -> {
+        boolean top = !isAll && topExprs.contains(id);
+        boolean anyOf = !top && jsonElementsOf(comp) != null;
+        boolean guard = !top && isJSONKeyList(iterRange);
+        boolean parens = notOperands.contains(id) && (anyOf || guard);
+        if (parens) {
+            str.append('(');
+        }
+        if (guard) {
+            str.append("CASE WHEN ");
+            writeJSONKeyListGuard(iterRange);
+            str.append(" THEN ");
+        }
+        if (anyOf) {
+            Integer count = negations.get(id);
+            boolean plain = guard || (count != null && count % 2 == (isAll ? 0 : 1));
+            boolean truthTest = !plain && dialect.anyOfSubqueryNeedsTruthTest();
+            if (truthTest) {
+                str.append('(');
+            }
+            str.append(isAll ? "FALSE NOT IN (SELECT " : "TRUE IN (SELECT ");
+            visitSelectedPredicate(iterVar, predicate);
+            str.append(" FROM ");
             writeComprehensionSource(iterRange, iterVar);
-            str.append(" WHERE NOT (");
-            visitConditionWithElement(iterVar, predicate);
             str.append(')');
-        });
-    }
-
-    /**
-     * Converts list.exists(x, predicate) to:
-     * EXISTS (SELECT 1 FROM UNNEST(list) AS x WHERE predicate)
-     */
-    private void visitComprehensionExists(CelComprehension comp) throws ConversionException {
-        CelExpr iterRange = comp.iterRange();
-        String iterVar = comp.iterVar();
-        CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
-
-        dialect.writeComprehensionExists(str, () -> {
-            writeComprehensionSource(iterRange, iterVar);
-            str.append(" WHERE ");
-            visitConditionWithElement(iterVar, predicate);
-        });
+            if (truthTest) {
+                str.append(") = TRUE");
+            }
+        } else if (isAll) {
+            dialect.writeComprehensionNotExists(str, () -> {
+                writeComprehensionSource(iterRange, iterVar);
+                str.append(" WHERE NOT (");
+                visitConditionWithElement(iterVar, predicate, false);
+                str.append(')');
+            });
+        } else {
+            dialect.writeComprehensionExists(str, () -> {
+                writeComprehensionSource(iterRange, iterVar);
+                str.append(" WHERE ");
+                visitConditionWithElement(iterVar, predicate, true);
+            });
+        }
+        if (guard) {
+            str.append(" END");
+        }
+        if (parens) {
+            str.append(')');
+        }
     }
 
     /**
@@ -3188,7 +3429,7 @@ class Converter {
         str.append("(SELECT COUNT(*) FROM ");
         writeComprehensionSource(iterRange, iterVar);
         str.append(" WHERE ");
-        visitConditionWithElement(iterVar, predicate);
+        visitConditionWithElement(iterVar, predicate, true);
         str.append(") = 1");
     }
 
@@ -3224,7 +3465,7 @@ class Converter {
         str.append(" FROM ");
         writeComprehensionSource(iterRange, iterVar);
         str.append(" WHERE ");
-        visitConditionWithElement(iterVar, predicate);
+        visitConditionWithElement(iterVar, predicate, true);
         str.append(')');
     }
 
@@ -3234,9 +3475,32 @@ class Converter {
      * ({@link #wholeExpr}): nothing precedes its first token, so a JSON access that begins it is
      * left bare on DuckDB, {@code ... AS _t(v) WHERE v->>'color' = 'red'}.
      */
-    private void visitConditionWithElement(String iterVar, CelExpr predicate) throws ConversionException {
+    private void visitConditionWithElement(String iterVar, CelExpr predicate, boolean top)
+            throws ConversionException {
+        // After WHERE the predicate is at the top; inside the NOT (...) of all() it is not.
+        if (top) {
+            topExprs.add(predicate.id());
+        }
+        negations.put(predicate.id(), top ? 0 : 1);
         CelExpr outer = wholeExpr;
         wholeExpr = predicate;
+        iterVars.push(iterVar);
+        try {
+            visitPredicate(predicate);
+        } finally {
+            iterVars.pop();
+            wholeExpr = outer;
+        }
+    }
+
+    /**
+     * Writes the predicate of a comprehension as the value selected by
+     * {@code TRUE IN (SELECT p FROM ...)}: not at the top, and not at the start of a condition
+     * ({@link #wholeExpr}).
+     */
+    private void visitSelectedPredicate(String iterVar, CelExpr predicate) throws ConversionException {
+        CelExpr outer = wholeExpr;
+        wholeExpr = null;
         iterVars.push(iterVar);
         try {
             visitPredicate(predicate);
@@ -3323,7 +3587,7 @@ class Converter {
         writeComprehensionSource(inner.iterRange(), inner.iterVar());
         if (kind == ComprehensionKind.FILTER) {
             str.append(" WHERE ");
-            visitConditionWithElement(inner.iterVar(), extractFilterPredicate(inner.loopStep()));
+            visitConditionWithElement(inner.iterVar(), extractFilterPredicate(inner.loopStep()), true);
         }
         str.append(')');
     }
@@ -3728,7 +3992,7 @@ class Converter {
      * comparison ({@code active = true} on OpenSearch).
      */
     private void visitPredicate(CelExpr expr) throws ConversionException {
-        Boolean constant = constantCondition(expr);
+        Boolean constant = conditionConstant(expr);
         if (constant != null) {
             dialect.writeConstantCondition(str, constant);
             return;
@@ -3746,7 +4010,7 @@ class Converter {
      * {@link #visitMaybeNested}.
      */
     private void visitPredicateOperand(CelExpr parent, CelExpr child) throws ConversionException {
-        if (isBooleanField(child) || constantCondition(child) != null) {
+        if (isBooleanField(child) || conditionConstant(child) != null) {
             visitPredicate(child);
             return;
         }
@@ -3767,7 +4031,7 @@ class Converter {
             case CALL -> {
                 CelCall call = expr.call();
                 if ((IN.equals(call.function()) || OLD_IN.equals(call.function())) && call.args().size() == 2
-                        && isEmptyListLiteral(call.args().get(1))) {
+                        && isEmptyListValue(call.args().get(1))) {
                     return false;
                 }
                 return null;
@@ -3786,7 +4050,7 @@ class Converter {
      * empty list literal, else null.
      */
     private Boolean emptyListComprehensionValue(CelComprehension comp) {
-        if (!isEmptyListLiteral(comp.iterRange())) {
+        if (!isEmptyListValue(comp.iterRange())) {
             return null;
         }
         return switch (identifyComprehension(comp)) {
@@ -3796,8 +4060,55 @@ class Converter {
         };
     }
 
-    private static boolean isEmptyListLiteral(CelExpr expr) {
-        return expr.getKind() == Kind.LIST && expr.list().elements().isEmpty();
+    /**
+     * Whether {@code expr} is the empty list: the literal {@code []}, or {@code map()} or
+     * {@code filter()} of one (SPEC.md, "Empty lists").
+     */
+    private boolean isEmptyListValue(CelExpr expr) {
+        if (expr.getKind() == Kind.LIST) {
+            return expr.list().elements().isEmpty();
+        }
+        if (expr.getKind() != Kind.COMPREHENSION) {
+            return false;
+        }
+        ComprehensionKind kind = identifyComprehension(expr.comprehension());
+        return (kind == ComprehensionKind.MAP || kind == ComprehensionKind.FILTER)
+                && isEmptyListValue(expr.comprehension().iterRange());
+    }
+
+    /**
+     * {@link #constantCondition}, except for {@code x in []} away from the top ({@link #topExprs})
+     * where {@code x} is a JSON value that may be missing: CEL fails on it there, and the SQL must
+     * be NULL (SPEC.md, "Missing keys and JSON null").
+     */
+    private Boolean conditionConstant(CelExpr expr) {
+        Boolean constant = constantCondition(expr);
+        if (constant != null && !topExprs.contains(expr.id()) && isJSONValueInEmptyList(expr)) {
+            return null;
+        }
+        return constant;
+    }
+
+    /** Whether {@code expr} is {@code x in []} where {@code x} is a JSON value ({@link #isJSONValueElement}). */
+    private boolean isJSONValueInEmptyList(CelExpr expr) {
+        if (expr.getKind() != Kind.CALL) {
+            return false;
+        }
+        CelCall call = expr.call();
+        return (IN.equals(call.function()) || OLD_IN.equals(call.function())) && call.args().size() == 2
+                && isEmptyListValue(call.args().get(1)) && isJSONValueElement(call.args().get(0));
+    }
+
+    /**
+     * Records {@code child} in {@link #negations} where {@code parent} is, with one more NOT if
+     * {@code negate}; with {@code parity} 0 or 1, only where the parent's count of NOTs is even or
+     * odd (-1: whatever it is).
+     */
+    private void propagateNegations(CelExpr parent, CelExpr child, boolean negate, int parity) {
+        Integer count = negations.get(parent.id());
+        if (count != null && (parity < 0 || count % 2 == parity)) {
+            negations.put(child.id(), count + (negate ? 1 : 0));
+        }
     }
 
     /**
@@ -3882,9 +4193,32 @@ class Converter {
      * (cel2sql-conformance {@code json/json_in_list}).
      */
     private void visitInElement(CelExpr in, CelExpr elem) throws ConversionException {
+        if (isJSONNumberElement(in, elem)) {
+            dialect.writeJSONNumber(str, () -> visit(elem));
+            return;
+        }
         if (!visitJSONComparisonOperand(in, elem, false)) {
             visit(elem);
         }
+    }
+
+    /**
+     * Whether the element of {@code elem in list} is a JSON number: a JSON value whose CEL type
+     * is a number, or that is sought in a list of numbers not held in JSON (SPEC.md, "JSON
+     * numbers"): {@code (x->>'k')::numeric = ANY(ARRAY[1, 5])}.
+     */
+    private boolean isJSONNumberElement(CelExpr in, CelExpr elem) {
+        if (in.getKind() != Kind.CALL || in.call().args().size() != 2 || !isJSONValueElement(elem)) {
+            return false;
+        }
+        CelExpr collection = in.call().args().get(1);
+        if (shouldUseJSONPath(collection) || isJSONArrayValue(collection)) {
+            return false;
+        }
+        if (isNumericType(getType(elem))) {
+            return true;
+        }
+        return getType(collection) instanceof ListType listType && isNumericType(listType.elemType());
     }
 
     /**

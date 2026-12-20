@@ -212,9 +212,27 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("COALESCE(json_array_length(");
+        // The length of an empty JSON array is 0; a missing list stays NULL.
+        w.append("json_array_length(");
         writeExpr.write();
-        w.append("), 0)");
+        w.append(')');
+    }
+
+    /**
+     * {@code json_type(x, '$.k') = 'null'}: the outermost {@code json_extract} of the read
+     * becomes {@code json_type}, which is {@code 'null'} for a JSON null and SQL NULL for a
+     * missing key.
+     */
+    @Override
+    public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
+            throws ConversionException {
+        w.append("json_type(");
+        if (path.size() > 1) {
+            writeJSONPathAccess(w, writeBase, path.subList(0, path.size() - 1), false);
+        } else {
+            writeBase.write();
+        }
+        w.append(", '$.").append(escapeJSONFieldName(path.get(path.size() - 1))).append("') = 'null'");
     }
 
     @Override

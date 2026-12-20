@@ -71,20 +71,27 @@ class Cel2SqlDialectOperatorFormsTest {
     static Stream<Arguments> jsonComparisonOperand() {
         return Stream.of(
             // Bare: nothing precedes the access.
-            c("page.title != \"test\"", "DuckDB", DUCKDB, "page->>'title' != 'test'"),
+            c("page.title > \"test\"", "DuckDB", DUCKDB, "page->>'title' > 'test'"),
             c("page.title == null", "DuckDB", DUCKDB, "page->>'title' IS NULL"),
             c("page[\"title\"] == \"test\"", "DuckDB", DUCKDB, "page->>'title' = 'test'"),
             // Parenthesized: right of an operator, or a comparison that is not the whole condition.
-            c("\"test\" != page.title", "DuckDB", DUCKDB, "'test' != (page->>'title')"),
+            c("\"test\" > page.title", "DuckDB", DUCKDB, "'test' > (page->>'title')"),
             c("\"a\" < page.title", "DuckDB", DUCKDB, "'a' < (page->>'title')"),
             c("age > 30 && page.title == null", "DuckDB", DUCKDB, "age > 30 AND (page->>'title') IS NULL"),
             c("age > 30 && page[\"title\"] == \"test\"", "DuckDB", DUCKDB,
                 "age > 30 AND (page->>'title') = 'test'"),
             c("age > 30 && page.title in [\"a\", \"b\"]", "DuckDB", DUCKDB,
                 "age > 30 AND (page->>'title') = ANY(['a', 'b'])"),
+            c("!(page.title < \"a\" || age > 1)", "DuckDB", DUCKDB,
+                "NOT ((page->>'title') < 'a' OR age > 1)"),
+            c("(page.title < \"a\") == true", "DuckDB", DUCKDB, "(page->>'title') < 'a' IS TRUE"),
+            // page.title is dyn here: its != and, away from the top, its == test for JSON null
+            // first, and the comparison in the ELSE is not at the start of a condition.
+            c("page.title != \"test\"", "DuckDB", DUCKDB,
+                "CASE WHEN json_type(page->'title') = 'NULL' THEN TRUE ELSE (page->>'title') != 'test' END"),
             c("!(page.title == \"a\" || age > 1)", "DuckDB", DUCKDB,
-                "NOT ((page->>'title') = 'a' OR age > 1)"),
-            c("(page.title == \"a\") == true", "DuckDB", DUCKDB, "(page->>'title') = 'a' IS TRUE"),
+                "NOT (CASE WHEN json_type(page->'title') = 'NULL' THEN FALSE ELSE (page->>'title') = 'a' END "
+                    + "OR age > 1)"),
             // A chain of two steps is parenthesized already, and not twice.
             c("page.a.b == \"x\"", "DuckDB", DUCKDB, "(page->'a'->>'b') = 'x'"),
             c("\"x\" == page.a.b", "DuckDB", DUCKDB, "'x' = (page->'a'->>'b')")

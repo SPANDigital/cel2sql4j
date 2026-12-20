@@ -190,6 +190,8 @@ what the SQL plugin's current engine runs (the rules of the conformance suite's 
 Bytes literals, `split()`/`join()`, list indexing, `size()` of a list or a string (`LENGTH`
 counts bytes), `lastIndexOf()`, list `+`, `format()`, `all()`, `exists_one()`, `map()`,
 `filter()`, any other `exists()`, `has()` on a JSON or map key (a JSON null is not indexed),
+`!` of `exists()` over a list read from a JSON key, `==` or `in` of a `dyn` JSON value away from
+the top of the condition and its `!=` anywhere (see "Missing keys and JSON null" below),
 membership in anything but a literal list, and timestamp accessors with a time zone throw
 `ConversionException("Unsupported dialect feature")`.
 
@@ -280,12 +282,39 @@ schema marks as an array, is read as JSON and its elements as text: `doc.labels.
 is `EXISTS (SELECT 1 FROM jsonb_array_elements_text(doc->'labels') AS l WHERE l = 'x')` on
 PostgreSQL, `UNNEST(CAST(doc->'labels' AS VARCHAR[])) AS _t(l)` on DuckDB,
 `UNNEST(JSON_VALUE_ARRAY(...))` on BigQuery and `EXPLODE(from_json(..., 'ARRAY<STRING>'))` on
-Spark; `size(doc.labels)` is `COALESCE(jsonb_array_length(doc->'labels'), 0)`. A JSON value whose
+Spark; `size(doc.labels)` is `jsonb_array_length(doc->'labels')`, NULL where the key is missing. A JSON value whose
 CEL type is a number (a value of a `map<string,int>` variable) is converted wherever it is
 compared or used in arithmetic: `(m->>'k')::numeric`, `(m->>'$.k') + 0` (MySQL, SQLite, Spark),
 `(m->>'k')::DOUBLE` (DuckDB), `CAST(JSON_VALUE(m, '$.k') AS FLOAT64)` (BigQuery); as an operand of
-`*`, `/` or `%` it is parenthesized. `has()` of a nested key is true when the key holds JSON null
-(`jsonb_extract_path(...) IS NOT NULL` on PostgreSQL).
+`*`, `/` or `%` it is parenthesized; so is a JSON value sought in a list of numbers,
+`(m->>'k')::numeric = ANY(ARRAY[1, 5])`. `has()` of a nested key is true when the key holds JSON
+null (`jsonb_extract_path(...) IS NOT NULL` on PostgreSQL).
+
+**Missing keys and JSON null.** A missing JSON key is an error in CEL, and a key holding JSON
+null is the value `null`; SQL gives NULL for both. Where only `AND` and `OR` stand between a
+condition and the top of the `WHERE` (or of a comprehension's `WHERE`), NULL and FALSE select the
+same rows and the plain form is written. Elsewhere (under `NOT`, in a conditional, compared with a
+boolean) the SQL is NULL exactly where CEL fails (the conformance suite's SPEC.md, "Missing keys
+and JSON null"):
+
+| CEL | PostgreSQL output |
+|---|---|
+| `!("new" in product.metadata.labels)` | `NOT (CASE WHEN product.metadata->'labels' IS NOT NULL THEN 'new' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->'labels'))) END)` |
+| `product.metadata.labels.all(l, l != "new")` | `CASE WHEN product.metadata->'labels' IS NOT NULL THEN NOT EXISTS (...) END` |
+| `!(page.title in [])` | `NOT (CASE WHEN page->>'title' IS NOT NULL THEN FALSE END)` |
+| `!product.items.exists(i, i.qty > 5)` | `NOT (TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM jsonb_array_elements(product.items) AS i))` |
+| `product.items.all(i, i.qty < 10)` | `FALSE NOT IN (SELECT (i->>'qty')::numeric < 10 FROM jsonb_array_elements(product.items) AS i)` |
+| `!(product.metadata.brand == "Acme")` | `NOT (CASE WHEN jsonb_typeof(product.metadata->'brand') = 'null' THEN FALSE ELSE product.metadata->>'brand' = 'Acme' END)` |
+| `product.metadata.brand != "Acme"` | `CASE WHEN jsonb_typeof(product.metadata->'brand') = 'null' THEN TRUE ELSE product.metadata->>'brand' != 'Acme' END` |
+
+The list guard is not written on MySQL and Spark, whose membership is NULL for a NULL list
+already. On MySQL 8.0 and 8.4 a `TRUE IN`/`FALSE NOT IN` subquery over `JSON_TABLE` selects
+nothing where the optimizer makes it a semijoin, so outside `NOT (TRUE IN ...)` and a bare
+`FALSE NOT IN ...` it is written `(...) = TRUE`: `!product.items.all(...)` is
+`NOT ((FALSE NOT IN (...)) = TRUE)`. The JSON null test is for a `dyn` value only (a field of a
+JSON column or of a JSON list element), not a value of a `map<K,V>` variable. OpenSearch cannot
+tell a missing list from an empty one or a JSON null from a missing key, so there these forms
+throw `ConversionException("Unsupported dialect feature")`.
 
 ### Configuration Options
 
@@ -382,7 +411,7 @@ something else there:
 | `name.startsWith(p)` (not a literal) | all | `name LIKE REPLACE(REPLACE(REPLACE(p, '\', '\\'), '%', '\%'), '_', '\_') \|\| '%' ESCAPE …` (`CONCAT(…, '%')` on MySQL) | The prefix's `LIKE` metacharacters are escaped at run time; `POSITION` does not exist on SQLite |
 | `xs.exists(x, …)` | MySQL, SQLite | `JSON_TABLE(xs, '$[*]' COLUMNS(value TEXT PATH '$')) AS x … x.value`, `json_each(xs) AS x … x.value` | The source names the row; the element is its `value` column. On MySQL a `map()` or `filter()` that is the range of another comprehension is a derived table, `(SELECT … AS value FROM … ) AS y`, because `JSON_TABLE` cannot take a subquery that refers to the outer row |
 | `product.items.exists(i, has(i.sku.code))` (a JSON array of objects) | all | `jsonb_array_elements(product.items) AS i … jsonb_extract_path(i, 'sku', 'code') IS NOT NULL` (PostgreSQL), `COLUMNS(value JSON PATH '$')` (MySQL), `UNNEST(CAST(… AS JSON[])) AS _t(i)` (DuckDB) | When a comprehension over a list held in JSON reads a field of its element, the elements are JSON values, and a field of one is read as from a JSON column; otherwise they are text |
-| `name in []`, `!(name in [])`, `[].exists(x, …)`, `[].all(x, …)` | all | `FALSE`, `NOT FALSE`, `FALSE`, `TRUE` (OpenSearch: `1 = 0`, `1 = 1`, `1 = 0`, `1 = 1`) | The value is the same for every row. PostgreSQL cannot type an empty `ARRAY[]` without the element type, and MySQL's `JSON_TABLE` over `JSON_ARRAY()` meets a case-sensitive column with a collation error |
+| `name in []`, `!(name in [])`, `[].exists(x, …)`, `[].all(x, …)`, `"a" in [].map(x, x)` | all | `FALSE`, `NOT FALSE`, `FALSE`, `TRUE`, `FALSE` (OpenSearch: `1 = 0`, `1 = 1`, `1 = 0`, `1 = 1`, `1 = 0`) | The value is the same for every row; `map()` and `filter()` of `[]` are `[]`. A JSON value that may be missing is not a constant away from the top: `!(page.title in [])` is `NOT (CASE WHEN page->>'title' IS NOT NULL THEN FALSE END)`, and on OpenSearch `page.title IS NOT NULL`. PostgreSQL cannot type an empty `ARRAY[]` without the element type, and MySQL's `JSON_TABLE` over `JSON_ARRAY()` meets a case-sensitive column with a collation error |
 | `page.title in ["home", "test"]` (a JSON value) | MySQL | `page->>'$.title' MEMBER OF(JSON_ARRAY('home', 'test'))` | It must be NULL for a row without the key, so that `!` of it selects nothing either; `JSON_OVERLAPS(JSON_ARRAY(NULL), …)` is false. A column keeps `JSON_OVERLAPS(JSON_ARRAY(name), …)` |
 | `product.metadata.labels.exists(l, …)` (`dyn` in a JSON column) | all | `jsonb_array_elements_text(product.metadata->'labels') AS l` | A list reached through a JSON column is read as JSON, as a list-typed one is. On PostgreSQL the `json_`/`jsonb_` functions follow the column, and `has()` of a path in a `json` column is `x->'a'->'b' IS NOT NULL` |
 

@@ -293,9 +293,34 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("COALESCE(JSON_LENGTH(");
+        // The length of an empty JSON array is 0; a missing list stays NULL.
+        w.append("JSON_LENGTH(");
         writeExpr.write();
-        w.append("), 0)");
+        w.append(')');
+    }
+
+    /** {@code JSON_TYPE(x->'$.k') = 'NULL'}. */
+    @Override
+    public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
+            throws ConversionException {
+        w.append("JSON_TYPE(");
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append(") = 'NULL'");
+    }
+
+    /** {@code JSON_OVERLAPS} and {@code MEMBER OF} are NULL for a NULL list or value. */
+    @Override
+    public boolean jsonArrayMembershipIsNullSafe() {
+        return true;
+    }
+
+    /**
+     * 8.0 and 8.4 make a semijoin of {@code TRUE IN (SELECT ... FROM JSON_TABLE(outer.col ...))}
+     * that loses the correlation, as they do of {@code EXISTS}.
+     */
+    @Override
+    public boolean anyOfSubqueryNeedsTruthTest() {
+        return true;
     }
 
     @Override

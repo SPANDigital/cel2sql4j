@@ -253,6 +253,15 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append("))");
     }
 
+    /** {@code JSON_TYPE(JSON_QUERY(x, '$.k')) = 'null'}; {@code JSON_TYPE} takes a {@code JSON} value. */
+    @Override
+    public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
+            throws ConversionException {
+        w.append("JSON_TYPE(");
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append(") = 'null'");
+    }
+
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
         SqlEmitters.writeJsonPathProbe(w, "JSON_VALUE", writeRoot, pathSegments, " IS NOT NULL", BigQueryDialect::escapeJSONFieldName);

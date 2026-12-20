@@ -96,7 +96,8 @@ class Cel2SqlConstantConditionTest {
             Arguments.of(index, MYSQL, "page->>'$.title' MEMBER OF(JSON_ARRAY('home', 'about'))"),
             Arguments.of(index, PG, "page->>'title' = ANY(ARRAY['home', 'about'])"),
             Arguments.of(inJson, MYSQL, "NOT (page->>'$.title' MEMBER OF(doc->'$.labels'))"),
-            Arguments.of(inJson, PG, "NOT (page->>'title' = ANY(ARRAY(SELECT jsonb_array_elements_text(doc->'labels'))))"),
+            Arguments.of(inJson, PG, "NOT (CASE WHEN page->>'title' IS NOT NULL AND doc->'labels' IS NOT NULL THEN "
+                + "page->>'title' = ANY(ARRAY(SELECT jsonb_array_elements_text(doc->'labels'))) END)"),
             // A column keeps JSON_OVERLAPS: its NULL is CEL's null, which is in no list of strings.
             Arguments.of(column, MYSQL, "JSON_OVERLAPS(JSON_ARRAY(name), JSON_ARRAY('a', 'b'))"));
     }
