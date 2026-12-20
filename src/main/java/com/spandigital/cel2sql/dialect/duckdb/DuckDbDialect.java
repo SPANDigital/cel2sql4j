@@ -276,11 +276,21 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append(" AS _t(").append(iterVar).append(')');
     }
 
+    /** The length of an empty JSON array is 0; a missing list stays NULL. */
     @Override
     public void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("COALESCE(json_array_length(");
+        w.append("json_array_length(");
         writeExpr.write();
-        w.append("), 0)");
+        w.append(')');
+    }
+
+    /** {@code json_type(x->'k') = 'NULL'}. */
+    @Override
+    public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
+            throws ConversionException {
+        w.append("json_type(");
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append(") = 'NULL'");
     }
 
     @Override

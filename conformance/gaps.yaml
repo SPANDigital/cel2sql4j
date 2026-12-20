@@ -22,8 +22,8 @@
 # selects the expected rows on every engine version the suite's SPEC.md lists
 # (PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and
 # 2.0.0), checked by running it on each. Every entry is text only: the real
-# defects that suites v0.4.0 to v0.7.0, v0.11.0 and v0.12.1 exposed are fixed,
-# and their entries removed.
+# defects that suites v0.4.0 to v0.7.0 and v0.11.0 to v0.13.0 exposed are
+# fixed, and their entries removed.
 
 # ----- arrays -----
 

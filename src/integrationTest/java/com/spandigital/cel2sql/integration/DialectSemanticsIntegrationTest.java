@@ -615,7 +615,8 @@ class DialectSemanticsIntegrationTest {
      * A field of each element of a dyn list of objects, compared in the WHERE of each kind of
      * comprehension (suite v0.7.0 asserts exists()). On DuckDB that WHERE is a whole condition,
      * and the access that begins it is bare; before 2.0 DuckDB must still read it correctly.
-     * Row 3 has no variants and row 5 an empty list, so all() holds there in SQL.
+     * Row 5 has an empty list, so all() holds there; row 3 has no variants key, where CEL fails
+     * and the guarded all() is NULL (suite SPEC.md, "Missing keys and JSON null").
      */
     @ParameterizedTest
     @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
@@ -623,7 +624,7 @@ class DialectSemanticsIntegrationTest {
         assertThat(productIds(engine, "product.metadata.variants.exists_one(v, v.color == \"red\")")).containsExactly(1L);
         assertThat(productIds(engine, "size(product.metadata.variants.filter(v, v.color == \"red\")) > 0"))
             .containsExactly(1L);
-        assertThat(productIds(engine, "product.metadata.variants.all(v, v.color == \"blue\")")).containsExactly(2L, 3L, 5L);
+        assertThat(productIds(engine, "product.metadata.variants.all(v, v.color == \"blue\")")).containsExactly(2L, 5L);
         assertThat(productIds(engine, "product.metadata.variants.exists(v, \"red\" == v.color)")).containsExactly(1L);
         assertThat(productIds(engine, "product.metadata.variants.exists(v, v.color == \"red\" && has(v.sku))"))
             .containsExactly(1L);
@@ -677,5 +678,61 @@ class DialectSemanticsIntegrationTest {
         assertSameRows(engine, "age > 1 && page.title.startsWith(\"h\")", "page.title == \"home\"");
         assertSameRows(engine, "!page.title.endsWith(\"t\")", "page.title == \"home\"");
         assertSameRows(engine, "age > 1 || page.title.endsWith(\"t\")", "age > 1");
+    }
+
+    // ===== missing keys and JSON null (suite v0.13.0) =====
+
+    /**
+     * exists() and all() over a list of objects whose predicate reads a field of the element, in
+     * the positions the suite does not assert: under one or two NOTs, under AND and OR below a
+     * NOT, compared with a boolean, and as the condition of a conditional. Row 4's only item has
+     * no qty, where CEL fails, so no form may select it unless CEL's && or || decides without it.
+     * On MySQL 8.0 and 8.4 the TRUE IN and FALSE NOT IN forms are written (form) = TRUE outside
+     * the shapes that select the rows the subquery does not match (a semijoin there selects
+     * nothing); this checks that every shape selects the rows CEL does.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void existsAndAllOverObjectsLackingAField(String engine) throws Exception {
+        assertThat(productIds(engine, "!product.items.exists(i, i.qty > 5)")).containsExactly(2L, 3L);
+        assertThat(productIds(engine, "!product.items.all(i, i.qty < 10)")).containsExactly(1L);
+        assertThat(productIds(engine, "product.items.all(i, i.qty < 10)")).containsExactly(2L, 3L, 5L);
+        assertThat(productIds(engine, "!!product.items.all(i, i.qty < 10)")).containsExactly(2L, 3L, 5L);
+        assertThat(productIds(engine, "product.items.exists(i, i.qty > 5) == true")).containsExactly(1L, 5L);
+        assertThat(productIds(engine, "product.items.exists(i, i.qty > 5) == false")).containsExactly(2L, 3L);
+        assertThat(productIds(engine, "product.items.all(i, i.qty < 10) == false")).containsExactly(1L);
+        assertThat(productIds(engine, "product.items.all(i, i.qty < 10) == true")).containsExactly(2L, 3L, 5L);
+        assertThat(productIds(engine, "(product.items.exists(i, i.qty > 5) ? 1 : 0) == 1")).containsExactly(1L, 5L);
+        assertThat(productIds(engine, "(product.items.all(i, i.qty < 10) ? 1 : 0) == 1"))
+            .containsExactly(2L, 3L, 5L);
+        assertThat(productIds(engine, "!(product.name == \"Blank\" || product.items.exists(i, i.qty > 5))"))
+            .containsExactly(2L, 3L);
+        assertThat(productIds(engine, "!(product.name == \"Blank\" || !product.items.all(i, i.qty < 10))"))
+            .containsExactly(2L, 3L, 5L);
+        assertThat(productIds(engine, "!(product.name != \"Blank\" && product.items.exists(i, i.qty > 5))"))
+            .containsExactly(2L, 3L, 4L);
+        assertThat(productIds(engine, "product.name != \"Blank\" && !product.items.all(i, i.qty < 10)"))
+            .containsExactly(1L);
+        assertThat(productIds(engine, "product.name == \"Blank\" || product.items.exists(i, i.qty > 5)"))
+            .containsExactly(1L, 4L, 5L);
+    }
+
+    /**
+     * all() over a list of objects read from a JSON key is guarded and in the FALSE NOT IN form,
+     * at the top and under NOT; a dyn JSON number in a list of numbers is a number, and away from
+     * the top is tested for JSON null; map() and filter() of [] are the empty list.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void missingKeysAndJsonNullAwayFromTheTop(String engine) throws Exception {
+        assertThat(productIds(engine, "product.metadata.variants.all(v, v.qty > 1)")).containsExactly(2L, 4L, 5L);
+        assertThat(productIds(engine, "!product.metadata.variants.all(v, v.qty > 1)")).containsExactly(1L);
+        assertThat(productIds(engine, "!product.metadata.variants.all(v, v.color != \"red\")")).containsExactly(1L);
+        assertThat(productIds(engine, "(product.metadata.brand == \"Acme\") == false")).containsExactly(2L, 4L);
+        assertThat(productIds(engine, "product.metadata.delta in [5, -1]")).containsExactly(4L, 5L);
+        assertThat(productIds(engine, "!(product.metadata.delta in [5, -1])")).containsExactly(1L, 2L);
+        assertThat(productIds(engine,
+            "[].map(x, x).filter(y, y != \"a\").exists(z, z == product.name) || product.price > 9.0"))
+            .containsExactly(1L, 2L);
     }
 }

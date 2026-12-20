@@ -559,8 +559,64 @@ public interface Dialect {
     /** Writes a call to extract JSON array elements. */
     void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException;
 
-    /** Writes a JSON array length expression. */
+    /**
+     * Writes the length of a list held in JSON. It must be NULL for a NULL list (a missing key),
+     * not 0: the length of an empty JSON array is 0 already, and {@code COALESCE(..., 0)} would
+     * make {@code size(doc.labels) == 0} select every row without labels (cel2sql-conformance
+     * SPEC.md, "Missing keys and JSON null").
+     */
     void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException;
+
+    /**
+     * Writes a condition that is true where the value at {@code path} (at least one key) inside
+     * the JSON value {@code writeBase} writes is JSON null, false where it is another value, and
+     * NULL where the key is missing: PostgreSQL {@code jsonb_typeof(x->'k') = 'null'}
+     * ({@code json_typeof} where not {@code isJSONB}). The converter writes
+     * {@code CASE WHEN <test> THEN FALSE ELSE <comparison> END} around {@code ==} and {@code in}
+     * of a JSON value whose CEL type is {@code dyn} away from the top of the condition, and
+     * {@code THEN TRUE} around its {@code !=} everywhere, since SQL gives NULL for a JSON null
+     * where CEL compares {@code null} (cel2sql-conformance SPEC.md, "Missing keys and JSON null").
+     *
+     * <p>The default throws "Unsupported dialect feature": OpenSearch does not index a JSON
+     * null, so it cannot tell one from a missing key.</p>
+     *
+     * @param isJSONB whether the value is {@code jsonb} rather than {@code json}, where the
+     *                dialect tells them apart
+     */
+    default void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "comparing a JSON value that may be JSON null is not supported by the " + name() + " dialect");
+    }
+
+    /**
+     * Whether membership in a list held in JSON ({@link #writeJSONArrayMembership},
+     * {@link #writeNestedJSONArrayMembership}, {@link #writeJSONValueInJSONArray}) is NULL when
+     * the list, or the JSON value sought, is NULL. Where it is not, the converter guards
+     * membership in a list read from a JSON key away from the top of the condition:
+     * {@code CASE WHEN <list> IS NOT NULL THEN ... END} (cel2sql-conformance SPEC.md, "Missing
+     * keys and JSON null"). The default is false. MySQL ({@code JSON_OVERLAPS},
+     * {@code MEMBER OF}) and Spark ({@code array_contains}) answer true.
+     */
+    default boolean jsonArrayMembershipIsNullSafe() {
+        return false;
+    }
+
+    /**
+     * Whether {@code TRUE IN (SELECT p FROM <JSON elements>)} and
+     * {@code FALSE NOT IN (SELECT p FROM <JSON elements>)}, the forms of {@code exists()} and
+     * {@code all()} over a list of objects whose predicate reads a field of the element, are
+     * written {@code (<form>) = TRUE} except where they are a conjunct of the {@code WHERE}
+     * clause that selects the rows the subquery does not match ({@code TRUE IN} below an odd
+     * number of {@code NOT}s, {@code FALSE NOT IN} below an even one), or inside the guard of a
+     * list read from a JSON key. The default is false. MySQL answers true: 8.0 and 8.4 make a
+     * semijoin of {@code TRUE IN (SELECT ... FROM JSON_TABLE(outer.col ...))} at the top or
+     * under {@code IS TRUE}, and of {@code NOT (FALSE NOT IN (...))}, which loses the
+     * correlation and selects nothing.
+     */
+    default boolean anyOfSubqueryNeedsTruthTest() {
+        return false;
+    }
 
     /** Writes a JSON path extraction function. */
     void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException;

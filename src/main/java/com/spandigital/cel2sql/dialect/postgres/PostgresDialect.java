@@ -224,11 +224,21 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /** The length of an empty JSON array is 0; a missing list stays NULL. */
     @Override
     public void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("COALESCE(jsonb_array_length(");
+        w.append("jsonb_array_length(");
         writeExpr.write();
-        w.append("), 0)");
+        w.append(')');
+    }
+
+    /** {@code jsonb_typeof(x->'k') = 'null'}, {@code json_typeof} for a {@code json} value. */
+    @Override
+    public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
+            throws ConversionException {
+        w.append(isJSONB ? "jsonb_typeof(" : "json_typeof(");
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append(") = 'null'");
     }
 
     @Override
