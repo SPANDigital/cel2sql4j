@@ -21,10 +21,9 @@
 # A reason begins "Text only" when the SQL is valid and, where it can be run,
 # selects the expected rows on every engine version the suite's SPEC.md lists
 # (PostgreSQL 16 and 17, MySQL 8.0 and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and
-# 2.0.0), checked by running it on each. A reason that begins "Real defect" is
-# a wrong result on a tested engine, an error there, or an error where the suite
-# wants SQL. The real defects that suites v0.4.0 to v0.7.0 and v0.11.0 exposed
-# are fixed, and their entries removed.
+# 2.0.0), checked by running it on each. Every entry is text only: the real
+# defects that suites v0.4.0 to v0.7.0, v0.11.0 and v0.12.1 exposed are fixed,
+# and their entries removed.
 
 # ----- arrays -----
 
@@ -48,43 +47,6 @@
     Text only, as arrays/size_list: COALESCE(ARRAY_LENGTH(string_list), 0) > 0, where the suite
     expects ARRAY_LENGTH(string_list) > 0. A NULL length is not > 0 either, so the rows are the same.
 
-- id: arrays/in_empty_list
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: >-
-    Text only. x in [] is written as a membership test of a typed empty array:
-    name = ANY(ARRAY[]::TEXT[]) (PostgreSQL), JSON_OVERLAPS(JSON_ARRAY(name), JSON_ARRAY()) (MySQL),
-    name IN (SELECT value FROM json_each(json_array())) (SQLite), name = ANY([]::TEXT[]) (DuckDB),
-    name IN UNNEST(ARRAY<STRING>[]) (BigQuery), array_contains(CAST(array() AS ARRAY<STRING>), name)
-    (Spark). The suite expects FALSE (SPEC.md, "Empty lists"). The rows checks select the expected
-    rows on PostgreSQL 16, MySQL 8.0, SQLite and DuckDB 1.5.5.
-
-- id: arrays/in_empty_list
-  dialects: [opensearch]
-  reason: >-
-    Text only. Written name IN (NULL); the suite expects 1 = 0. The rows check selects no rows,
-    as expected, on OpenSearch 3.5.0.
-
-- id: arrays/not_in_empty_list
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: >-
-    Text only, as arrays/in_empty_list, negated: NOT (name = ANY(ARRAY[]::TEXT[])) and so on, where
-    the suite expects NOT FALSE. The rows checks select the expected rows on PostgreSQL 16,
-    MySQL 8.0, SQLite and DuckDB 1.5.5.
-
-- id: arrays/not_in_empty_list
-  dialects: [opensearch]
-  reason: >-
-    Real defect. Conversion fails: "Unsupported dialect feature (a negated membership test needs a
-    non-empty list literal of numbers or strings on the opensearch dialect)". The suite expects 1 = 1.
-
-# ----- basic -----
-
-- id: basic/literal_false_in_condition
-  dialects: [opensearch]
-  reason: >-
-    Real defect. Written age > 40 AND FALSE, which selects id 3 on OpenSearch 3.5.0 (WHERE false
-    selects every row there); the suite expects age > 40 AND 1 = 0, which selects none.
-
 # ----- comprehensions -----
 
 - id: comprehensions/filter_size
@@ -93,27 +55,6 @@
     Text only, as arrays/size_list:
     COALESCE(ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST(string_list) AS x WHERE x != 'bad')), 0) = 1,
     where the suite expects no COALESCE; ARRAY(subquery) is never NULL, so the value is the same.
-
-- id: comprehensions/exists_empty_list
-  dialects: [postgresql, sqlite, duckdb, bigquery, spark]
-  reason: >-
-    Text only. [].exists(x, x == name) is written as a subquery over a typed empty array, e.g.
-    EXISTS (SELECT 1 FROM UNNEST(ARRAY[]::TEXT[]) AS x WHERE x = name) OR age > 40 (PostgreSQL),
-    where the suite expects FALSE OR age > 40. The rows checks select the expected rows on
-    PostgreSQL 16, SQLite and DuckDB 1.5.5.
-
-- id: comprehensions/exists_empty_list
-  dialects: [mysql]
-  reason: >-
-    Real defect. (SELECT COUNT(*) FROM JSON_TABLE(JSON_ARRAY(), '$[*]' COLUMNS(value TEXT PATH '$'))
-    AS x WHERE x.value = name) > 0 OR age > 40 fails on MySQL 8.0: "Illegal mix of collations
-    (utf8mb4_0900_ai_ci,IMPLICIT) and (utf8mb4_0900_as_cs,IMPLICIT) for operation '='".
-
-- id: comprehensions/exists_empty_list
-  dialects: [opensearch]
-  reason: >-
-    Real defect. Conversion fails: "Unsupported dialect feature (exists() over an empty list is not
-    supported by the opensearch dialect)". The suite expects 1 = 0 OR age > 40.
 
 # ----- json -----
 
@@ -125,21 +66,6 @@
     where the suite expects ARRAY_LENGTH(string_list) without the COALESCE. A stored array is
     never NULL, so the two forms give the same value.
 
-- id: json/json_in_list
-  dialects: [mysql]
-  reason: >-
-    Text only. Written JSON_OVERLAPS(JSON_ARRAY(page->>'$.title'), JSON_ARRAY('home', 'test')); the
-    suite expects page->>'$.title' MEMBER OF(JSON_ARRAY('home', 'test')) (SPEC.md, "A JSON value in
-    a list"). The rows check selects the expected rows on MySQL 8.0.
-
-- id: json/json_not_in_list
-  dialects: [mysql]
-  reason: >-
-    Real defect. NOT (JSON_OVERLAPS(JSON_ARRAY(page->>'$.title'), JSON_ARRAY('home', 'about')))
-    selects ids 2, 4-26 on MySQL 8.0, where the suite wants [17]: JSON_ARRAY(NULL) does not overlap,
-    so a row without a title is selected. The suite expects
-    NOT (page->>'$.title' MEMBER OF(JSON_ARRAY('home', 'about'))).
-
 # ----- operators -----
 
 - id: operators/modulo
@@ -150,13 +76,3 @@
     MySQL 8.0 and 8.4, SQLite and DuckDB 1.4.5, 1.5.6 and 2.0.0. Spark cannot be run here; its
     documentation defines expr1 % expr2 as the remainder, the same as MOD. (BigQuery, which has
     no % operator, gets MOD(5, 3).)
-
-# ----- strings -----
-
-- id: strings/starts_with_negated
-  dialects: [duckdb]
-  reason: >-
-    Real defect. Written NOT page->>'title' LIKE 'h%' ESCAPE '\', which DuckDB reads with ->>
-    binding more loosely than LIKE; on DuckDB 1.5.5 it fails: "Conversion Error: Failed to cast
-    value to numerical: {} when casting from source column page". The suite expects
-    NOT (page->>'title') LIKE 'h%' ESCAPE '\' (SPEC.md, "JSON access on DuckDB").

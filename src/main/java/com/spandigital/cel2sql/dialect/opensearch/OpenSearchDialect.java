@@ -212,6 +212,16 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     }
 
     /**
+     * Writes {@code 1 = 1} or {@code 1 = 0}. The plugin drops a boolean literal that is a
+     * condition ({@code WHERE false} selects every row, {@code age > 40 AND FALSE} as many as
+     * {@code age > 40}); a comparison of two constants is planned as any other.
+     */
+    @Override
+    public void writeConstantCondition(StringBuilder w, boolean value) {
+        w.append(value ? "1 = 1" : "1 = 0");
+    }
+
+    /**
      * Returns true: {@code NOT c} is a {@code must_not} query, which selects every document that
      * {@code c} does not match, one whose field is missing or null included.
      */

@@ -1187,6 +1187,12 @@ class Converter {
     }
 
     private void writeNegated(CelExpr expr, boolean inAnd) throws ConversionException {
+        Boolean constant = constantCondition(expr);
+        if (constant != null) {
+            // A constant condition is negated as the other constant.
+            dialect.writeConstantCondition(str, !constant);
+            return;
+        }
         if (isBooleanField(expr)) {
             dialect.writeBoolComparison(str, () -> visit(expr), false, false);
             return;
@@ -1419,6 +1425,13 @@ class Converter {
 
         CelType collectionType = getType(collection);
 
+        // x in [] is false whatever x is (SPEC.md, "Empty lists"); where it is a condition,
+        // visitPredicate has written it already.
+        if (isEmptyListLiteral(collection)) {
+            str.append("FALSE");
+            return;
+        }
+
         // Check if the collection is a JSON array field
         if (shouldUseJSONPath(collection)) {
             visitInJSONArray(expr, elem, collection);
@@ -1438,9 +1451,7 @@ class Converter {
             }
 
             // Regular array: elem = ANY(array)
-            dialect.writeArrayMembership(str,
-                    () -> visitInElement(expr, elem),
-                    () -> visit(collection));
+            writeArrayMembership(expr, elem, () -> visit(collection));
             return;
         }
 
@@ -1460,10 +1471,6 @@ class Converter {
         if (collection.getKind() == Kind.LIST) {
             CelList list = collection.list();
             ImmutableList<CelExpr> elements = list.elements();
-            if (elements.isEmpty()) {
-                str.append("FALSE");
-                return;
-            }
             visitInElement(expr, elem);
             str.append(" IN (");
             for (int i = 0; i < elements.size(); i++) {
@@ -1475,9 +1482,34 @@ class Converter {
         }
 
         // Default: use = ANY()
-        dialect.writeArrayMembership(str,
-                () -> visitInElement(expr, elem),
-                () -> visit(collection));
+        writeArrayMembership(expr, elem, () -> visit(collection));
+    }
+
+    /**
+     * Writes {@code elem in list} for a list not held in JSON: by
+     * {@link Dialect#writeJSONValueMembership} when the element is a JSON value
+     * ({@link #isJSONValueElement}), else by {@link Dialect#writeArrayMembership}.
+     */
+    private void writeArrayMembership(CelExpr in, CelExpr elem, SqlWriter writeArray) throws ConversionException {
+        if (isJSONValueElement(elem)) {
+            dialect.writeJSONValueMembership(str, () -> visitInElement(in, elem), writeArray);
+        } else {
+            dialect.writeArrayMembership(str, () -> visitInElement(in, elem), writeArray);
+        }
+    }
+
+    /**
+     * Whether the element of a membership test is a JSON value: a field of a JSON column or
+     * variable, or a key of one, which is NULL where the key is missing (cel2sql-conformance
+     * SPEC.md, "A JSON value in a list").
+     */
+    private boolean isJSONValueElement(CelExpr elem) {
+        if (elem.getKind() == Kind.SELECT) {
+            return !elem.select().testOnly() && shouldUseJSONPath(elem);
+        }
+        return elem.getKind() == Kind.CALL && INDEX.equals(elem.call().function())
+                && elem.call().args().size() == 2 && isStringLiteral(elem.call().args().get(1))
+                && shouldUseJSONPath(elem.call().args().get(0));
     }
 
     /**
@@ -1494,22 +1526,28 @@ class Converter {
                 SqlWriter writeArray = shouldUseJSONPath(collection) && collection.getKind() == Kind.SELECT
                         ? () -> visitJSONSelect(collection, false)
                         : () -> visit(collection);
-                dialect.writeJSONArrayMembership(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
+                if (isJSONValueElement(elem)) {
+                    dialect.writeJSONValueInJSONArray(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
+                } else {
+                    dialect.writeJSONArrayMembership(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
+                }
                 return;
             }
         }
 
         // If no schema found, try nested JSON access
         if (isNestedJSONAccess(collection)) {
-            dialect.writeNestedJSONArrayMembership(str, () -> visitInElement(in, elem),
-                    () -> visit(collection));
+            if (isJSONValueElement(elem)) {
+                dialect.writeJSONValueInJSONArray(str, null, () -> visitInElement(in, elem), () -> visit(collection));
+            } else {
+                dialect.writeNestedJSONArrayMembership(str, () -> visitInElement(in, elem),
+                        () -> visit(collection));
+            }
             return;
         }
 
         // Fallback to standard array membership
-        dialect.writeArrayMembership(str,
-                () -> visitInElement(in, elem),
-                () -> visit(collection));
+        writeArrayMembership(in, elem, () -> visit(collection));
     }
 
     // ========================================================================
@@ -1629,13 +1667,14 @@ class Converter {
 
         if (isStringLiteral(prefix)) {
             String pattern = escapeLikePattern(prefix.constant().stringValue());
-            visit(target);
+            visitAffixTarget(expr, target);
             str.append(" LIKE ");
             dialect.writeStringLiteral(str, pattern + "%");
             dialect.writeLikeEscape(str);
         } else {
             // A prefix that is not a literal: LIKE with its metacharacters escaped in SQL
-            dialect.writeStartsWithExpression(str, () -> visit(target), () -> visit(prefix));
+            dialect.writeStartsWithExpression(str, () -> visitAffixTarget(expr, target),
+                    () -> visit(prefix));
         }
     }
 
@@ -1662,7 +1701,7 @@ class Converter {
 
         if (isStringLiteral(suffix)) {
             String pattern = escapeLikePattern(suffix.constant().stringValue());
-            visit(target);
+            visitAffixTarget(expr, target);
             str.append(" LIKE ");
             dialect.writeStringLiteral(str, "%" + pattern);
             dialect.writeLikeEscape(str);
@@ -1673,7 +1712,21 @@ class Converter {
             str.append(", ");
             dialect.writeStringLength(str, () -> visit(suffix));
             str.append(") = ");
-            visit(suffix);
+            if (!visitJSONComparisonOperand(expr, suffix, false)) {
+                visit(suffix);
+            }
+        }
+    }
+
+    /**
+     * Writes the string that {@code LIKE} tests, an operand of a comparison: a JSON access is
+     * written by {@link Dialect#writeJSONComparisonOperand} unless the match is the whole
+     * condition, as for {@code =} (DuckDB {@code NOT (page->>'title') LIKE 'h%'};
+     * cel2sql-conformance SPEC.md, "JSON access on DuckDB").
+     */
+    private void visitAffixTarget(CelExpr match, CelExpr target) throws ConversionException {
+        if (!visitJSONComparisonOperand(match, target, true)) {
+            visit(target);
         }
     }
 
@@ -2562,6 +2615,14 @@ class Converter {
         try {
             CelComprehension comp = expr.comprehension();
             ComprehensionKind kind = identifyComprehension(comp);
+
+            // Over [] exists(), exists_one() and all() are constants (SPEC.md, "Empty lists");
+            // where one is a condition, visitPredicate has written it already.
+            Boolean constant = emptyListComprehensionValue(comp);
+            if (constant != null) {
+                str.append(constant ^ negated ? "TRUE" : "FALSE");
+                return;
+            }
 
             if (dialect.existsAsFieldPredicate()) {
                 if (kind != ComprehensionKind.EXISTS) {
@@ -3661,10 +3722,17 @@ class Converter {
     /**
      * Visits an expression that is used as a boolean predicate: the whole condition, an operand
      * of {@code AND}/{@code OR}/{@code NOT}, the condition of a conditional, or a comprehension's
-     * predicate. A bare boolean column is handed to {@link Dialect#writeBooleanFieldPredicate},
-     * which may have to spell it out as a comparison ({@code active = true} on OpenSearch).
+     * predicate. A constant condition ({@link #constantCondition}) is handed to
+     * {@link Dialect#writeConstantCondition} ({@code 1 = 0} on OpenSearch), and a bare boolean
+     * column to {@link Dialect#writeBooleanFieldPredicate}, which may have to spell it out as a
+     * comparison ({@code active = true} on OpenSearch).
      */
     private void visitPredicate(CelExpr expr) throws ConversionException {
+        Boolean constant = constantCondition(expr);
+        if (constant != null) {
+            dialect.writeConstantCondition(str, constant);
+            return;
+        }
         if (!isBooleanField(expr)) {
             visit(expr);
             return;
@@ -3673,16 +3741,63 @@ class Converter {
     }
 
     /**
-     * Visits an operand of {@code AND}, {@code OR} or {@code NOT}: a bare boolean column by
-     * {@link #visitPredicate}, which never needs parentheses, anything else by
+     * Visits an operand of {@code AND}, {@code OR} or {@code NOT}: a bare boolean column or a
+     * constant condition by {@link #visitPredicate}, which never needs parentheses, anything else by
      * {@link #visitMaybeNested}.
      */
     private void visitPredicateOperand(CelExpr parent, CelExpr child) throws ConversionException {
-        if (isBooleanField(child)) {
+        if (isBooleanField(child) || constantCondition(child) != null) {
             visitPredicate(child);
             return;
         }
         visitMaybeNested(parent, child);
+    }
+
+    /**
+     * The value of {@code expr} if it is a condition that is constant whatever the row, else
+     * null: a boolean literal, membership in an empty list literal ({@code x in []}, false), or
+     * {@code exists()}/{@code exists_one()} (false) or {@code all()} (true) over one
+     * (cel2sql-conformance SPEC.md, "Empty lists").
+     */
+    private Boolean constantCondition(CelExpr expr) {
+        switch (expr.getKind()) {
+            case CONSTANT -> {
+                return isBoolLiteral(expr) ? expr.constant().booleanValue() : null;
+            }
+            case CALL -> {
+                CelCall call = expr.call();
+                if ((IN.equals(call.function()) || OLD_IN.equals(call.function())) && call.args().size() == 2
+                        && isEmptyListLiteral(call.args().get(1))) {
+                    return false;
+                }
+                return null;
+            }
+            case COMPREHENSION -> {
+                return emptyListComprehensionValue(expr.comprehension());
+            }
+            default -> {
+                return null;
+            }
+        }
+    }
+
+    /**
+     * The value of {@code exists()}, {@code exists_one()} (false) or {@code all()} (true) over an
+     * empty list literal, else null.
+     */
+    private Boolean emptyListComprehensionValue(CelComprehension comp) {
+        if (!isEmptyListLiteral(comp.iterRange())) {
+            return null;
+        }
+        return switch (identifyComprehension(comp)) {
+            case EXISTS, EXISTS_ONE -> false;
+            case ALL -> true;
+            default -> null;
+        };
+    }
+
+    private static boolean isEmptyListLiteral(CelExpr expr) {
+        return expr.getKind() == Kind.LIST && expr.list().elements().isEmpty();
     }
 
     /**

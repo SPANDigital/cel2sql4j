@@ -134,6 +134,27 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /**
+     * Writes {@code v MEMBER OF(list)}. {@code JSON_ARRAY(NULL)} is {@code [null]}, which
+     * overlaps no list of strings, so the {@code JSON_OVERLAPS} form is false for a missing key,
+     * where CEL fails, and its {@code NOT} true; {@code MEMBER OF} is NULL for a NULL value.
+     */
+    @Override
+    public void writeJSONValueMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray)
+            throws ConversionException {
+        writeElem.write();
+        w.append(" MEMBER OF(");
+        writeArray.write();
+        w.append(')');
+    }
+
+    /** Writes {@code v MEMBER OF(array)}, as {@link #writeJSONValueMembership}. */
+    @Override
+    public void writeJSONValueInJSONArray(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                          SqlWriter writeArray) throws ConversionException {
+        writeJSONValueMembership(w, writeElem, writeArray);
+    }
+
     // --- Type Casting ---
 
     @Override
