@@ -12,6 +12,7 @@ import com.spandigital.cel2sql.dialect.sqlite.SqliteDialect;
 import com.spandigital.cel2sql.error.ConversionException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -634,5 +635,47 @@ class DialectSemanticsIntegrationTest {
     void hasOnANestedPathOfAJsonColumn(String engine) throws Exception {
         assertThat(productIds(engine, "has(product.attributes.specs.finishes)")).containsExactly(1L, 2L, 5L);
         assertThat(productIds(engine, "has(product.metadata.specs.finishes)")).containsExactly(1L, 2L, 5L);
+    }
+
+    // ===== constant conditions, a JSON value in a list, LIKE of a JSON access (suite v0.12.1) =====
+
+    /** all() over [] is true and exists_one() false; negated, and as operands of AND and OR. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void comprehensionsOverAnEmptyList(String engine) throws Exception {
+        assertThat(ids(engine, "[].all(x, x == name)")).isEqualTo(everyone(engine));
+        assertThat(ids(engine, "[].exists_one(x, x == name)")).isEmpty();
+        assertSameRows(engine, "[].exists_one(x, x == name) || age > 40", "age > 40");
+        assertSameRows(engine, "!([].exists_one(x, x == name)) && age > 40", "age > 40");
+        assertThat(ids(engine, "!([].all(x, x == name)) || (name in []) == true")).isEmpty();
+    }
+
+    /** A JSON value, reached by an index, in a list literal: a row without the key is not selected. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void jsonValueByIndexInAList(String engine) throws Exception {
+        assertThat(ids(engine, "!(page[\"title\"] in [\"home\", \"about\"])")).containsExactly(17L);
+    }
+
+    /**
+     * A JSON value in a list held in JSON, on MySQL: v MEMBER OF(list) is NULL for a missing key
+     * or list, so neither the membership nor its negation selects a row where CEL fails.
+     * JSON_OVERLAPS(JSON_ARRAY(NULL), ...) was false, and its NOT selected every row without a
+     * title. Rows 1 and 3 have a title and labels; row 17 has a title and no doc. (On PostgreSQL,
+     * SQLite and DuckDB the membership of NULL in an empty or missing list is false, not NULL.)
+     */
+    @Test
+    void jsonValueInAJsonListOnMySql() throws Exception {
+        assertThat(ids("mysql", "page.title in doc.labels")).isEmpty();
+        assertThat(ids("mysql", "!(page.title in doc.labels)")).containsExactly(1L, 3L);
+    }
+
+    /** startsWith() and endsWith() of a JSON access after an operator: DuckDB before 2.0 misread it. */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void likeOfAJsonAccessAfterAnOperator(String engine) throws Exception {
+        assertSameRows(engine, "age > 1 && page.title.startsWith(\"h\")", "page.title == \"home\"");
+        assertSameRows(engine, "!page.title.endsWith(\"t\")", "page.title == \"home\"");
+        assertSameRows(engine, "age > 1 || page.title.endsWith(\"t\")", "age > 1");
     }
 }

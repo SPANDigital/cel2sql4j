@@ -129,6 +129,20 @@ public interface Dialect {
     }
 
     /**
+     * Writes a condition that is constant whatever the row: a boolean literal that is the whole
+     * condition, an operand of {@code AND}/{@code OR}/{@code NOT}, the condition of a conditional
+     * or a comprehension's predicate, and membership in or {@code exists()}, {@code exists_one()}
+     * or {@code all()} over an empty list literal (cel2sql-conformance SPEC.md, "Empty lists").
+     * A negated constant condition is written as the other value. The default is {@code TRUE} or
+     * {@code FALSE}. OpenSearch writes {@code 1 = 1} or {@code 1 = 0}: its SQL plugin drops a
+     * boolean literal that is a condition, so {@code WHERE false} selects every row
+     * (SPEC.md, "OpenSearch", "Constant conditions").
+     */
+    default void writeConstantCondition(StringBuilder w, boolean value) throws ConversionException {
+        w.append(value ? "TRUE" : "FALSE");
+    }
+
+    /**
      * Whether CEL's {@code !} is written by pushing the negation down to the leaves of its
      * operand instead of as {@code NOT (...)}. The default is false.
      *
@@ -347,6 +361,34 @@ public interface Dialect {
 
     /** Writes an array membership test. */
     void writeArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException;
+
+    /**
+     * Writes the membership of a JSON value (a field of a JSON column or variable, read as a
+     * comparison reads it) in a list that is not held in JSON. It must be NULL where the value is
+     * (a missing key), so that its negation selects nothing either (cel2sql-conformance SPEC.md,
+     * "A JSON value in a list"). The default is {@link #writeArrayMembership}. MySQL writes
+     * {@code v MEMBER OF(list)}, because its {@code JSON_OVERLAPS(JSON_ARRAY(v), ...)} is false,
+     * not NULL, for a NULL {@code v}.
+     */
+    default void writeJSONValueMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray)
+            throws ConversionException {
+        writeArrayMembership(w, writeElem, writeArray);
+    }
+
+    /**
+     * Writes the membership of a JSON value, as in {@link #writeJSONValueMembership}, in a list
+     * held in JSON. {@code jsonFunc} is null for a list reached by a nested JSON access, which the
+     * default writes by {@link #writeNestedJSONArrayMembership}; otherwise the default is
+     * {@link #writeJSONArrayMembership} with it. MySQL writes {@code v MEMBER OF(array)}.
+     */
+    default void writeJSONValueInJSONArray(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                           SqlWriter writeArray) throws ConversionException {
+        if (jsonFunc == null) {
+            writeNestedJSONArrayMembership(w, writeElem, writeArray);
+        } else {
+            writeJSONArrayMembership(w, jsonFunc, writeElem, writeArray);
+        }
+    }
 
     // --- Type Casting ---
 

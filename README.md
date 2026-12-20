@@ -174,6 +174,9 @@ what the SQL plugin's current engine runs (the rules of the conformance suite's 
   down to the leaves: `!(a && b)` is `NOT a OR NOT b`, a comparison takes the inverse operator
   (`page.title != 'test'`), `!(x in [a, b])` is `x != a AND x != b`. Any other operand of `!`
   is unsupported.
+- The plugin drops a boolean literal used as a condition (`WHERE false` selects every row), so a
+  constant condition is `1 = 1` or `1 = 0`: `age > 40 && false` is `age > 40 AND 1 = 0`, and
+  `!true` is `1 = 0`.
 - `exists()` is a predicate on the multi-valued field: `tags.exists(t, t == "a")` is
   `tags = 'a'`, `[17, 45].exists(a, a == age)` is `(17 = age OR 45 = age)`, and over a `nested`
   field (a list of objects) `p.variants.exists(v, v.sku == "A")` is
@@ -258,6 +261,7 @@ operand of a comparison that is the whole condition or a whole parenthesized gro
 |---|---|
 | `product.metadata.brand == "Acme"` | `product.metadata->>'brand' = 'Acme'` |
 | `!(product.metadata.brand == "Acme")` | `NOT (product.metadata->>'brand' = 'Acme')` |
+| `!product.metadata.brand.startsWith("A")` | `NOT (product.metadata->>'brand') LIKE 'A%' ESCAPE '\'` |
 | `"Acme" == product.metadata.brand` | `'Acme' = (product.metadata->>'brand')` |
 | `product.price > 1.5 && product.metadata.brand == "Acme"` | `product.price > 1.5 AND (product.metadata->>'brand') = 'Acme'` |
 | `product.metadata.brand == "Acme" \|\| product.attributes.size == "M"` | `(product.metadata->>'brand') = 'Acme' OR (product.attributes->>'size') = 'M'` |
@@ -378,6 +382,8 @@ something else there:
 | `name.startsWith(p)` (not a literal) | all | `name LIKE REPLACE(REPLACE(REPLACE(p, '\', '\\'), '%', '\%'), '_', '\_') \|\| '%' ESCAPE …` (`CONCAT(…, '%')` on MySQL) | The prefix's `LIKE` metacharacters are escaped at run time; `POSITION` does not exist on SQLite |
 | `xs.exists(x, …)` | MySQL, SQLite | `JSON_TABLE(xs, '$[*]' COLUMNS(value TEXT PATH '$')) AS x … x.value`, `json_each(xs) AS x … x.value` | The source names the row; the element is its `value` column. On MySQL a `map()` or `filter()` that is the range of another comprehension is a derived table, `(SELECT … AS value FROM … ) AS y`, because `JSON_TABLE` cannot take a subquery that refers to the outer row |
 | `product.items.exists(i, has(i.sku.code))` (a JSON array of objects) | all | `jsonb_array_elements(product.items) AS i … jsonb_extract_path(i, 'sku', 'code') IS NOT NULL` (PostgreSQL), `COLUMNS(value JSON PATH '$')` (MySQL), `UNNEST(CAST(… AS JSON[])) AS _t(i)` (DuckDB) | When a comprehension over a list held in JSON reads a field of its element, the elements are JSON values, and a field of one is read as from a JSON column; otherwise they are text |
+| `name in []`, `!(name in [])`, `[].exists(x, …)`, `[].all(x, …)` | all | `FALSE`, `NOT FALSE`, `FALSE`, `TRUE` (OpenSearch: `1 = 0`, `1 = 1`, `1 = 0`, `1 = 1`) | The value is the same for every row. PostgreSQL cannot type an empty `ARRAY[]` without the element type, and MySQL's `JSON_TABLE` over `JSON_ARRAY()` meets a case-sensitive column with a collation error |
+| `page.title in ["home", "test"]` (a JSON value) | MySQL | `page->>'$.title' MEMBER OF(JSON_ARRAY('home', 'test'))` | It must be NULL for a row without the key, so that `!` of it selects nothing either; `JSON_OVERLAPS(JSON_ARRAY(NULL), …)` is false. A column keeps `JSON_OVERLAPS(JSON_ARRAY(name), …)` |
 | `product.metadata.labels.exists(l, …)` (`dyn` in a JSON column) | all | `jsonb_array_elements_text(product.metadata->'labels') AS l` | A list reached through a JSON column is read as JSON, as a list-typed one is. On PostgreSQL the `json_`/`jsonb_` functions follow the column, and `has()` of a path in a `json` column is `x->'a'->'b' IS NOT NULL` |
 
 **Timestamp accessors** return what the CEL language definition says, whatever the database's

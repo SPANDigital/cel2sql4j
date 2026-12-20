@@ -43,9 +43,11 @@ final class OpenSearchEngine {
     OpenSearchEngine(String url, Path suiteDir) throws IOException, InterruptedException {
         this.url = url.replaceAll("/+$", "");
         // The plugin runs each condition it cannot turn into a query as a new script; the default
-        // limit, 75 every five minutes, is less than the cases need.
+        // limit, 75 every five minutes, is less than the cases need. Each query also opens a point
+        // in time that the plugin does not close, and a node allows 300 by default.
         request("PUT", "/_cluster/settings",
-            "{\"persistent\":{\"script.context.filter.max_compilations_rate\":\"10000/1m\"}}",
+            "{\"persistent\":{\"script.context.filter.max_compilations_rate\":\"10000/1m\","
+                + "\"search.max_open_pit_context\":10000}}",
             "application/json", Set.of(200));
         Path fixtures = suiteDir.resolve("fixtures").resolve("opensearch");
         List<Path> indexFiles;

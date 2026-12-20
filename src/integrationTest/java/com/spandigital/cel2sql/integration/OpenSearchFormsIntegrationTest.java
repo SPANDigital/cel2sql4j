@@ -25,7 +25,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * The OpenSearch forms that the conformance suite's cases do not reach (negations pushed down to
  * other leaves, unary minus inside arithmetic, cast {@code SUBSTRING} bounds, {@code exists()}
- * with the element on the right), run on the suite's {@code people} index on OpenSearch and
+ * with the element on the right, constant conditions), run on the suite's {@code people} index on OpenSearch and
  * compared with the rows the same CEL selects on DuckDB, loaded from the suite's fixtures. Each
  * expression avoids columns that hold NULL, where SQL's logic and CEL's differ, and must run on the
  * SQL plugin's current engine.
@@ -96,6 +96,13 @@ class OpenSearchFormsIntegrationTest {
         "age >= 30 && name.charAt(age - 30) == \"e\"",
         "age >= 30 && name.substring(age - 30, age - 29) == \"e\"",
         "age >= 30 && name.indexOf(\"e\", age - 30) > 2",
+        "true",
+        "!false && age > 30",
+        "false || age > 40",
+        "!(age > 30 && false)",
+        "[].all(x, x == name) && age > 30",
+        "!([].exists_one(x, x == name)) && age > 30",
+        "[].exists_one(x, x == name) || age > 40",
     })
     void selectsTheRowsDuckDbSelects(String cel) throws Exception {
         Environments.Built env = Environments.build("default", suite.environments().get("default"), true);
