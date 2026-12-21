@@ -234,11 +234,14 @@ class Converter {
     private final Set<Long> topExprs = new java.util.HashSet<>();
     // The ids of the operands of NOT.
     private final Set<Long> notOperands = new java.util.HashSet<>();
-    // The ids of the conditions that are a conjunct of the WHERE clause, or of a comprehension
-    // subquery's WHERE, once the NOTs above them are pushed down: nothing but NOT, AND below an
-    // even number of NOTs and OR below an odd one stands between them and the top. The value is
-    // the number of NOTs (see Dialect.anyOfSubqueryNeedsTruthTest).
-    private final Map<Long, Integer> negations = new HashMap<>();
+    // The ids of the operands of a NOT that is at the top (topExprs). On MySQL TRUE IN (...) is
+    // written bare only there (see Dialect.anyOfSubqueryNeedsTruthTest).
+    private final Set<Long> topNotOperands = new java.util.HashSet<>();
+    // How many of the expressions being written, where the dialect writes exists() as a field
+    // predicate (OpenSearch), have their value taken rather than run as a query: a conditional,
+    // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
+    // which an exists() over a list held in a field has no value (SPEC.md, "Conditionals").
+    private int valueDepth;
 
     // Maximum length of a byte literal that may be inlined into SQL. Each
     // byte expands to roughly 4 characters (e.g. \xDE), so 10 000 bytes ≈ 40 KB
@@ -275,7 +278,6 @@ class Converter {
     String convert() throws ConversionException {
         wholeExpr = ast.getExpr();
         topExprs.add(ast.getExpr().id());
-        negations.put(ast.getExpr().id(), 0);
         visitPredicate(ast.getExpr());
         return str.toString();
     }
@@ -878,7 +880,9 @@ class Converter {
                     if (notOperands.contains(expr.id())) {
                         notOperands.add(arg.id());
                     }
-                    propagateNegations(expr, arg, false, -1);
+                    if (topNotOperands.contains(expr.id())) {
+                        topNotOperands.add(arg.id());
+                    }
                     visit(arg);
                 }
             }
@@ -930,10 +934,6 @@ class Converter {
                 topExprs.add(lhs.id());
                 topExprs.add(rhs.id());
             }
-            // AND keeps its operands conjuncts below an even number of NOTs, OR below an odd one.
-            int parity = LOGICAL_AND.equals(fun) ? 0 : 1;
-            propagateNegations(expr, lhs, false, parity);
-            propagateNegations(expr, rhs, false, parity);
             visitPredicateOperand(expr, lhs);
             str.append(' ').append(sqlOp).append(' ');
             visitPredicateOperand(expr, rhs);
@@ -1117,6 +1117,16 @@ class Converter {
      */
     private void visitNumericOperand(CelExpr parent, CelExpr operand, CelExpr other, boolean tight)
             throws ConversionException {
+        valueDepth++;
+        try {
+            writeNumericOperand(parent, operand, other, tight);
+        } finally {
+            valueDepth--;
+        }
+    }
+
+    private void writeNumericOperand(CelExpr parent, CelExpr operand, CelExpr other, boolean tight)
+            throws ConversionException {
         if (!isJSONFieldRequiringCast(operand, other)) {
             visitMaybeNested(parent, operand);
             return;
@@ -1203,7 +1213,11 @@ class Converter {
     // ========================================================================
 
     /**
-     * Converts CEL ternary {@code a ? b : c} to SQL {@code CASE WHEN a THEN b ELSE c END}.
+     * Converts CEL ternary {@code c ? a : b} to SQL {@code CASE c WHEN TRUE THEN a WHEN FALSE THEN b END}
+     * (cel2sql-conformance SPEC.md, "Conditionals"). CEL fails where {@code c} fails or is null,
+     * and the simple {@code CASE} is NULL there, where {@code CASE WHEN c THEN a ELSE b END} would
+     * take the {@code ELSE}. {@code c} is written once, as a condition below the top: neither at
+     * the top ({@link #topExprs}) nor a whole expression ({@link #wholeExpr}).
      */
     private void visitCallConditional(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
@@ -1211,13 +1225,18 @@ class Converter {
         CelExpr trueExpr = call.args().get(1);
         CelExpr falseExpr = call.args().get(2);
 
-        str.append("CASE WHEN ");
-        visitPredicate(condition);
-        str.append(" THEN ");
-        visit(trueExpr);
-        str.append(" ELSE ");
-        visit(falseExpr);
-        str.append(" END");
+        valueDepth++;
+        try {
+            str.append("CASE ");
+            visitPredicate(condition);
+            str.append(" WHEN TRUE THEN ");
+            visit(trueExpr);
+            str.append(" WHEN FALSE THEN ");
+            visit(falseExpr);
+            str.append(" END");
+        } finally {
+            valueDepth--;
+        }
     }
 
     // ========================================================================
@@ -1235,7 +1254,9 @@ class Converter {
             return;
         }
         notOperands.add(arg.id());
-        propagateNegations(expr, arg, true, -1);
+        if (topExprs.contains(expr.id())) {
+            topNotOperands.add(arg.id());
+        }
         str.append("NOT ");
         visitPredicateOperand(expr, arg);
     }
@@ -1984,10 +2005,16 @@ class Converter {
         CelType targetType = getType(target);
 
         // JSON array size: a column the schema marks as a repeated JSON column, or a list
-        // inside a JSON column or variable, which is read as JSON, not as text
+        // inside a JSON column or variable, which is read as JSON, not as text. A dyn value under
+        // a JSON column is taken to be a list, as membership and comprehensions over it take it
+        // (SPEC.md, "JSON lists", size()).
         if ((isSchemaJSONValue(target) && isJSONArrayField(target))
                 || (isListType(targetType) && shouldUseJSONPath(target))) {
-            dialect.writeJSONArrayLength(str, () -> visitJSONArray(target));
+            dialect.writeJSONArrayLength(str, isJSONBValue(target), () -> visitJSONArray(target));
+            return;
+        }
+        if (isDynJSONValue(target) && target.getKind() == Kind.SELECT) {
+            dialect.writeJSONArrayLength(str, isJSONBValue(target), () -> visitJSONSelect(target, false));
             return;
         }
 
@@ -2912,6 +2939,12 @@ class Converter {
             str.append(')');
             return;
         }
+        if (valueDepth > 0) {
+            // Over a list held in a field, exists() is a query on a multi-valued or nested field,
+            // and has no value in the script a conditional or a comparison runs as (SPEC.md,
+            // "Conditionals").
+            throw unsupportedComprehension("exists() over a list held in a field used as a value");
+        }
         if (negated && isJSONKeyList(range)) {
             // A missing list and an empty one both have no values, and the must_not of NOT
             // selects both (SPEC.md, "Missing keys and JSON null").
@@ -3360,9 +3393,9 @@ class Converter {
      * operand of {@code NOT} is then parenthesized.</p>
      *
      * <p>Where {@link Dialect#anyOfSubqueryNeedsTruthTest} (MySQL), an {@code IN} form is written
-     * {@code (<form>) = TRUE} except as a conjunct of the {@code WHERE} ({@link #negations}) that
-     * selects the rows the subquery does not match ({@code TRUE IN} below an odd number of NOTs,
-     * {@code FALSE NOT IN} below an even one), and inside the guard.</p>
+     * {@code (<form>) = TRUE} except {@code FALSE NOT IN} at the top, {@code TRUE IN} as the
+     * operand of a {@code NOT} at the top ({@link #topNotOperands}), and either inside the
+     * guard.</p>
      */
     private void writeExistsOrAll(CelComprehension comp, boolean isAll, long id) throws ConversionException {
         CelExpr iterRange = comp.iterRange();
@@ -3381,8 +3414,7 @@ class Converter {
             str.append(" THEN ");
         }
         if (anyOf) {
-            Integer count = negations.get(id);
-            boolean plain = guard || (count != null && count % 2 == (isAll ? 0 : 1));
+            boolean plain = guard || (isAll ? topExprs.contains(id) : topNotOperands.contains(id));
             boolean truthTest = !plain && dialect.anyOfSubqueryNeedsTruthTest();
             if (truthTest) {
                 str.append('(');
@@ -3481,7 +3513,6 @@ class Converter {
         if (top) {
             topExprs.add(predicate.id());
         }
-        negations.put(predicate.id(), top ? 0 : 1);
         CelExpr outer = wholeExpr;
         wholeExpr = predicate;
         iterVars.push(iterVar);
@@ -4100,18 +4131,6 @@ class Converter {
     }
 
     /**
-     * Records {@code child} in {@link #negations} where {@code parent} is, with one more NOT if
-     * {@code negate}; with {@code parity} 0 or 1, only where the parent's count of NOTs is even or
-     * odd (-1: whatever it is).
-     */
-    private void propagateNegations(CelExpr parent, CelExpr child, boolean negate, int parity) {
-        Integer count = negations.get(parent.id());
-        if (count != null && (parity < 0 || count % 2 == parity)) {
-            negations.put(child.id(), count + (negate ? 1 : 0));
-        }
-    }
-
-    /**
      * Whether {@code expr} is a boolean column: an identifier, or a field selection that is not a
      * {@code has()} test, whose CEL type is {@code bool}.
      */
@@ -4157,8 +4176,13 @@ class Converter {
      */
     private void visitComparisonOperand(CelExpr comparison, CelExpr operand, boolean first)
             throws ConversionException {
-        if (!visitJSONComparisonOperand(comparison, operand, first)) {
-            visitMaybeNested(comparison, operand);
+        valueDepth++;
+        try {
+            if (!visitJSONComparisonOperand(comparison, operand, first)) {
+                visitMaybeNested(comparison, operand);
+            }
+        } finally {
+            valueDepth--;
         }
     }
 
