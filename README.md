@@ -22,6 +22,7 @@ A Java library that converts [CEL (Common Expression Language)](https://cel.dev/
 - **JSON/JSONB support** &mdash; field access, existence checks, array operations
 - **Array comprehensions** &mdash; `all`, `exists`, `exists_one`, `map`, `filter`
 - **Timestamp arithmetic** &mdash; durations, intervals, EXTRACT, timezone handling
+- **SQL date and time types** &mdash; `DATE`, `TIME`, `DATETIME` and `INTERVAL` columns and values (`SqlTypes`)
 - **Regex with ReDoS protection** &mdash; RE2 pattern conversion per dialect
 - **Security limits** &mdash; configurable max recursion depth and output length
 
@@ -449,6 +450,43 @@ One of a single term is not (`EXTRACT(DOW FROM created_at) * 2`), nor is one alr
 parentheses (`(EXTRACT(DAYOFWEEK FROM created_at) - 1) * 2` on BigQuery). `getMilliseconds()` is
 refused on Spark, whose `EXTRACT` has no millisecond field.
 
+### SQL Date and Time Types
+
+CEL has `timestamp` and `duration` but no date without a time, time of day, or date and time
+without a zone. `SqlTypes` (package `com.spandigital.cel2sql.sqltypes`, the counterpart of the Go
+library's `sqltypes`) declares them for the cel-java compiler: the types `SqlTypes.DATE`, `TIME`,
+`DATETIME`, `INTERVAL` and `DATE_PART`, and, through `SqlTypes.library()`, the constants `YEAR`,
+`MONTH`, `DAY`, `HOUR`, `MINUTE` and `SECOND` and the functions the converter translates.
+
+```java
+CelCompiler compiler = CelCompilerFactory.standardCelCompilerBuilder()
+    .addLibraries(SqlTypes.library())
+    .addVar("birthday", SqlTypes.DATE)          // a DATE column
+    .addVar("fixed_time", SqlTypes.TIME)        // a TIME column
+    .addVar("scheduled_at", SqlTypes.DATETIME)  // a DATETIME (PostgreSQL: TIMESTAMP) column
+    .build();
+Cel2Sql.convert(compiler.compile("birthday + interval(1, MONTH) > date(\"2000-01-01\")").getAst());
+// birthday + INTERVAL '1 MONTH' > DATE('2000-01-01')
+```
+
+| CEL | PostgreSQL output | Elsewhere |
+|---|---|---|
+| `interval(1, MONTH)` | `INTERVAL '1 MONTH'` | `INTERVAL 1 MONTH`; SQLite `'+'\|\|1\|\|' months'`; a count that is not a literal: `(age) * INTERVAL '1 DAY'`, DuckDB `INTERVAL (age) DAY` |
+| `birthday + interval(1, MONTH)`, `-` | `birthday + INTERVAL '1 MONTH'` | SQLite `date(birthday, '+'\|\|1\|\|' months')` (`time()`, `datetime()` for those types); OpenSearch `DATE_ADD(...)`, `DATE_SUB(...)` |
+| `birthday > date("2000-01-01")` (also `<`, `<=`, `>=`, `==`, `!=` between values of one type) | `birthday > DATE('2000-01-01')` | the same |
+| `time("12:00:00")` | `CAST('12:00:00' AS TIME)` | SQLite `TIME('12:00:00')` |
+| `datetime("2024-01-15 09:30:00")` | `CAST(... AS TIMESTAMP)` | MySQL, BigQuery `CAST(... AS DATETIME)`; Spark `AS TIMESTAMP_NTZ`; SQLite `DATETIME(...)` |
+| `datetime(birthday, fixed_time)` | `(birthday + fixed_time)` | MySQL `TIMESTAMP(d, t)`; BigQuery `DATETIME(d, t)`; SQLite `DATETIME(d \|\| ' ' \|\| t)`; OpenSearch `TIMESTAMP(d, t)` |
+| `current_date()` | `CURRENT_DATE` | the same |
+| `current_datetime("UTC")` | `(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')` | MySQL `CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', tz)`; BigQuery `CURRENT_DATETIME(tz)`; refused on SQLite and OpenSearch |
+| `timestamp(scheduled_at, "Asia/Tokyo")` (a `timestamp`) | `scheduled_at AT TIME ZONE 'Asia/Tokyo'` | MySQL `CONVERT_TZ(dt, tz, '+00:00')`; BigQuery `TIMESTAMP(dt, tz)`; Spark `to_utc_timestamp(dt, tz)`; refused on SQLite and OpenSearch |
+| `birthday.getFullYear()`, `getMonth()`, `getDayOfMonth()` (`DATE`, `DATETIME`); `getHours()`, `getMinutes()`, `getSeconds()` (`TIME`, `DATETIME`) | as the timestamp accessors: `EXTRACT(MONTH FROM birthday) - 1` | as the timestamp accessors |
+
+A date part is only the unit of `interval()`; anywhere else it is refused. A function of one of
+these names that `SqlTypes.library()` did not declare is refused, as any unknown function is.
+`Dialect.writeDateIntervalArithmetic` and `Dialect.writeSqlTypeFunction` are the hooks a custom
+dialect overrides.
+
 ### Resource Limits
 
 cel2sql4j enforces several caps to keep generated SQL safe and bounded:
@@ -531,8 +569,9 @@ CEL2SQL4J_OPENSEARCH_URL=http://localhost:9200 ./gradlew integrationTest   # or 
 Both are part of `./gradlew build` and `./gradlew integrationTest`, and both print a summary per
 dialect. A case that fails without being listed in `gaps.yaml` fails the build, and so does a
 listed case that passes: to close a gap, fix the library and remove its entry in the same change.
-Listed cases are reported as skipped tests with the reason, never as passes. Cases that need the
-SQL date and time types of the Go library are skipped and are not gaps. The OpenSearch rows checks
+Listed cases are reported as skipped tests with the reason, never as passes. cel2sql4j has every
+capability the suite defines, `sql-date-types` included (`SqlTypes`), so no case is skipped for a
+missing one. The OpenSearch rows checks
 are opt-in, since the node is large and slow to start: the suite's `fixtures/opensearch` indices are
 loaded into it, and a query that the SQL plugin runs only on its legacy engine fails.
 

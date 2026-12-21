@@ -37,7 +37,7 @@ class Cel2SqlArrayTest {
         return Stream.of(
             // size_list: BigQuery (PostgreSQL and DuckDB are in the conformance suite)
             Arguments.of("size_list", "size(string_list)", "BigQuery", BQ,
-                "COALESCE(ARRAY_LENGTH(string_list), 0)"),
+                "ARRAY_LENGTH(string_list)"),
 
             // size_list_var_method: array size via .size() method
             Arguments.of("size_list_var_method", "string_list.size()", "PostgreSQL", PG,
@@ -45,7 +45,7 @@ class Cel2SqlArrayTest {
             Arguments.of("size_list_var_method", "string_list.size()", "DuckDB", DUCKDB,
                 "COALESCE(array_length(string_list), 0)"),
             Arguments.of("size_list_var_method", "string_list.size()", "BigQuery", BQ,
-                "COALESCE(ARRAY_LENGTH(string_list), 0)")
+                "ARRAY_LENGTH(string_list)")
         );
     }
 
@@ -91,9 +91,35 @@ class Cel2SqlArrayTest {
         assertThat(Cel2Sql.convert(ast, ConvertOptions.defaults().withDialect(dialect))).isEqualTo(expected);
     }
 
+    /**
+     * The list being indexed is parenthesized when it is an operator expression, on every
+     * dialect, and on PostgreSQL also when it is anything but a variable or a field
+     * ({@code ARRAY[1, 2][1]} does not parse there).
+     */
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("indexOperands")
+    void indexOperandParentheses(String celExpr, String dialectName, Dialect dialect, String expected) throws Exception {
+        var ast = CelHelper.compile(celExpr);
+        assertThat(Cel2Sql.convert(ast, ConvertOptions.defaults().withDialect(dialect))).isEqualTo(expected);
+    }
+
+    static Stream<Arguments> indexOperands() {
+        return Stream.of(
+            Arguments.of("string_list[0] == \"a\"", "PostgreSQL", PG, "string_list[1] = 'a'"),
+            Arguments.of("string_list[age] == \"a\"", "PostgreSQL", PG, "string_list[age + 1] = 'a'"),
+            Arguments.of("[1, 2][0] == 1", "PostgreSQL", PG, "(ARRAY[1, 2])[1] = 1"),
+            Arguments.of("(string_list + [\"b\"])[0] == \"a\"", "PostgreSQL", PG,
+                "(string_list || ARRAY['b'])[1] = 'a'"),
+            Arguments.of("[1, 2][0] == 1", "DuckDB", DUCKDB, "[1, 2][1] = 1"),
+            Arguments.of("(string_list + [\"b\"])[0] == \"a\"", "DuckDB", DUCKDB,
+                "(string_list || ['b'])[1] = 'a'"),
+            Arguments.of("(string_list + [\"b\"])[0] == \"a\"", "BigQuery", BQ,
+                "(string_list || ['b'])[OFFSET(0)] = 'a'"));
+    }
+
     static Stream<Arguments> validLargeIndexes() {
         return Stream.of(
-            Arguments.of("PostgreSQL", PG, "(string_list)[9223372036854775807] = 'a'"),
+            Arguments.of("PostgreSQL", PG, "string_list[9223372036854775807] = 'a'"),
             Arguments.of("DuckDB", DUCKDB, "string_list[9223372036854775807] = 'a'"),
             Arguments.of("BigQuery", BQ, "string_list[OFFSET(9223372036854775806)] = 'a'"));
     }

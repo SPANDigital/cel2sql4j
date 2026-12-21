@@ -5,11 +5,7 @@ import com.spandigital.cel2sql.ConvertOptions;
 import com.spandigital.cel2sql.dialect.postgres.PostgresDialect;
 import com.spandigital.cel2sql.error.ConversionException;
 import dev.cel.common.CelAbstractSyntaxTree;
-import dev.cel.common.CelFunctionDecl;
-import dev.cel.common.CelOverloadDecl;
 import dev.cel.common.CelValidationException;
-import dev.cel.common.types.CelType;
-import dev.cel.common.types.OpaqueType;
 import dev.cel.common.types.SimpleType;
 import dev.cel.compiler.CelCompiler;
 import dev.cel.compiler.CelCompilerFactory;
@@ -33,17 +29,10 @@ public final class Capabilities {
 
     private Capabilities() {}
 
-    /**
-     * What cel2sql4j can do.
-     *
-     * <p>Absent: {@code sql-date-types}. The Go library declares the SQL DATE, TIME, DATETIME and
-     * INTERVAL types and the functions {@code date()}, {@code interval()}, {@code current_date()}
-     * and so on in its own packages; cel2sql4j declares none of them and its converter does not
-     * translate those functions.</p>
-     */
+    /** What cel2sql4j can do: every capability SPEC.md defines. */
     public static final Set<String> CLAIMED =
         Set.of("regex", "matches-function", "format", "strings-ext", "native-arrays", "json", "object-types",
-            "type-check");
+            "sql-date-types", "type-check");
 
     /** A probe: see the class comment. */
     public interface Probe {
@@ -109,20 +98,6 @@ public final class Capabilities {
         };
     }
 
-    private static String convertsTo(CelAbstractSyntaxTree ast, Map<String, com.spandigital.cel2sql.schema.Schema> schemas,
-                                     String cel, String fragment) {
-        try {
-            ConvertOptions opts = ConvertOptions.defaults().withDialect(new PostgresDialect());
-            if (!schemas.isEmpty()) {
-                opts.withSchemas(schemas);
-            }
-            String sql = Cel2Sql.convert(ast, opts);
-            return sql.contains(fragment) ? null : cel + " converts to " + sql + ", which lacks " + fragment;
-        } catch (ConversionException | RuntimeException e) {
-            return cel + " does not convert: " + e.getMessage();
-        }
-    }
-
     private static Probe rejected(String env, String cel) {
         return suite -> {
             try {
@@ -156,35 +131,11 @@ public final class Capabilities {
     }
 
     /**
-     * cel-java itself can declare opaque types and functions over them, so this probe declares
-     * the smallest piece of the {@code sql-datetime} environment by hand and asks the converter
-     * to translate it. The capability is present only if the library translates the result.
+     * Builds the {@code sql-datetime} environment, whose types, constants and functions
+     * {@code SqlTypes.library()} declares, and converts an interval added to a date.
      */
     private static String sqlDateTypes(Suite suite) {
-        CelType date = OpaqueType.create("DATE");
-        CelType interval = OpaqueType.create("INTERVAL");
-        CelType datePart = OpaqueType.create("date_part");
-        CelCompiler compiler = CelCompilerFactory.standardCelCompilerBuilder()
-            .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
-            .addVar("birthday", date)
-            .addVar("MONTH", datePart)
-            .addFunctionDeclarations(
-                CelFunctionDecl.newFunctionDeclaration("date",
-                    CelOverloadDecl.newGlobalOverload("date_string", date, SimpleType.STRING)),
-                CelFunctionDecl.newFunctionDeclaration("interval",
-                    CelOverloadDecl.newGlobalOverload("interval_int_date_part", interval, SimpleType.INT, datePart)),
-                CelFunctionDecl.newFunctionDeclaration("_>_",
-                    CelOverloadDecl.newGlobalOverload("greater_date", SimpleType.BOOL, date, date)),
-                CelFunctionDecl.newFunctionDeclaration("_+_",
-                    CelOverloadDecl.newGlobalOverload("add_date_interval", date, date, interval)))
-            .build();
-        String cel = "birthday + interval(1, MONTH) > date(\"2000-01-01\")";
-        CelAbstractSyntaxTree ast;
-        try {
-            ast = compiler.compile(cel).getAst();
-        } catch (CelValidationException e) {
-            return cel + " does not compile: " + e.getMessage();
-        }
-        return convertsTo(ast, Map.of(), cel, "INTERVAL '1 MONTH'");
+        return converts("sql-datetime", false, "birthday + interval(1, MONTH) > date(\"2000-01-01\")",
+            "birthday + INTERVAL '1 MONTH' > DATE('2000-01-01')").run(suite);
     }
 }

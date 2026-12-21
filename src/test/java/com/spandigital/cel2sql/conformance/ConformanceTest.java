@@ -1,5 +1,6 @@
 package com.spandigital.cel2sql.conformance;
 
+import com.spandigital.cel2sql.sqltypes.SqlTypes;
 import dev.cel.common.types.ListType;
 import dev.cel.common.types.MapType;
 import dev.cel.common.types.SimpleType;
@@ -64,7 +65,9 @@ class ConformanceTest {
             .isEqualTo(MapType.create(SimpleType.STRING, ListType.create(SimpleType.INT)));
         assertThat(Environments.celType("null")).isEqualTo(SimpleType.NULL_TYPE);
         assertThat(Environments.celType("dyn")).isEqualTo(SimpleType.DYN);
-        for (String unknown : List.of("", "text", "list<text>", "map<string>", "list<string", "object<nowhere>", "sql.date")) {
+        assertThat(Environments.celType("sql.date")).isEqualTo(SqlTypes.DATE);
+        assertThat(Environments.celType("sql.date_part")).isEqualTo(SqlTypes.DATE_PART);
+        for (String unknown : List.of("", "text", "list<text>", "map<string>", "list<string", "object<nowhere>", "sql.year")) {
             assertThatThrownBy(() -> Environments.celType(unknown))
                 .as("type \"%s\"", unknown)
                 .isInstanceOf(Environments.UnknownTypeException.class);

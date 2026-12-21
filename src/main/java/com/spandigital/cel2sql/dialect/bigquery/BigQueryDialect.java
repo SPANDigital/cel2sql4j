@@ -180,10 +180,19 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeArrayLength(StringBuilder w, int dimension, SqlWriter writeExpr) throws ConversionException {
-        // Wrap in COALESCE so size(arr) > 0 correctly excludes NULL arrays
-        // (matches PostgreSQL/MySQL/SQLite/DuckDB behavior).
-        w.append("COALESCE(ARRAY_LENGTH(");
+        // No COALESCE, as the conformance suite expects: BigQuery stores no NULL array (a NULL
+        // written to an ARRAY column is an empty array), and ARRAY_LENGTH of an empty array is 0,
+        // unlike PostgreSQL's ARRAY_LENGTH, which is NULL for an empty array.
+        w.append("ARRAY_LENGTH(");
         writeExpr.write();
+        w.append(')');
+    }
+
+    /** {@code COALESCE(ARRAY_LENGTH(SPLIT(...)), 0)}: {@code SPLIT} of a NULL string is NULL. */
+    @Override
+    public void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
+        w.append("COALESCE(ARRAY_LENGTH(");
+        writeSplit.write();
         w.append("), 0)");
     }
 
@@ -218,16 +227,6 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         }
         writeBase.write();
         w.append(", '$.").append(escapedField).append("')");
-    }
-
-    /** BigQuery has no {@code %} operator; the remainder is {@code MOD(x, y)}. */
-    @Override
-    public void writeModulo(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
-        w.append("MOD(");
-        writeLHS.write();
-        w.append(", ");
-        writeRHS.write();
-        w.append(')');
     }
 
     @Override
@@ -500,5 +499,28 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             case "bytes", "bytea", "blob" -> "BYTES";
             default -> typeName.toUpperCase();
         };
+    }
+
+    // --- SQL date and time types ---
+
+    /**
+     * {@code CAST(s AS DATETIME)}, {@code DATETIME(date, time)}, {@code CURRENT_DATETIME(tz)}
+     * and {@code TIMESTAMP(dt, tz)}, BigQuery's own functions.
+     */
+    @Override
+    public void writeSqlTypeFunction(StringBuilder w, String function, List<SqlWriter> args)
+            throws ConversionException {
+        switch (function) {
+            case "datetime" -> {
+                if (args.size() == 2) {
+                    SqlEmitters.writeCall(w, "DATETIME", args);
+                } else {
+                    SqlEmitters.writeCast(w, args.get(0), "DATETIME");
+                }
+            }
+            case "current_datetime" -> SqlEmitters.writeCall(w, "CURRENT_DATETIME", args);
+            case "timestamp" -> SqlEmitters.writeCall(w, "TIMESTAMP", args);
+            default -> Dialect.super.writeSqlTypeFunction(w, function, args);
+        }
     }
 }

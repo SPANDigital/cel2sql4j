@@ -338,8 +338,15 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeInterval(StringBuilder w, SqlWriter writeValue, String unit) throws ConversionException {
+        // INTERVAL takes a number literal or a parenthesized expression: INTERVAL (age) DAY.
         w.append("INTERVAL ");
+        int start = w.length();
         writeValue.write();
+        String count = w.substring(start);
+        if (!count.matches("[0-9]+")) {
+            w.setLength(start);
+            w.append('(').append(count).append(')');
+        }
         w.append(' ').append(unit);
     }
 
