@@ -399,13 +399,24 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         SqlEmitters.writeBinaryCall(w, "STRING_SPLIT", writeStr, writeDelim);
     }
 
+    /**
+     * {@code CASE WHEN array_length(A) > n THEN A[1:n-1] || [array_to_string(A[n:], d)] ELSE A END}:
+     * where the split has more than {@code n} pieces, the first {@code n - 1} and the rest joined
+     * back together with the delimiter.
+     */
     @Override
     public void writeSplitWithLimit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim, long limit) throws ConversionException {
-        w.append("STRING_SPLIT(");
-        writeStr.write();
-        w.append(", ");
+        w.append("CASE WHEN array_length(");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(") > ").append(limit).append(" THEN ");
+        writeSplit(w, writeStr, writeDelim);
+        w.append("[1:").append(limit - 1).append("] || [array_to_string(");
+        writeSplit(w, writeStr, writeDelim);
+        w.append('[').append(limit).append(":], ");
         writeDelim.write();
-        w.append(")[1:").append(limit).append(']');
+        w.append(")] ELSE ");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(" END");
     }
 
     @Override

@@ -257,12 +257,30 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(String.format("'%+d %ss'", value, unit.toLowerCase()));
     }
 
+    /**
+     * A SQLite interval is a modifier of {@code date()}, {@code datetime()} or {@code time()}
+     * (see {@link #writeDateIntervalArithmetic}), a string such as {@code '+2 days'}. An unsigned
+     * integer literal follows {@code '+'||}: {@code '+'||2||' days'}. Any other quantity, a
+     * negative literal, an expression or a parameter, is in parentheses with no sign of its own,
+     * {@code (-2)||' days'}: {@code '+'||-2||' days'} is {@code '+-2 days'}, which {@code date()}
+     * rejects, and {@code '+'||age - 19||' days'} groups as {@code ('+'||age) - (19||' days')},
+     * since {@code ||} binds more tightly than {@code -}.
+     */
     @Override
     public void writeInterval(StringBuilder w, SqlWriter writeValue, String unit) throws ConversionException {
-        w.append("'+'||");
+        int start = w.length();
         writeValue.write();
+        String quantity = w.substring(start);
+        w.setLength(start);
+        if (UNSIGNED_INTEGER.matcher(quantity).matches()) {
+            w.append("'+'||").append(quantity);
+        } else {
+            w.append('(').append(quantity).append(')');
+        }
         w.append("||' ").append(unit.toLowerCase()).append("s'");
     }
+
+    private static final java.util.regex.Pattern UNSIGNED_INTEGER = java.util.regex.Pattern.compile("[0-9]+");
 
     /** Every form is one {@code CAST(... AS INTEGER)}. */
     @Override
@@ -341,12 +359,18 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     }
 
     /**
-     * Flips the sign of the datetime() modifier that begins at offset
-     * {@code start} in {@code w}. Modifiers are written by {@link #writeDuration}
-     * and {@link #writeInterval}, which both open with a quote followed by an
-     * explicit sign.
+     * Negates the datetime() modifier that begins at offset {@code start} in {@code w}.
+     * Modifiers are written by {@link #writeDuration} and {@link #writeInterval}. One that opens
+     * with a quote followed by an explicit sign has the sign flipped: {@code '+'||1||' months'}
+     * becomes {@code '-'||1||' months'}. One whose quantity is in parentheses,
+     * {@code (-2)||' days'}, has the quantity negated, {@code -(-2)||' days'}, as flipping a sign
+     * in front of it would give {@code '--2 days'}.
      */
     private static void negateModifier(StringBuilder w, int start) {
+        if (w.length() > start && w.charAt(start) == '(') {
+            w.insert(start, '-');
+            return;
+        }
         if (w.length() < start + 2 || w.charAt(start) != '\'') {
             return;
         }
