@@ -147,17 +147,36 @@ class Cel2SqlDialectOperatorFormsTest {
     // ===== split() =====
 
     /**
-     * BigQuery's ARRAY_LENGTH of a stored array takes no COALESCE (no stored array is NULL), but
-     * the array SPLIT gives is NULL for a NULL string, so its length keeps COALESCE(..., 0), as the
-     * conformance suite expects (strings/split_size).
+     * The split of a NULL string is NULL, and so is its length, as CEL fails on null.split(): the
+     * length of a split takes no COALESCE(..., 0), with or without a limit, unlike the length of a
+     * stored array (conformance SPEC.md, "Splitting a string"; strings/split_size). PostgreSQL
+     * writes CARDINALITY, as ARRAY_LENGTH(a, 1) is NULL for an empty array.
      */
     static Stream<Arguments> splitLength() {
         return Stream.of(
-            Arguments.of("name.split(\" \").size() == 3", "BigQuery", BQ,
-                "COALESCE(ARRAY_LENGTH(SPLIT(name, ' ')), 0) = 3"),
-            Arguments.of("size(string_list) == 3", "BigQuery", BQ, "ARRAY_LENGTH(string_list) = 3"),
             Arguments.of("name.split(\" \").size() == 3", "PostgreSQL", PG,
-                "COALESCE(ARRAY_LENGTH(STRING_TO_ARRAY(name, ' '), 1), 0) = 3")
+                "CARDINALITY(STRING_TO_ARRAY(name, ' ')) = 3"),
+            Arguments.of("name.split(\" \").size() == 3", "DuckDB", DUCKDB,
+                "array_length(STRING_SPLIT(name, ' ')) = 3"),
+            Arguments.of("name.split(\" \").size() == 3", "BigQuery", BQ,
+                "ARRAY_LENGTH(SPLIT(name, ' ')) = 3"),
+            Arguments.of("name.split(\" \").size() == 3", "Spark", SPARK,
+                "size(split(name, ' ')) = 3"),
+            Arguments.of("size(name.split(\" \")) == 3", "PostgreSQL", PG,
+                "CARDINALITY(STRING_TO_ARRAY(name, ' ')) = 3"),
+            Arguments.of("name.split(\" \", 2).size() == 2", "PostgreSQL", PG,
+                "CARDINALITY((STRING_TO_ARRAY(name, ' '))[1:2]) = 2"),
+            Arguments.of("name.split(\" \", 2).size() == 2", "DuckDB", DUCKDB,
+                "array_length(STRING_SPLIT(name, ' ')[1:2]) = 2"),
+            Arguments.of("name.split(\" \", 2).size() == 2", "BigQuery", BQ,
+                "ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST(SPLIT(name, ' ')) AS x WITH OFFSET WHERE OFFSET < 2)) = 2"),
+            Arguments.of("name.split(\" \", 2).size() == 2", "Spark", SPARK,
+                "size(split(name, ' ', 2)) = 2"),
+            Arguments.of("size(string_list) == 3", "PostgreSQL", PG,
+                "COALESCE(ARRAY_LENGTH(string_list, 1), 0) = 3"),
+            Arguments.of("size(string_list) == 3", "DuckDB", DUCKDB, "COALESCE(array_length(string_list), 0) = 3"),
+            Arguments.of("size(string_list) == 3", "BigQuery", BQ, "ARRAY_LENGTH(string_list) = 3"),
+            Arguments.of("size(string_list) == 3", "Spark", SPARK, "COALESCE(size(string_list), 0) = 3")
         );
     }
 

@@ -435,6 +435,35 @@ class DialectSemanticsIntegrationTest {
         }
     }
 
+    /**
+     * The split of a NULL string is NULL, and so is its length, as CEL fails on null.split()
+     * (conformance SPEC.md, "Splitting a string"). Up to 0.13.0 a COALESCE(..., 0) made it 0, so
+     * that a length compared with 0 selected the rows whose pattern is NULL. The suite's fixtures
+     * hold no NULL name, so its cases do not tell the two apart; pattern is NULL in most rows.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "duckdb"})
+    void lengthOfTheSplitOfANullStringIsNull(String engine) throws Exception {
+        Set<Long> withPattern = extIds(engine, "size(pattern) >= 0");
+        assertThat(withPattern).isNotEmpty().isNotEqualTo(extIds(engine, "true"));
+        for (String cel : new String[] {
+                "pattern.split(\" \").size() == 0",
+                "size(pattern.split(\" \")) == 0",
+                "pattern.split(\" \", 2).size() == 0",
+                "pattern.split(\" \").size() < 1"}) {
+            assertThat(extIds(engine, cel)).as("'%s' on %s", cel, engine).isEmpty();
+            assertThat(extIdsParameterized(engine, cel)).as("'%s' on %s, parameterized", cel, engine).isEmpty();
+        }
+        for (String cel : new String[] {
+                "pattern.split(\" \").size() >= 1",
+                "!(pattern.split(\" \").size() == 0)",
+                "pattern.split(\" \", 2).size() >= 1"}) {
+            assertThat(extIds(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(withPattern);
+            assertThat(extIdsParameterized(engine, cel)).as("'%s' on %s, parameterized", cel, engine)
+                .isEqualTo(withPattern);
+        }
+    }
+
     // ===== SUBSTRING start and length =====
 
     private static Set<Long> extIdsParameterized(String engine, String cel) throws Exception {

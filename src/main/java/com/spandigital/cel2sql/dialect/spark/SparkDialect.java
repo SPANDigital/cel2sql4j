@@ -180,6 +180,14 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("), 0)");
     }
 
+    /** {@code size(x)}, without the {@code COALESCE} of a stored array's length: the split of a NULL string is NULL. */
+    @Override
+    public void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
+        w.append("size(");
+        writeSplit.write();
+        w.append(')');
+    }
+
     @Override
     public void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException {
         writeArray.write();

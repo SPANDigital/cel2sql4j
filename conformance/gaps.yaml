@@ -16,7 +16,7 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.14.0 on every
-# dialect. The last text-only differences (MOD, BigQuery size(), PostgreSQL
-# list indexing) were closed in the parity round for v0.14.0.
+# There are no entries: cel2sql4j passes every case of suite v0.14.1 on every
+# dialect. The last text-only differences (the COALESCE around size() of a
+# split(), expected up to v0.14.0) were closed in the sync to v0.14.1.
 []

@@ -188,14 +188,6 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
-    /** {@code COALESCE(ARRAY_LENGTH(SPLIT(...)), 0)}: {@code SPLIT} of a NULL string is NULL. */
-    @Override
-    public void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
-        w.append("COALESCE(ARRAY_LENGTH(");
-        writeSplit.write();
-        w.append("), 0)");
-    }
-
     @Override
     public void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException {
         writeArray.write();
