@@ -1528,9 +1528,33 @@ class Converter {
                 throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
                         "list index overflow: " + idx + " cannot be converted to a 1-based index");
             }
-            dialect.writeListIndexConst(str, () -> visit(operand), idx);
+            dialect.writeListIndexConst(str, () -> visitListIndexOperand(operand), idx);
         } else {
-            dialect.writeListIndex(str, () -> visit(operand), () -> visit(index));
+            dialect.writeListIndex(str, () -> visitListIndexOperand(operand), () -> visit(index));
+        }
+    }
+
+    /**
+     * Writes the list being indexed, in parentheses if it is an operator expression, or, where
+     * {@link Dialect#parenthesizesListIndexOperand()}, anything but a variable or a field.
+     */
+    private void visitListIndexOperand(CelExpr operand) throws ConversionException {
+        boolean operator = operand.getKind() == Kind.CALL && !INDEX.equals(operand.call().function())
+                && isBinaryOrTernaryOperator(operand.call().function());
+        boolean parens = operator || (dialect.parenthesizesListIndexOperand()
+                && operand.getKind() != Kind.IDENT && operand.getKind() != Kind.SELECT);
+        if (!parens) {
+            visit(operand);
+            return;
+        }
+        CelExpr outer = wholeExpr;
+        wholeExpr = operand;
+        try {
+            str.append('(');
+            visit(operand);
+            str.append(')');
+        } finally {
+            wholeExpr = outer;
         }
     }
 

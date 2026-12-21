@@ -24,11 +24,3 @@
 # 2.0.0), checked by running it on each. Every entry is text only: the real
 # defects that suites v0.4.0 to v0.7.0 and v0.11.0 to v0.14.0 exposed are
 # fixed, and their entries removed.
-
-# ----- arrays -----
-
-- id: arrays/list_var_index
-  dialects: [postgresql]
-  reason: >-
-    Text only. The indexed column is wrapped in parentheses: (string_list)[1] = 'a'. The suite
-    expects string_list[1] = 'a'. The rows check selects the expected rows on PostgreSQL 16 and 17.

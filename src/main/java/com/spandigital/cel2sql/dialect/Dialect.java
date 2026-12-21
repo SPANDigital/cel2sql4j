@@ -483,6 +483,17 @@ public interface Dialect {
     /** Writes a constant list index (converts 0-indexed to dialect-appropriate). */
     void writeListIndexConst(StringBuilder w, SqlWriter writeArray, long index) throws ConversionException;
 
+    /**
+     * Whether a list that is indexed is written in parentheses unless it is a variable or a
+     * field. The converter always parenthesizes an operator expression ({@code (a + b)[1]});
+     * a dialect that returns true also parenthesizes anything else, such as a list literal or a
+     * function call: PostgreSQL rejects {@code ARRAY[1, 2, 3][1]} and accepts
+     * {@code (ARRAY[1, 2, 3])[1]}, while {@code string_list[1]} needs none. Default false.
+     */
+    default boolean parenthesizesListIndexOperand() {
+        return false;
+    }
+
     /** Writes an empty typed array literal. */
     void writeEmptyTypedArray(StringBuilder w, String typeName);
 
