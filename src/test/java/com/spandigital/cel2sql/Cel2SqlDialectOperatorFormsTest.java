@@ -156,7 +156,7 @@ class Cel2SqlDialectOperatorFormsTest {
     static Stream<Arguments> splitLength() {
         return Stream.of(
             Arguments.of("name.split(\" \").size() == 3", "PostgreSQL", PG,
-                "CARDINALITY(STRING_TO_ARRAY(name, ' ')) = 3"),
+                "CARDINALITY(regexp_split_to_array(name, '***=' || ' ')) = 3"),
             Arguments.of("name.split(\" \").size() == 3", "DuckDB", DUCKDB,
                 "array_length(STRING_SPLIT(name, ' ')) = 3"),
             Arguments.of("name.split(\" \").size() == 3", "BigQuery", BQ,
@@ -164,17 +164,17 @@ class Cel2SqlDialectOperatorFormsTest {
             Arguments.of("name.split(\" \").size() == 3", "Spark", SPARK,
                 "size(split(name, ' ')) = 3"),
             Arguments.of("size(name.split(\" \")) == 3", "PostgreSQL", PG,
-                "CARDINALITY(STRING_TO_ARRAY(name, ' ')) = 3"),
+                "CARDINALITY(regexp_split_to_array(name, '***=' || ' ')) = 3"),
             Arguments.of("name.split(\" \", 2).size() == 2", "PostgreSQL", PG,
-                "CARDINALITY(CASE WHEN CARDINALITY(STRING_TO_ARRAY(name, ' ')) > 2 THEN (STRING_TO_ARRAY(name, ' '))[1:1]"
-                    + " || ARRAY_TO_STRING((STRING_TO_ARRAY(name, ' '))[2:], ' ') ELSE STRING_TO_ARRAY(name, ' ') END) = 2"),
+                "CARDINALITY(CASE WHEN CARDINALITY(regexp_split_to_array(name, '***=' || ' ')) > 2 THEN (regexp_split_to_array(name, '***=' || ' '))[1:1]"
+                    + " || ARRAY_TO_STRING((regexp_split_to_array(name, '***=' || ' '))[2:], ' ') ELSE regexp_split_to_array(name, '***=' || ' ') END) = 2"),
             Arguments.of("name.split(\" \", 2).size() == 2", "Spark", SPARK,
                 "size(split(name, ' ', 2)) = 2"),
             Arguments.of("size(string_list) == 3", "PostgreSQL", PG,
-                "COALESCE(ARRAY_LENGTH(string_list, 1), 0) = 3"),
-            Arguments.of("size(string_list) == 3", "DuckDB", DUCKDB, "COALESCE(array_length(string_list), 0) = 3"),
+                "CARDINALITY(string_list) = 3"),
+            Arguments.of("size(string_list) == 3", "DuckDB", DUCKDB, "array_length(string_list) = 3"),
             Arguments.of("size(string_list) == 3", "BigQuery", BQ, "ARRAY_LENGTH(string_list) = 3"),
-            Arguments.of("size(string_list) == 3", "Spark", SPARK, "COALESCE(size(string_list), 0) = 3")
+            Arguments.of("size(string_list) == 3", "Spark", SPARK, "size(string_list) = 3")
         );
     }
 

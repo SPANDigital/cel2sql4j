@@ -171,15 +171,15 @@ class Cel2SqlJsonColumnTest {
         return Stream.of(
             Arguments.of(json, PG, "EXISTS (SELECT 1 FROM json_array_elements_text(product.labels) AS l WHERE l = 'a')"),
             Arguments.of(filter, PG,
-                "COALESCE(ARRAY_LENGTH(ARRAY(SELECT t FROM jsonb_array_elements_text(product.tags) AS t WHERE t != 'x'), 1), 0) > 0"),
+                "COALESCE(ARRAY_LENGTH(ARRAY(SELECT t FROM jsonb_array_elements_text(product.tags) AS t WHERE t IS DISTINCT FROM 'x'), 1), 0) > 0"),
             Arguments.of(filter, DUCKDB,
-                "COALESCE(array_length(ARRAY(SELECT t FROM UNNEST(CAST(product.tags AS VARCHAR[])) AS _t(t) WHERE t != 'x')), 0) > 0"),
+                "COALESCE(array_length(ARRAY(SELECT t FROM UNNEST(CAST(product.tags AS VARCHAR[])) AS _t(t) WHERE t IS DISTINCT FROM 'x')), 0) > 0"),
             Arguments.of(filter, MYSQL,
-                "COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(t.value) FROM JSON_TABLE(product.tags, '$[*]' COLUMNS(value TEXT PATH '$')) AS t WHERE t.value != 'x')), 0) > 0"),
+                "COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(t.value) FROM JSON_TABLE(product.tags, '$[*]' COLUMNS(value TEXT PATH '$')) AS t WHERE NOT (t.value <=> 'x'))), 0) > 0"),
             Arguments.of(filter, BQ,
-                "ARRAY_LENGTH(ARRAY(SELECT t FROM UNNEST(JSON_VALUE_ARRAY(product.tags)) AS t WHERE t != 'x')) > 0"),
+                "ARRAY_LENGTH(ARRAY(SELECT t FROM UNNEST(JSON_VALUE_ARRAY(product.tags)) AS t WHERE t IS DISTINCT FROM 'x')) > 0"),
             Arguments.of(filter, SPARK,
-                "COALESCE(size((SELECT collect_list(t) FROM EXPLODE(from_json(product.tags, 'ARRAY<STRING>')) AS t WHERE t != 'x')), 0) > 0"));
+                "COALESCE(size((SELECT collect_list(t) FROM EXPLODE(from_json(product.tags, 'ARRAY<STRING>')) AS t WHERE NOT (t <=> 'x'))), 0) > 0"));
     }
 
     @ParameterizedTest(name = "{0} [{1}]")
@@ -286,8 +286,10 @@ class Cel2SqlJsonColumnTest {
     static Stream<Arguments> duckDbComprehensionWhere() {
         String src = "UNNEST(CAST(product.items AS JSON[])) AS _t(i)";
         return Stream.of(
-            Arguments.of("product.items.exists_one(i, i.color == \"red\")",
-                "(SELECT COUNT(*) FROM " + src + " WHERE i->>'color' = 'red') = 1"),
+            // exists_one() over a list of objects selects its predicate, written twice; no WHERE.
+            Arguments.of("product.items.exists_one(i, i.color > \"red\")",
+                "(SELECT CASE WHEN COUNT(*) = COUNT((i->>'color') > 'red') THEN COUNT(CASE WHEN (i->>'color') > 'red' "
+                    + "THEN 1 END) = 1 END FROM " + src + ")"),
             Arguments.of("product.items.all(i, i.color > \"red\")",
                 "FALSE NOT IN (SELECT (i->>'color') > 'red' FROM " + src + ")"),
             Arguments.of("product.metadata.labels.all(l, l > \"a\")",
@@ -333,15 +335,15 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(existsIsTrue, MYSQL,
                 "(TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM " + myItems + ")) = TRUE IS TRUE"),
             // Under a NOT that is not at the top, TRUE IN is compared with TRUE on MySQL.
-            Arguments.of(underNotOr, MYSQL, "NOT (product.name = 'Blank' OR (TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
+            Arguments.of(underNotOr, MYSQL, "NOT (product.name <=> 'Blank' OR (TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
                 + myItems + ")) = TRUE)"),
             // Under two NOTs too: NOT NOT (TRUE IN (...)) selects nothing on MySQL 8.0 and 8.4.
             Arguments.of(notNot, MYSQL, "NOT NOT ((TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
                 + myItems + ")) = TRUE)"),
             Arguments.of(notNot, PG, "NOT NOT (TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM " + pgItems + "))"),
-            Arguments.of(underNotAnd, MYSQL, "NOT (product.name != 'Blank' AND (TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
+            Arguments.of(underNotAnd, MYSQL, "NOT (NOT (product.name <=> 'Blank') AND (TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
                 + myItems + ")) = TRUE)"),
-            Arguments.of(underNotAnd, PG, "NOT (product.name != 'Blank' AND TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM "
+            Arguments.of(underNotAnd, PG, "NOT (product.name IS DISTINCT FROM 'Blank' AND TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM "
                 + pgItems + "))"),
             // all() over a list of objects read from a JSON key: guarded, and plain inside the guard.
             Arguments.of(allOfKeyList, PG, "NOT (CASE WHEN product.metadata->'variants' IS NOT NULL THEN FALSE NOT IN "

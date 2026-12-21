@@ -409,9 +409,20 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         writeSubstringIntArg(w, writeExpr);
     }
 
+    /**
+     * {@code regexp_split_to_array(s, '***=' || d)} (cel2sql-conformance SPEC.md, "Splitting a
+     * string"): the director {@code ***=} makes the rest of the pattern a literal string, and the
+     * split then agrees with CEL where {@code STRING_TO_ARRAY} does not ({@code ""} splits to
+     * {@code {""}}, an empty delimiter into characters). The delimiter is concatenated, not
+     * folded into the pattern, so that it is written and bound as it is elsewhere.
+     */
     @Override
     public void writeSplit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim) throws ConversionException {
-        SqlEmitters.writeBinaryCall(w, "STRING_TO_ARRAY", writeStr, writeDelim);
+        w.append("regexp_split_to_array(");
+        writeStr.write();
+        w.append(", '***=' || ");
+        writeDelim.write();
+        w.append(')');
     }
 
     /**
@@ -514,6 +525,12 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
     }
 
     // --- Capabilities ---
+
+    /** {@code x = ANY(...)} is NULL for a list that holds a NULL and not {@code x} (SPEC.md, "NULL columns"). */
+    @Override
+    public boolean jsonArrayMembershipNeedsCoalesce() {
+        return true;
+    }
 
     @Override
     public boolean supportsNativeArrays() {

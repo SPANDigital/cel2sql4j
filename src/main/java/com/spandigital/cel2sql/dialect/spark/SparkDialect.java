@@ -258,9 +258,33 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("'))");
     }
 
-    /** {@code array_contains} is NULL when the array or the value is NULL. */
+    /** {@code NOT (x <=> v)}: {@code <=>} is the null-safe equality (SPEC.md, "NULL columns"). */
     @Override
-    public boolean jsonArrayMembershipIsNullSafe() {
+    public void writeNullSafeNotEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        w.append("NOT (");
+        writeLHS.write();
+        w.append(" <=> ");
+        writeRHS.write();
+        w.append(')');
+    }
+
+    /** {@code x <=> v}. */
+    @Override
+    public void writeNullSafeEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        writeLHS.write();
+        w.append(" <=> ");
+        writeRHS.write();
+    }
+
+    /**
+     * {@code array_contains} is NULL when the array or the value is NULL, and also for an array
+     * that holds a NULL and not the value, where CEL gives false: below the top it is guarded and
+     * written {@code COALESCE(array_contains(...), FALSE)} (SPEC.md, "NULL columns").
+     */
+    @Override
+    public boolean jsonArrayMembershipNeedsCoalesce() {
         return true;
     }
 

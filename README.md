@@ -170,11 +170,17 @@ what the SQL plugin's current engine runs (the rules of the conformance suite's 
 "OpenSearch", checked on OpenSearch 3.5.0):
 
 - A boolean field used as a condition is `active = true`; `x == true` is `x = true`, `x != true`
-  is `NOT x = true` and `!active` is `active = false` (no `IS TRUE`/`IS FALSE`).
+  is `NOT x = true` and `!active` is `active = false` (no `IS TRUE`/`IS FALSE`). Any other
+  condition compared with a boolean is `(e) = false`, `(e) != true`.
+- `x != v` of a column is `NOT x = v`, which selects a document with no `x`, as CEL's
+  `null != v` is true; in the condition of a conditional, which runs as a script, `x == v` is
+  `x IS NOT NULL AND x = v`. An integer literal branch next to a branch that is not one is
+  `CAST(n AS LONG)` (the branches of a `CASE` must have one type).
 - `NOT` is a `must_not` query that also selects documents whose field is missing, so `!` is pushed
   down to the leaves: `!(a && b)` is `NOT a OR NOT b`, a comparison takes the inverse operator
-  (`page.title != 'test'`), `!(x in [a, b])` is `x != a AND x != b`. Any other operand of `!`
-  is unsupported.
+  (`page.title != 'test'`), `!(x in [a, b])` is `x != a AND x != b`; for a column `x = v` and
+  `NOT x = v` are each other's negation, and `!(x in [a, b])` is `NOT x = a AND NOT x = b`. Any
+  other operand of `!` is unsupported.
 - The plugin drops a boolean literal used as a condition (`WHERE false` selects every row), so a
   constant condition is `1 = 1` or `1 = 0`: `age > 40 && false` is `age > 40 AND 1 = 0`, and
   `!true` is `1 = 0`.
@@ -191,7 +197,7 @@ what the SQL plugin's current engine runs (the rules of the conformance suite's 
 Bytes literals, `split()`/`join()`, list indexing, `size()` of a list or a string (`LENGTH`
 counts bytes), `lastIndexOf()`, list `+`, `format()`, `all()`, `exists_one()`, `map()`,
 `filter()`, any other `exists()`, `has()` on a JSON or map key (a JSON null is not indexed),
-`!` of `exists()` over a list read from a JSON key, `exists()` over a list held in a field used
+`!` of `exists()` over a list read from a JSON key or a list column, `exists()` over a list held in a field used
 as a value (the condition of a conditional, an operand of a comparison), `==` or `in` of a `dyn` JSON value away from
 the top of the condition and its `!=` anywhere (see "Missing keys and JSON null" below),
 membership in anything but a literal list, and timestamp accessors with a time zone throw
@@ -310,6 +316,31 @@ and JSON null"):
 | `product.metadata.brand != "Acme"` | `CASE WHEN jsonb_typeof(product.metadata->'brand') = 'null' THEN TRUE ELSE product.metadata->>'brand' != 'Acme' END` |
 | `(page.title == "home" ? 1 : 0) == 0` | `(CASE page->>'title' = 'home' WHEN TRUE THEN 1 WHEN FALSE THEN 0 END) = 0` |
 | `size(product.metadata.labels) == 0` | `jsonb_array_length(product.metadata->'labels') = 0` |
+| `!product.metadata.labels.exists_one(l, l == "new")` | `NOT (CASE WHEN product.metadata->'labels' IS NOT NULL THEN (SELECT COUNT(*) FROM ... WHERE l = 'new') = 1 END)` |
+| `product.items.exists_one(i, i.qty > 5)` | `(SELECT CASE WHEN COUNT(*) = COUNT((i->>'qty')::numeric > 5) THEN COUNT(CASE WHEN (i->>'qty')::numeric > 5 THEN 1 END) = 1 END FROM jsonb_array_elements(product.items) AS i)`, wherever it is: NULL unless the predicate is known on every element |
+| `!("old" in product.metadata.labels)` | `NOT (CASE WHEN ... IS NOT NULL THEN COALESCE('old' = ANY(...), FALSE) END)`: `= ANY` is NULL for a list holding a JSON null (also BigQuery, and Spark's `array_contains`, now guarded) |
+
+**NULL columns and NULL list columns.** A NULL column is CEL's `null`: `null != "a"` is true,
+`null == "a"` false and `null in ["a"]` false, where SQL's operators give NULL. So where an
+operand is a column (a variable, or a field of a row-typed variable such as `product.name`) or an
+element of a list of scalars, and the other a literal or another such value, `!=` is null-safe
+wherever it is, and `==` and `in` a literal list below the top (the conformance suite's SPEC.md,
+"NULL columns"). A list column that is NULL makes CEL fail, and its forms must be NULL there
+("NULL list columns"). A condition that is not a column compared with `true` or `false` is NULL
+only where CEL fails, and so is the comparison ("Comparisons with true and false"):
+
+| CEL | PostgreSQL output | Other dialects |
+|---|---|---|
+| `age != 20` | `age IS DISTINCT FROM 20` | MySQL, Spark `NOT (age <=> 20)`; SQLite `age IS NOT 20`; OpenSearch `NOT age = 20` |
+| `!(name == "a")` | `NOT (name IS NOT DISTINCT FROM 'a')` | MySQL, Spark `name <=> 'a'`; SQLite `name IS 'a'`; at the top `name = 'a'` everywhere |
+| `!(name in ["a", "b"])` | `NOT (CASE WHEN name IS NULL THEN FALSE ELSE name = ANY(ARRAY['a', 'b']) END)` | MySQL's `JSON_OVERLAPS(JSON_ARRAY(name), ...)` is false for NULL already |
+| `size(string_list) == 0` | `CARDINALITY(string_list) = 0` | no `COALESCE`: `JSON_LENGTH`, `json_array_length`, `array_length`, `ARRAY_LENGTH`, `size` |
+| `string_list.all(x, x != "bad")` | `CASE WHEN string_list IS NOT NULL THEN NOT EXISTS (SELECT 1 FROM UNNEST(string_list) AS x WHERE NOT (x IS DISTINCT FROM 'bad')) END` | `exists()` and `exists_one()` are guarded away from the top; BigQuery, which stores no NULL array, never |
+| `!("a" in string_list)` | `NOT ('a' = ANY(string_list))` | SQLite and DuckDB, whose forms are false for a NULL list, guard it: `NOT (CASE WHEN string_list IS NOT NULL THEN 'a' = ANY(string_list) END)` |
+| `(page.title == "home") != true` | `(page->>'title' = 'home') != TRUE` | `== true/false` too below the top; a boolean column keeps `IS [NOT] TRUE/FALSE` |
+
+Up to 0.15.0 these were the plain operators, `COALESCE(ARRAY_LENGTH(x, 1), 0)` and `IS [NOT]
+TRUE`, which select rows CEL does not where a column or a list is NULL.
 
 A conditional `c ? a : b` is `CASE c WHEN TRUE THEN a WHEN FALSE THEN b END` on every dialect, so
 it is NULL where `c` is, as CEL fails there; `CASE WHEN c THEN a ELSE b END` would take the
@@ -410,9 +441,10 @@ something else there:
 | `tags + string_list` (lists) | MySQL | `JSON_MERGE_PRESERVE(tags, string_list)` | Lists are JSON arrays there, and `\|\|` is logical OR |
 | `name.matches("(?i)^alice$")` | MySQL, BigQuery | `REGEXP_LIKE(name, '^alice$', 'i')`, `REGEXP_CONTAINS(name, '(?i)^alice$')` | MySQL's `REGEXP` follows the column's collation, which may compare case-sensitively; `REGEXP_CONTAINS` has no match option and reads the flag in the pattern |
 | `name.matches(pattern)` (not a literal) | all with regex | `name ~ pattern`, `name REGEXP pattern`, `regexp_matches(name, pattern)`, `REGEXP_CONTAINS(name, pattern)`, `name RLIKE pattern` | The pattern is passed unchanged, with the operator each dialect uses for a literal pattern; it cannot be checked or translated |
-| `name.split(" ").size()` | PostgreSQL, DuckDB, BigQuery, Spark | `CARDINALITY(STRING_TO_ARRAY(name, ' '))`, `array_length(STRING_SPLIT(name, ' '))`, `ARRAY_LENGTH(SPLIT(name, ' '))`, `size(split(name, ' '))` | The split of a NULL string is NULL, and so is its length, as CEL fails on `null.split()`; unlike the length of a stored array, it takes no `COALESCE(..., 0)` (with a limit too). PostgreSQL's `ARRAY_LENGTH(a, 1)` is NULL for an empty array, `CARDINALITY` 0. Up to 0.13.0 the length was wrapped in `COALESCE(..., 0)`, so `name.split(" ").size() == 0` selected a row whose name is NULL |
+| `name.split(" ")` | PostgreSQL | `regexp_split_to_array(name, '***=' \|\| ' ')` | The director `***=` makes the delimiter a literal string. `STRING_TO_ARRAY` gives `{}` for an empty string and `{s}` for an empty delimiter, where CEL gives `[""]` and the characters; the delimiter is concatenated, so it is written and bound as elsewhere. Up to 0.15.0 the split was `STRING_TO_ARRAY` |
+| `name.split(" ").size()` | PostgreSQL, DuckDB, BigQuery, Spark | `CARDINALITY(regexp_split_to_array(name, '***=' \|\| ' '))`, `array_length(STRING_SPLIT(name, ' '))`, `ARRAY_LENGTH(SPLIT(name, ' '))`, `size(split(name, ' '))` | The split of a NULL string is NULL, and so is its length, as CEL fails on `null.split()`; unlike the length of a stored array, it takes no `COALESCE(..., 0)` (with a limit too). PostgreSQL's `ARRAY_LENGTH(a, 1)` is NULL for an empty array, `CARDINALITY` 0. Up to 0.13.0 the length was wrapped in `COALESCE(..., 0)`, so `name.split(" ").size() == 0` selected a row whose name is NULL |
 | `name.split(" ")` | MySQL, SQLite | `ConversionException` | Neither has a function that splits a string into an array |
-| `name.split(" ", n)` | PostgreSQL, DuckDB, BigQuery, Spark | `n` < 0: the split without a limit; 0: `CASE WHEN name IS NOT NULL THEN ARRAY[]::text[] END`; 1: `CASE WHEN name IS NOT NULL THEN ARRAY[name] END`; 2 or more: `CASE WHEN CARDINALITY(STRING_TO_ARRAY(name, ' ')) > n THEN (STRING_TO_ARRAY(name, ' '))[1:n-1] \|\| ARRAY_TO_STRING((STRING_TO_ARRAY(name, ' '))[n:], ' ') ELSE STRING_TO_ARRAY(name, ' ') END` (DuckDB and BigQuery alike; Spark `split(name, ' ', n)`) | As CEL, the last piece holds the rest of the string and a negative limit is no limit. The limit must be an integer literal (anything else is refused) and is never bound; the delimiter is bound each time it is written. Indexed, the `CASE` is in parentheses. Up to 0.14.0 the first `n` pieces were taken, `[1:n]` |
+| `name.split(" ", n)` | PostgreSQL, DuckDB, BigQuery, Spark | `n` < 0: the split without a limit; 0: `CASE WHEN name IS NOT NULL THEN ARRAY[]::text[] END`; 1: `CASE WHEN name IS NOT NULL THEN ARRAY[name] END`; 2 or more: `CASE WHEN CARDINALITY(A) > n THEN (A)[1:n-1] \|\| ARRAY_TO_STRING((A)[n:], ' ') ELSE A END`, `A` the split (DuckDB and BigQuery alike; Spark `split(name, ' ', n)`) | As CEL, the last piece holds the rest of the string and a negative limit is no limit. The limit must be an integer literal (anything else is refused) and is never bound; the delimiter is bound each time it is written. Indexed, the `CASE` is in parentheses. Up to 0.14.0 the first `n` pieces were taken, `[1:n]` |
 | `tags + string_list` (lists) | SQLite | `ConversionException` | A list is JSON text there and SQLite has no function that joins two JSON arrays; `\|\|` would join the text, `[1][2,3]` |
 | `name.reverse()`, `name.lastIndexOf(s)` | SQLite | `ConversionException` | SQLite has no `REVERSE` |
 | `name.lastIndexOf("o", 3)` | all but SQLite | `CASE WHEN LENGTH(name) > 3 AND POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 3 + LENGTH('o')))) > 0 THEN LENGTH(SUBSTRING(…)) - POSITION(…) - LENGTH('o') + 1 ELSE -1 END` | The last match that starts at or before the offset, so the prefix searched runs on past it by the length of the substring; an offset at or past the end gives -1, as in CEL |
@@ -477,6 +509,7 @@ Cel2Sql.convert(compiler.compile("birthday + interval(1, MONTH) > date(\"2000-01
 | `interval(-2, DAY)` | `INTERVAL '-2 DAY'` | `INTERVAL -2 DAY`; DuckDB `INTERVAL (-2) DAY`; SQLite `(-2)\|\|' days'` |
 | `interval(age - 19, DAY)`, or any bound quantity | `(age - 19) * INTERVAL '1 DAY'` | MySQL, BigQuery, OpenSearch `INTERVAL age - 19 DAY`; DuckDB `INTERVAL (age - 19) DAY`; Spark `(age - 19) * INTERVAL 1 DAY`; SQLite `(age - 19)\|\|' days'` |
 | `birthday + interval(1, MONTH)`, `-` | `birthday + INTERVAL '1 MONTH'` | SQLite `date(birthday, '+'\|\|1\|\|' months')` (`time()`, `datetime()` for those types), a subtraction negating the quantity: `'-'\|\|1\|\|' months'`, `-(age - 19)\|\|' days'`; OpenSearch `DATE_ADD(...)`, `DATE_SUB(...)` |
+| `fixed_time + interval(1, HOUR)`, `-` | `fixed_time + INTERVAL '1 HOUR'` | BigQuery `TIME_ADD(fixed_time, INTERVAL 1 HOUR)`, `TIME_SUB(...)` (its interval operators take no `TIME`); OpenSearch `CAST(DATE_ADD(fixed_time, INTERVAL 1 HOUR) AS TIME)` (`DATE_ADD` of a `TIME` is a `TIMESTAMP`); SQLite `time(fixed_time, '+'\|\|1\|\|' hours')`. Spark needs 4.1 or later for a `TIME` |
 | `birthday > date("2000-01-01")` (also `<`, `<=`, `>=`, `==`, `!=` between values of one type) | `birthday > DATE('2000-01-01')` | the same |
 | `time("12:00:00")` | `CAST('12:00:00' AS TIME)` | SQLite `TIME('12:00:00')` |
 | `datetime("2024-01-15 09:30:00")` | `CAST(... AS TIMESTAMP)` | MySQL, BigQuery `CAST(... AS DATETIME)`; Spark `AS TIMESTAMP_NTZ`; SQLite `DATETIME(...)` |

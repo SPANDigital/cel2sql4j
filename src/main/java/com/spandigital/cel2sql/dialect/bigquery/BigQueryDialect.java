@@ -288,6 +288,26 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(' ').append(unit);
     }
 
+    /**
+     * A time and an interval are {@code TIME_ADD(x, INTERVAL n UNIT)} and {@code TIME_SUB(...)}:
+     * BigQuery's interval operators take a {@code DATE}, a {@code DATETIME} or a
+     * {@code TIMESTAMP}, not a {@code TIME} (cel2sql-conformance SPEC.md, "Intervals", Times).
+     * A date or datetime keeps the infix operator.
+     */
+    @Override
+    public void writeDateIntervalArithmetic(StringBuilder w, String op, String sqlType, SqlWriter writeValue,
+                                            SqlWriter writeInterval) throws ConversionException {
+        if (!"TIME".equals(sqlType)) {
+            Dialect.super.writeDateIntervalArithmetic(w, op, sqlType, writeValue, writeInterval);
+            return;
+        }
+        w.append("+".equals(op) ? "TIME_ADD(" : "TIME_SUB(");
+        writeValue.write();
+        w.append(", ");
+        writeInterval.write();
+        w.append(')');
+    }
+
     /** Every form is one term; {@code (EXTRACT(DAYOFWEEK FROM x) - 1)} is in parentheses already. */
     @Override
     public boolean isCompoundExtract(String part) {
@@ -440,6 +460,18 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     }
 
     // --- Capabilities ---
+
+    /** {@code x IN UNNEST(...)} is NULL for a list that holds a NULL and not {@code x} (SPEC.md, "NULL columns"). */
+    @Override
+    public boolean jsonArrayMembershipNeedsCoalesce() {
+        return true;
+    }
+
+    /** A NULL written to an {@code ARRAY} column is read back as an empty array (SPEC.md, "NULL list columns"). */
+    @Override
+    public boolean listColumnsCanBeNull() {
+        return false;
+    }
 
     @Override
     public boolean supportsNativeArrays() {

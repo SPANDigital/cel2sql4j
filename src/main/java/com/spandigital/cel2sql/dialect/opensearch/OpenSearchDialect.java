@@ -106,12 +106,22 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
 
     /**
      * {@code DATE_ADD(x, INTERVAL n UNIT)} or {@code DATE_SUB(...)}: there is no {@code +} or
-     * {@code -} between a date or time and an interval, as for a timestamp and a duration.
+     * {@code -} between a date or time and an interval, as for a timestamp and a duration. For a
+     * time it is cast back, {@code CAST(DATE_ADD(x, ...) AS TIME)}: {@code DATE_ADD} of a
+     * {@code TIME} is a {@code TIMESTAMP} on the current day, which equals no {@code TIME}
+     * (cel2sql-conformance SPEC.md, "Intervals", Times).
      */
     @Override
     public void writeDateIntervalArithmetic(StringBuilder w, String op, String sqlType, SqlWriter writeValue,
                                             SqlWriter writeInterval) throws ConversionException {
+        boolean time = "TIME".equals(sqlType);
+        if (time) {
+            w.append("CAST(");
+        }
         writeTimestampArithmetic(w, op, writeValue, writeInterval);
+        if (time) {
+            w.append(" AS TIME)");
+        }
     }
 
     /** Throws: OpenSearch has no array values to concatenate. */
@@ -767,6 +777,66 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     // --- Capabilities ---
 
     /** Returns false: OpenSearch has multi-valued fields, not arrays. */
+    /** {@code (e) = true}, {@code (e) != false}: as on the other dialects, the literal in lower case. */
+    @Override
+    public void writeConditionBoolComparison(StringBuilder w, SqlWriter writeExpr, boolean value, boolean isNot)
+            throws ConversionException {
+        w.append('(');
+        writeExpr.write();
+        w.append(isNot ? ") != " : ") = ").append(value ? "true" : "false");
+    }
+
+    /**
+     * {@code NOT x = v}: a {@code must_not} query, which selects a document with no value, as
+     * CEL's {@code null != v} is true; {@code x != v} does not select one (SPEC.md, "NULL columns").
+     */
+    @Override
+    public void writeNullSafeNotEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        w.append("NOT ");
+        writeLHS.write();
+        w.append(" = ");
+        writeRHS.write();
+    }
+
+    /**
+     * {@code x IS NOT NULL AND x = v}, in the condition of a conditional only
+     * ({@link #nullSafeEqualsInConditionalOnly}): the {@code CASE} runs as a script, in which
+     * {@code x = v} is NULL for a missing field.
+     */
+    @Override
+    public void writeNullSafeEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        writeLHS.write();
+        w.append(" IS NOT NULL AND ");
+        writeLHS.write();
+        w.append(" = ");
+        writeRHS.write();
+    }
+
+    /** Under a pushed-down negation {@code x = v} and {@code NOT x = v} are each other's negation. */
+    @Override
+    public boolean nullSafeEqualsInConditionalOnly() {
+        return true;
+    }
+
+    /** {@code x IN (a, b)} is a terms query, and its negation {@code NOT x = a AND NOT x = b}. */
+    @Override
+    public boolean literalListMembershipIsNullSafe() {
+        return true;
+    }
+
+    /**
+     * {@code CAST(n AS LONG)}: "All result types of CASE clause must be the same, but found [LONG,
+     * INTEGER]"; an int column is a {@code LONG}, an integer literal an {@code INTEGER}.
+     */
+    @Override
+    public void writeConditionalIntLiteral(StringBuilder w, SqlWriter writeLiteral) throws ConversionException {
+        w.append("CAST(");
+        writeLiteral.write();
+        w.append(" AS LONG)");
+    }
+
     @Override
     public boolean supportsNativeArrays() {
         return false;

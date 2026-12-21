@@ -504,6 +504,12 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     // --- Capabilities ---
 
+    /** {@code x = ANY(NULL)} is false, not NULL (1.4.5, 1.5.6 and 2.0.0). */
+    @Override
+    public boolean listColumnMembershipNeedsGuard() {
+        return true;
+    }
+
     @Override
     public boolean supportsNativeArrays() {
         return true;

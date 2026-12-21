@@ -125,6 +125,56 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
     }
 
+    // ===== NULL columns and NULL list columns (suite v0.16.0), forms the suite does not assert =====
+
+    static Stream<Arguments> nullColumns() {
+        return Stream.of(
+            // Two columns: != is null-safe, as for a column and a literal.
+            c("name != suffix", "PostgreSQL", PG, "name IS DISTINCT FROM suffix"),
+            c("name != suffix", "MySQL", MYSQL, "NOT (name <=> suffix)"),
+            c("name != suffix", "SQLite", SQLITE, "name IS NOT suffix"),
+            c("!(name == suffix)", "PostgreSQL", PG, "NOT (name IS NOT DISTINCT FROM suffix)"),
+            // At the top == keeps its form.
+            c("name == suffix", "PostgreSQL", PG, "name = suffix"),
+            // Any other expression is NULL only where CEL fails, and keeps the plain operators.
+            c("size(name) != 3", "PostgreSQL", PG, "LENGTH(name) != 3"),
+            c("!(size(name) == 3)", "PostgreSQL", PG, "NOT (LENGTH(name) = 3)"),
+            // An element in a literal list below the top, under the NOT of all(): CEL's null in
+            // [...] is false. MySQL's JSON_OVERLAPS is false for NULL already; BigQuery guards no list.
+            c("tags.all(x, x in [\"a\", \"b\"])", "PostgreSQL", PG,
+                "CASE WHEN tags IS NOT NULL THEN NOT EXISTS (SELECT 1 FROM UNNEST(tags) AS x WHERE NOT "
+                    + "(CASE WHEN x IS NULL THEN FALSE ELSE x = ANY(ARRAY['a', 'b']) END)) END"),
+            c("tags.all(x, x in [\"a\", \"b\"])", "MySQL", MYSQL,
+                "CASE WHEN tags IS NOT NULL THEN (SELECT COUNT(*) FROM JSON_TABLE(tags, '$[*]' COLUMNS(value TEXT "
+                    + "PATH '$')) AS x WHERE NOT (JSON_OVERLAPS(JSON_ARRAY(x.value), JSON_ARRAY('a', 'b')))) = 0 END"),
+            c("tags.all(x, x in [\"a\", \"b\"])", "BigQuery", BQ,
+                "NOT EXISTS (SELECT 1 FROM UNNEST(tags) AS x WHERE NOT "
+                    + "(CASE WHEN x IS NULL THEN FALSE ELSE x IN UNNEST(['a', 'b']) END))"),
+            // Membership in a list column below the top: guarded where the form is false for NULL.
+            c("!(\"a\" in tags)", "PostgreSQL", PG, "NOT ('a' = ANY(tags))"),
+            c("!(\"a\" in tags)", "DuckDB", DUCKDB, "NOT (CASE WHEN tags IS NOT NULL THEN 'a' = ANY(tags) END)"),
+            c("!(\"a\" in tags)", "BigQuery", BQ, "NOT ('a' IN UNNEST(tags))"),
+            // exists_one() over a list column away from the top; never guarded on BigQuery.
+            c("(tags.exists_one(x, x == \"a\") ? 1 : 0) == 1", "SQLite", SQLITE,
+                "(CASE CASE WHEN tags IS NOT NULL THEN (SELECT COUNT(*) FROM json_each(tags) AS x "
+                    + "WHERE x.value = 'a') = 1 END WHEN TRUE THEN 1 WHEN FALSE THEN 0 END) = 1"),
+            c("(tags.exists_one(x, x == \"a\") ? 1 : 0) == 1", "BigQuery", BQ,
+                "(CASE (SELECT COUNT(*) FROM UNNEST(tags) AS x WHERE x = 'a') = 1 WHEN TRUE THEN 1 "
+                    + "WHEN FALSE THEN 0 END) = 1"),
+            c("size(tags) == 0", "BigQuery", BQ, "ARRAY_LENGTH(tags) = 0"),
+            // A condition compared with a boolean in the condition of a conditional, below the top.
+            c("((age > 3) == false ? 1 : 0) == 1", "PostgreSQL", PG,
+                "(CASE (age > 3) = FALSE WHEN TRUE THEN 1 WHEN FALSE THEN 0 END) = 1"),
+            c("((age > 3) == false ? 1 : 0) == 1", "MySQL", MYSQL,
+                "(CASE (age > 3) = FALSE WHEN TRUE THEN 1 WHEN FALSE THEN 0 END) = 1"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("nullColumns")
+    void nullColumns(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
     // ===== size(string) and size(bytes) =====
 
     static Stream<Arguments> stringLength() {
@@ -137,7 +187,7 @@ class Cel2SqlDialectSemanticsTest {
             c("data.size() == 4", "MySQL", MYSQL, "LENGTH(data) = 4"),
             c("size(b\"abc\") == 3", "MySQL", MYSQL, "LENGTH(X'616263') = 3"),
             // A list is not a string.
-            c("size(tags) == 1", "MySQL", MYSQL, "COALESCE(JSON_LENGTH(tags), 0) = 1"),
+            c("size(tags) == 1", "MySQL", MYSQL, "JSON_LENGTH(tags) = 1"),
             // The same length is used wherever a string's length is computed.
             c("name.endsWith(suffix)", "MySQL", MYSQL, "RIGHT(name, CHAR_LENGTH(suffix)) = suffix"),
             c("name.lastIndexOf(suffix) == 1", "MySQL", MYSQL,

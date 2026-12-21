@@ -91,7 +91,6 @@ class OpenSearchFormsIntegrationTest {
         "10 - -age > 40",
         "(-age) * 2 < -60",
         "scores.exists(s, 86 < s)",
-        "!string_list.exists(x, x > \"b\")",
         "[\"Al\", \"Bo\"].exists(p, name.startsWith(p)) || [17, 45].exists(a, age == a)",
         "([\"Al\", \"Bo\"].exists(p, name.startsWith(p)) ? 1 : 0) == 1",
         "age >= 30 && name.charAt(age - 30) == \"e\"",

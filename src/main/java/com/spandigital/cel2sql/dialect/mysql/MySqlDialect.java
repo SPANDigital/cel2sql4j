@@ -308,6 +308,40 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(") = 'NULL'");
     }
 
+    /** {@code NOT (x <=> v)}: {@code <=>} is the null-safe equality (SPEC.md, "NULL columns"). */
+    @Override
+    public void writeNullSafeNotEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        w.append("NOT (");
+        writeLHS.write();
+        w.append(" <=> ");
+        writeRHS.write();
+        w.append(')');
+    }
+
+    /** {@code x <=> v}. */
+    @Override
+    public void writeNullSafeEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        writeLHS.write();
+        w.append(" <=> ");
+        writeRHS.write();
+    }
+
+    /** {@code JSON_OVERLAPS(JSON_ARRAY(x), ...)} is false for a NULL {@code x}: {@code [null]} overlaps no list of values. */
+    @Override
+    public boolean literalListMembershipIsNullSafe() {
+        return true;
+    }
+
+    /** {@code JSON_LENGTH(x)}: a list column is JSON text, and the length of NULL is NULL. */
+    @Override
+    public void writeListColumnLength(StringBuilder w, SqlWriter writeList) throws ConversionException {
+        w.append("JSON_LENGTH(");
+        writeList.write();
+        w.append(')');
+    }
+
     /** {@code JSON_OVERLAPS} and {@code MEMBER OF} are NULL for a NULL list or value. */
     @Override
     public boolean jsonArrayMembershipIsNullSafe() {
