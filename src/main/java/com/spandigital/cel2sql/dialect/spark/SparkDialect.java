@@ -310,12 +310,26 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("INTERVAL ").append(value).append(' ').append(unit);
     }
 
+    /**
+     * A Spark interval literal takes a number, signed or not, and nothing else (Spark SQL
+     * reference, literals): an integer literal is {@code INTERVAL n UNIT}, and any other quantity,
+     * a parameter included, multiplies an interval of one unit, {@code (expr) * INTERVAL 1 UNIT},
+     * which ANSI intervals allow (Spark 3.2 and later).
+     */
     @Override
     public void writeInterval(StringBuilder w, SqlWriter writeValue, String unit) throws ConversionException {
-        w.append("INTERVAL ");
+        int start = w.length();
         writeValue.write();
-        w.append(' ').append(unit);
+        String quantity = w.substring(start);
+        w.setLength(start);
+        if (INTEGER_LITERAL.matcher(quantity).matches()) {
+            w.append("INTERVAL ").append(quantity).append(' ').append(unit);
+        } else {
+            w.append('(').append(quantity).append(") * INTERVAL 1 ").append(unit);
+        }
     }
+
+    private static final java.util.regex.Pattern INTEGER_LITERAL = java.util.regex.Pattern.compile("-?[0-9]+");
 
     /** Every form is one term; {@code (dayofweek(x) - 1)} is in parentheses already. */
     @Override

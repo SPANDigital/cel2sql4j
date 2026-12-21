@@ -15,6 +15,7 @@ import dev.cel.compiler.CelCompiler;
 import dev.cel.compiler.CelCompilerFactory;
 import dev.cel.extensions.CelExtensions;
 import dev.cel.parser.CelStandardMacro;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -165,11 +166,8 @@ class Cel2SqlDialectOperatorFormsTest {
             Arguments.of("size(name.split(\" \")) == 3", "PostgreSQL", PG,
                 "CARDINALITY(STRING_TO_ARRAY(name, ' ')) = 3"),
             Arguments.of("name.split(\" \", 2).size() == 2", "PostgreSQL", PG,
-                "CARDINALITY((STRING_TO_ARRAY(name, ' '))[1:2]) = 2"),
-            Arguments.of("name.split(\" \", 2).size() == 2", "DuckDB", DUCKDB,
-                "array_length(STRING_SPLIT(name, ' ')[1:2]) = 2"),
-            Arguments.of("name.split(\" \", 2).size() == 2", "BigQuery", BQ,
-                "ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST(SPLIT(name, ' ')) AS x WITH OFFSET WHERE OFFSET < 2)) = 2"),
+                "CARDINALITY(CASE WHEN CARDINALITY(STRING_TO_ARRAY(name, ' ')) > 2 THEN (STRING_TO_ARRAY(name, ' '))[1:1]"
+                    + " || ARRAY_TO_STRING((STRING_TO_ARRAY(name, ' '))[2:], ' ') ELSE STRING_TO_ARRAY(name, ' ') END) = 2"),
             Arguments.of("name.split(\" \", 2).size() == 2", "Spark", SPARK,
                 "size(split(name, ' ', 2)) = 2"),
             Arguments.of("size(string_list) == 3", "PostgreSQL", PG,
@@ -195,7 +193,10 @@ class Cel2SqlDialectOperatorFormsTest {
             Arguments.of("name.split(\" \").size() == 3", "MySQL", MYSQL),
             Arguments.of("\"a,b,c\".split(\",\").size() == 3", "MySQL", MYSQL),
             Arguments.of("name.split(\" \", 2).size() == 2", "MySQL", MYSQL),
-            Arguments.of("name.split(\" \").size() == 3", "SQLite", SQLITE)
+            Arguments.of("name.split(\" \").size() == 3", "SQLite", SQLITE),
+            // A limit of 0 or 1 does not split, but there is no list to give either.
+            Arguments.of("name.split(\" \", 0).size() == 0", "MySQL", MYSQL),
+            Arguments.of("name.split(\" \", 1).size() == 1", "SQLite", SQLITE)
         );
     }
 
@@ -205,5 +206,38 @@ class Cel2SqlDialectOperatorFormsTest {
         assertThatThrownBy(() -> convert(cel, dialect))
             .isInstanceOf(ConversionException.class)
             .hasMessage("Unsupported operation");
+    }
+
+    /**
+     * A split with a limit of 0 or 1 is a CASE expression, which an index puts in parentheses on
+     * every dialect, (CASE ... END)[1], not only where the list being indexed always is (suite
+     * SPEC.md, "Splitting a string"; strings/split_limit_rest asserts a limit of 2 only).
+     */
+    static Stream<Arguments> splitLimitIndexed() {
+        return Stream.of(
+            Arguments.of("name.split(\" \", 1)[0] == \"a\"", "PostgreSQL", PG,
+                "(CASE WHEN name IS NOT NULL THEN ARRAY[name] END)[1] = 'a'"),
+            Arguments.of("name.split(\" \", 1)[0] == \"a\"", "DuckDB", DUCKDB,
+                "(CASE WHEN name IS NOT NULL THEN [name] END)[1] = 'a'"),
+            Arguments.of("name.split(\" \", 1)[0] == \"a\"", "BigQuery", BQ,
+                "(CASE WHEN name IS NOT NULL THEN [name] END)[OFFSET(0)] = 'a'"),
+            Arguments.of("name.split(\" \", 1)[0] == \"a\"", "Spark", SPARK,
+                "(CASE WHEN name IS NOT NULL THEN array(name) END)[0] = 'a'"),
+            Arguments.of("name.split(\" \", 2)[1] == \"a\"", "Spark", SPARK,
+                "split(name, ' ', 2)[1] = 'a'")
+        );
+    }
+
+    @ParameterizedTest(name = "{1}: {0}")
+    @MethodSource("splitLimitIndexed")
+    void splitLimitIndexed(String cel, String dialectName, Dialect dialect, String sql) throws Exception {
+        assertThat(convert(cel, dialect)).isEqualTo(sql);
+    }
+
+    /** A limit that is not a literal cannot choose between the forms (strings/split_limit_expression). */
+    @Test
+    void splitLimitMustBeALiteral() {
+        assertThatThrownBy(() -> convert("name.split(\" \", 1 + 1).size() == 2", SPARK))
+            .isInstanceOf(ConversionException.class);
     }
 }

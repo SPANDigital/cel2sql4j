@@ -102,6 +102,15 @@ class SqlTypesTest {
             // A count that is not a literal.
             Arguments.of("birthday + interval(age, DAY) > birthday", PG, "birthday + (age) * INTERVAL '1 DAY' > birthday"),
             Arguments.of("birthday + interval(age, DAY) > birthday", DUCKDB, "birthday + INTERVAL (age) DAY > birthday"),
+            Arguments.of("birthday + interval(age, DAY) > birthday", SPARK, "birthday + (age) * INTERVAL 1 DAY > birthday"),
+            // SQLite: a quantity that is not an unsigned literal is in parentheses, and a
+            // subtraction negates it; a time takes time() (suite SPEC.md, "Intervals").
+            Arguments.of("fixed_time - interval(age, MINUTE) < fixed_time", SQLITE,
+                "time(fixed_time, -(age)||' minutes') < fixed_time"),
+            Arguments.of("fixed_time + interval(-30, MINUTE) < fixed_time", SQLITE,
+                "time(fixed_time, (-30)||' minutes') < fixed_time"),
+            Arguments.of("fixed_time - interval(30, MINUTE) < fixed_time", SQLITE,
+                "time(fixed_time, '-'||30||' minutes') < fixed_time"),
             // Accessors count as CEL's timestamp accessors do.
             Arguments.of("birthday.getFullYear() == 1994", SQLITE, "CAST(strftime('%Y', birthday) AS INTEGER) = 1994"),
             Arguments.of("scheduled_at.getMonth() == 0", PG, "EXTRACT(MONTH FROM scheduled_at) - 1 = 0"),
@@ -146,6 +155,19 @@ class SqlTypesTest {
             ConvertOptions.defaults().withDialect(PG));
         assertThat(r.sql()).isEqualTo("birthday + ($1) * INTERVAL '1 MONTH' > DATE($2)");
         assertThat(r.parameters()).containsExactly(1L, "2000-01-01");
+    }
+
+    /** The quantity is bound, so SQLite writes it in parentheses and Spark multiplies by it. */
+    @Test
+    void parameterizedQuantityIsNotALiteral() throws Exception {
+        String cel = "birthday - interval(1, MONTH) > date(\"2000-01-01\")";
+        ConvertResult sqlite = Cel2Sql.convertParameterized(COMPILER.compile(cel).getAst(),
+            ConvertOptions.defaults().withDialect(SQLITE));
+        assertThat(sqlite.sql()).isEqualTo("date(birthday, -(?)||' months') > DATE(?)");
+        ConvertResult spark = Cel2Sql.convertParameterized(COMPILER.compile(cel).getAst(),
+            ConvertOptions.defaults().withDialect(SPARK));
+        assertThat(spark.sql()).isEqualTo("birthday - (?) * INTERVAL 1 MONTH > DATE(?)");
+        assertThat(spark.parameters()).containsExactly(1L, "2000-01-01");
     }
 
     /** A date part is only the unit of interval(), never a column. */

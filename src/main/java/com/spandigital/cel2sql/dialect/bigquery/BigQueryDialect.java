@@ -340,13 +340,26 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         SqlEmitters.writeBinaryCall(w, "SPLIT", writeStr, writeDelim);
     }
 
+    /**
+     * {@code CASE WHEN ARRAY_LENGTH(A) > n THEN ARRAY_CONCAT(ARRAY_SLICE(A, 0, n-2),
+     * [ARRAY_TO_STRING(ARRAY_SLICE(A, n-1, -1), d)]) ELSE A END}: where the split has more than
+     * {@code n} pieces, the first {@code n - 1} and the rest joined back together with the
+     * delimiter. {@code ARRAY_SLICE} counts from 0 and takes -1 for the last element. Unlike
+     * {@code ARRAY(SELECT ...)}, the form is NULL for a NULL string.
+     */
     @Override
     public void writeSplitWithLimit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim, long limit) throws ConversionException {
-        w.append("ARRAY(SELECT x FROM UNNEST(SPLIT(");
-        writeStr.write();
-        w.append(", ");
+        w.append("CASE WHEN ARRAY_LENGTH(");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(") > ").append(limit).append(" THEN ARRAY_CONCAT(ARRAY_SLICE(");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(", 0, ").append(limit - 2).append("), [ARRAY_TO_STRING(ARRAY_SLICE(");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(", ").append(limit - 1).append(", -1), ");
         writeDelim.write();
-        w.append(")) AS x WITH OFFSET WHERE OFFSET < ").append(limit).append(')');
+        w.append(")]) ELSE ");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(" END");
     }
 
     @Override

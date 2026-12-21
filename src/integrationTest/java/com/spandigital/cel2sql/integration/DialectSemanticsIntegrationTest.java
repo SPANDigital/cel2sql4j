@@ -464,6 +464,19 @@ class DialectSemanticsIntegrationTest {
         }
     }
 
+    /**
+     * A split with a limit of 1 is CASE WHEN s IS NOT NULL THEN <list of s> END, which an index
+     * puts in parentheses (the suite indexes a limit of 2 only, strings/split_limit_rest).
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "duckdb"})
+    void indexOfASplitWithALimitOfOne(String engine) throws Exception {
+        Set<Long> named = extIds(engine, "size(name) >= 0");
+        assertThat(named).isNotEmpty();
+        assertThat(extIds(engine, "name.split(\" \", 1)[0] == name")).isEqualTo(named);
+        assertThat(extIdsParameterized(engine, "name.split(\" \", 1)[0] == name")).isEqualTo(named);
+    }
+
     // ===== SUBSTRING start and length =====
 
     private static Set<Long> extIdsParameterized(String engine, String cel) throws Exception {
@@ -815,6 +828,11 @@ class DialectSemanticsIntegrationTest {
             Arguments.of("birthday.getMonth() == 4 && birthday.getDayOfMonth() == 16", Set.of(1L), none),
             Arguments.of("fixed_time + interval(30, MINUTE) > time(\"12:15:00\")", Set.of(2L, 3L), none),
             Arguments.of("fixed_time.getMinutes() == 45 && fixed_time.getSeconds() == 10", Set.of(2L), none),
+            // A negative or computed quantity, subtracted, on a time and a datetime (SQLite
+            // time()/datetime() with -(q) as the modifier's quantity; suite SPEC.md, "Intervals").
+            Arguments.of("fixed_time - interval(-30, MINUTE) > time(\"12:15:00\")", Set.of(2L, 3L), none),
+            Arguments.of("scheduled_at - interval(age - 17, DAY) < datetime(\"2024-01-01 00:00:00\")", Set.of(3L), none),
+            Arguments.of("birthday - interval(age - 20, DAY) > date(\"2007-03-04\")", Set.of(2L), none),
             Arguments.of("scheduled_at - interval(1, HOUR) < datetime(\"2024-01-15 09:00:00\")", Set.of(1L, 3L), none),
             Arguments.of("scheduled_at.getHours() == 18 && scheduled_at.getDayOfMonth() == 0", Set.of(2L), none),
             Arguments.of("scheduled_at.getFullYear() == 2023", Set.of(3L), none),

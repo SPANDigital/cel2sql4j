@@ -414,13 +414,24 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         SqlEmitters.writeBinaryCall(w, "STRING_TO_ARRAY", writeStr, writeDelim);
     }
 
+    /**
+     * {@code CASE WHEN CARDINALITY(A) > n THEN (A)[1:n-1] || ARRAY_TO_STRING((A)[n:], d) ELSE A END}:
+     * where the split has more than {@code n} pieces, the first {@code n - 1} and the rest joined
+     * back together with the delimiter ({@code text[] || text} appends an element).
+     */
     @Override
     public void writeSplitWithLimit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim, long limit) throws ConversionException {
-        w.append("(STRING_TO_ARRAY(");
-        writeStr.write();
-        w.append(", ");
+        w.append("CASE WHEN CARDINALITY(");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(") > ").append(limit).append(" THEN (");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(")[1:").append(limit - 1).append("] || ARRAY_TO_STRING((");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(")[").append(limit).append(":], ");
         writeDelim.write();
-        w.append("))[1:").append(limit).append(']');
+        w.append(") ELSE ");
+        writeSplit(w, writeStr, writeDelim);
+        w.append(" END");
     }
 
     @Override

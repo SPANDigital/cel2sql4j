@@ -1561,7 +1561,10 @@ class Converter {
 
     /**
      * Writes the list being indexed, in parentheses if it is an operator expression, or, where
-     * {@link Dialect#parenthesizesListIndexOperand()}, anything but a variable or a field.
+     * {@link Dialect#parenthesizesListIndexOperand()}, anything but a variable or a field. An
+     * operand whose SQL is a {@code CASE} expression, such as a split with a limit, is in
+     * parentheses on every dialect, {@code (CASE ... END)[2]}, as the index would otherwise
+     * follow {@code END}.
      */
     private void visitListIndexOperand(CelExpr operand) throws ConversionException {
         boolean operator = operand.getKind() == Kind.CALL && !INDEX.equals(operand.call().function())
@@ -1569,7 +1572,11 @@ class Converter {
         boolean parens = operator || (dialect.parenthesizesListIndexOperand()
                 && operand.getKind() != Kind.IDENT && operand.getKind() != Kind.SELECT);
         if (!parens) {
+            int start = str.length();
             visit(operand);
+            if (str.length() >= start + 5 && "CASE ".contentEquals(str.subSequence(start, start + 5))) {
+                str.insert(start, '(').append(')');
+            }
             return;
         }
         CelExpr outer = wholeExpr;
@@ -2385,31 +2392,54 @@ class Converter {
     }
 
     /**
-     * Converts str.split(delim) to STRING_TO_ARRAY(str, delim).
-     * With limit: (STRING_TO_ARRAY(str, delim))[1:limit]
+     * Converts {@code str.split(delim)} to the dialect's split ({@code STRING_TO_ARRAY(str, delim)}
+     * on PostgreSQL), and {@code str.split(delim, n)} as the conformance suite's SPEC.md,
+     * "Splitting a string", says: the limit decides the form, so it must be an integer literal,
+     * written as a number and never bound. A negative limit is no limit; 0 is the empty list and
+     * 1 the string as the only element, each {@code CASE WHEN str IS NOT NULL THEN ... END}, as
+     * CEL fails on {@code null.split()}; 2 or more is {@link Dialect#writeSplitWithLimit}.
      */
     private void callSplit(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
         CelExpr target = call.target().orElseThrow(() ->
                 new ConversionException(ErrorMessages.INVALID_ARGUMENTS, "split() requires a target"));
         CelExpr delim = call.args().get(0);
+        SqlWriter writeStr = () -> visit(target);
+        SqlWriter writeDelim = () -> visit(delim);
 
-        if (call.args().size() > 1) {
-            CelExpr limit = call.args().get(1);
-            if (limit.getKind() == Kind.CONSTANT && limit.constant().getKind() == CelConstant.Kind.INT64_VALUE) {
-                long limitVal = limit.constant().int64Value();
-                dialect.writeSplitWithLimit(str,
-                        () -> visit(target),
-                        () -> visit(delim),
-                        limitVal);
-                return;
-            }
-            // Dynamic limit: just use split without limit
+        if (call.args().size() < 2) {
+            dialect.writeSplit(str, writeStr, writeDelim);
+            return;
         }
-
-        dialect.writeSplit(str,
-                () -> visit(target),
-                () -> visit(delim));
+        CelExpr limitExpr = call.args().get(1);
+        if (limitExpr.getKind() != Kind.CONSTANT || limitExpr.constant().getKind() != CelConstant.Kind.INT64_VALUE) {
+            // A limit known only at run time cannot choose between the forms.
+            throw new ConversionException(ErrorMessages.UNSUPPORTED_EXPRESSION,
+                    "split() with a limit that is not an integer literal is not supported");
+        }
+        long limit = limitExpr.constant().int64Value();
+        if (limit < 0) {
+            dialect.writeSplit(str, writeStr, writeDelim);
+            return;
+        }
+        if (limit >= 2) {
+            dialect.writeSplitWithLimit(str, writeStr, writeDelim, limit);
+            return;
+        }
+        // 0 and 1 do not split, but a dialect with no split has no list to give either, so it
+        // refuses them as it refuses any split.
+        dialect.writeSplit(new StringBuilder(), () -> { }, () -> { });
+        str.append("CASE WHEN ");
+        writeStr.write();
+        str.append(" IS NOT NULL THEN ");
+        if (limit == 0) {
+            dialect.writeEmptyTypedArray(str, "text");
+        } else {
+            dialect.writeArrayLiteralOpen(str);
+            writeStr.write();
+            dialect.writeArrayLiteralClose(str);
+        }
+        str.append(" END");
     }
 
     /**

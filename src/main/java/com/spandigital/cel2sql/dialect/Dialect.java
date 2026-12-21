@@ -834,7 +834,16 @@ public interface Dialect {
     /** Writes a string split expression. */
     void writeSplit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim) throws ConversionException;
 
-    /** Writes a string split expression with a limit. */
+    /**
+     * Writes a string split with a limit of 2 or more: at most {@code limit} pieces, the last
+     * holding the rest of the string, as CEL's {@code split(delim, limit)}. The converter calls it
+     * only for a literal limit of 2 or more; a negative limit is {@link #writeSplit}, and 0 and 1
+     * are written by the converter (the conformance suite's SPEC.md, "Splitting a string"). On
+     * PostgreSQL, with {@code A} the split without a limit:
+     * {@code CASE WHEN CARDINALITY(A) > n THEN (A)[1:n-1] || ARRAY_TO_STRING((A)[n:], delim) ELSE A END},
+     * the numbers folded. {@code writeDelim} is called each time the delimiter is written, so it
+     * is bound each time in the parameterized conversion.
+     */
     void writeSplitWithLimit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim, long limit) throws ConversionException;
 
     /** Writes an array join expression. */
