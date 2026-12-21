@@ -321,6 +321,26 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     }
 
     /**
+     * SQLite has no date or time type and no interval: a date, time or datetime is text, and
+     * adding an interval is applying the modifier {@link #writeInterval} writes with the
+     * function of the value's type, {@code date(birthday, '+'||1||' months')}, which keeps its
+     * format. {@code -} writes the modifier with the opposite sign, as for a timestamp.
+     */
+    @Override
+    public void writeDateIntervalArithmetic(StringBuilder w, String op, String sqlType, SqlWriter writeValue,
+                                            SqlWriter writeInterval) throws ConversionException {
+        w.append(sqlType.toLowerCase(java.util.Locale.ROOT)).append('(');
+        writeValue.write();
+        w.append(", ");
+        int start = w.length();
+        writeInterval.write();
+        if ("-".equals(op)) {
+            negateModifier(w, start);
+        }
+        w.append(')');
+    }
+
+    /**
      * Flips the sign of the datetime() modifier that begins at offset
      * {@code start} in {@code w}. Modifiers are written by {@link #writeDuration}
      * and {@link #writeInterval}, which both open with a quote followed by an
@@ -489,5 +509,35 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     private static String sanitizeIndexName(String column) {
         String sanitized = column.replace(".", "_").replace(" ", "_").replace("-", "_");
         return sanitized.length() > 50 ? sanitized.substring(0, 50) : sanitized;
+    }
+
+    // --- SQL date and time types ---
+
+    /**
+     * SQLite keeps dates and times as text, made by its own {@code date()}, {@code time()} and
+     * {@code datetime()}: {@code TIME(s)}, {@code DATETIME(s)}, {@code DATETIME(date || ' ' || time)}.
+     * It has no time zone data, so {@code current_datetime(tz)} and {@code timestamp(dt, tz)}
+     * throw, as a timestamp accessor with a zone does.
+     */
+    @Override
+    public void writeSqlTypeFunction(StringBuilder w, String function, List<SqlWriter> args)
+            throws ConversionException {
+        switch (function) {
+            case "time" -> SqlEmitters.writeCall(w, "TIME", args);
+            case "datetime" -> {
+                if (args.size() == 2) {
+                    w.append("DATETIME(");
+                    args.get(0).write();
+                    w.append(" || ' ' || ");
+                    args.get(1).write();
+                    w.append(')');
+                } else {
+                    SqlEmitters.writeCall(w, "DATETIME", args);
+                }
+            }
+            case "current_datetime", "timestamp" -> throw ConversionException.of("Unsupported operation",
+                    function + "() with a time zone is not supported in SQLite");
+            default -> Dialect.super.writeSqlTypeFunction(w, function, args);
+        }
     }
 }

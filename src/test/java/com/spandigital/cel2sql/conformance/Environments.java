@@ -6,6 +6,7 @@ import com.spandigital.cel2sql.ConvertOptions;
 import com.spandigital.cel2sql.dialect.Dialect;
 import com.spandigital.cel2sql.schema.FieldSchema;
 import com.spandigital.cel2sql.schema.Schema;
+import com.spandigital.cel2sql.sqltypes.SqlTypes;
 import dev.cel.common.CelFunctionDecl;
 import dev.cel.common.CelOverloadDecl;
 import dev.cel.common.types.CelType;
@@ -79,6 +80,14 @@ public final class Environments {
         "null", SimpleType.NULL_TYPE,
         "dyn", SimpleType.DYN);
 
+    /** The {@code sql.*} types of the {@code sql-datetime} environment (SPEC.md). */
+    private static final Map<String, CelType> SQL_TYPES = Map.of(
+        "sql.date", SqlTypes.DATE,
+        "sql.time", SqlTypes.TIME,
+        "sql.datetime", SqlTypes.DATETIME,
+        "sql.interval", SqlTypes.INTERVAL,
+        "sql.date_part", SqlTypes.DATE_PART);
+
     /**
      * Builds an environment.
      *
@@ -87,7 +96,8 @@ public final class Environments {
      * cel-java {@link StructType} whose fields are the columns of the table {@code name} under
      * {@code schemas}; the same schemas are returned for {@code ConvertOptions.withSchemas}.
      * A {@code map<K,V>} variable is one JSON column (SPEC.md, "Map variables are JSON columns"),
-     * so its name is returned for {@code ConvertOptions.withJsonVariables}.</p>
+     * so its name is returned for {@code ConvertOptions.withJsonVariables}. An environment that
+     * requires {@code sql-date-types} gets {@code SqlTypes.library()}.</p>
      *
      * @param stringsExt adds the CEL strings extension, for cases that require the
      *                   {@code strings-ext} or {@code format} capability
@@ -130,6 +140,10 @@ public final class Environments {
                 }
             });
         }
+        if (spec.requires().contains("sql-date-types")) {
+            // The sql-datetime environment: the library's types, YEAR...SECOND and functions.
+            builder.addLibraries(SqlTypes.library());
+        }
         List<String> jsonVariables = new ArrayList<>();
         spec.variables().forEach((variable, typeName) -> {
             try {
@@ -171,9 +185,9 @@ public final class Environments {
         if (scalar != null) {
             return scalar;
         }
-        if (name.startsWith("sql.")) {
-            throw new UnknownTypeException("type \"" + name
-                + "\" belongs to the sql-date-types capability, which cel2sql4j does not have");
+        CelType sqlType = SQL_TYPES.get(name);
+        if (sqlType != null) {
+            return sqlType;
         }
         if (!name.endsWith(">")) {
             throw new UnknownTypeException("unknown type \"" + name + "\"");

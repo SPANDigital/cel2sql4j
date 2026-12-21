@@ -12,6 +12,7 @@ import com.spandigital.cel2sql.error.ConversionException;
 import com.spandigital.cel2sql.error.ErrorMessages;
 import com.spandigital.cel2sql.schema.FieldSchema;
 import com.spandigital.cel2sql.schema.Schema;
+import com.spandigital.cel2sql.sqltypes.SqlTypes;
 import dev.cel.common.CelAbstractSyntaxTree;
 import dev.cel.common.ast.CelConstant;
 import dev.cel.common.ast.CelExpr;
@@ -103,6 +104,13 @@ class Converter {
     static final String TYPE_CONVERT_UINT = "uint";
     static final String TYPE_CONVERT_DURATION = "duration";
     static final String TYPE_CONVERT_TIMESTAMP = "timestamp";
+    // The functions of SqlTypes.library().
+    static final String SQL_INTERVAL = "interval";
+    static final String SQL_DATE = "date";
+    static final String SQL_TIME = "time";
+    static final String SQL_DATETIME = "datetime";
+    static final String SQL_CURRENT_DATE = "current_date";
+    static final String SQL_CURRENT_DATETIME = "current_datetime";
     static final String TIME_GET_FULL_YEAR = "getFullYear";
     static final String TIME_GET_MONTH = "getMonth";
     static final String TIME_GET_DATE = "getDate";
@@ -680,6 +688,11 @@ class Converter {
      */
     private void visitIdent(CelExpr expr) throws ConversionException {
         String name = expr.ident().name();
+        if (isDatePartType(getType(expr))) {
+            // YEAR, MONTH and the rest are the unit of interval(n, part), not columns.
+            throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                    "date part " + name + " is only valid as the unit of interval()");
+        }
         if (iterVars.contains(name)) {
             dialect.validateFieldName(name);
             dialect.writeComprehensionElement(str, name);
@@ -1169,6 +1182,12 @@ class Converter {
             return;
         }
 
+        // SQL date or time + interval
+        if (SqlTypes.dateTimeTypeName(lhsType) != null && SqlTypes.isInterval(rhsType)) {
+            callDateIntervalOperation(expr, lhs, rhs, "+");
+            return;
+        }
+
         // Duration + timestamp
         if (isDurationType(lhsType) && isTimestampType(rhsType)) {
             callTimestampOperation(rhs, lhs, "+");
@@ -1201,6 +1220,12 @@ class Converter {
         // Timestamp - duration
         if (isTimestampType(lhsType) && isDurationType(rhsType)) {
             callTimestampOperation(lhs, rhs, "-");
+            return;
+        }
+
+        // SQL date or time - interval
+        if (SqlTypes.dateTimeTypeName(lhsType) != null && SqlTypes.isInterval(rhsType)) {
+            callDateIntervalOperation(expr, lhs, rhs, "-");
             return;
         }
 
@@ -1818,6 +1843,8 @@ class Converter {
                  TYPE_CONVERT_INT, TYPE_CONVERT_STRING, TYPE_CONVERT_UINT -> callCasting(expr);
             case TYPE_CONVERT_DURATION -> callDuration(expr);
             case TYPE_CONVERT_TIMESTAMP -> callTimestampFromString(expr);
+            case SQL_INTERVAL -> callInterval(expr);
+            case SQL_DATE, SQL_TIME, SQL_DATETIME, SQL_CURRENT_DATE, SQL_CURRENT_DATETIME -> callSqlTypeFunction(expr);
             case TIME_GET_FULL_YEAR, TIME_GET_MONTH, TIME_GET_DATE,
                  TIME_GET_HOURS, TIME_GET_MINUTES, TIME_GET_SECONDS,
                  TIME_GET_MILLISECONDS, TIME_GET_DAY_OF_YEAR,
@@ -2643,8 +2670,70 @@ class Converter {
     private void callTimestampFromString(CelExpr expr) throws ConversionException {
         CelCall call = expr.call();
         CelExpr arg = call.args().get(0);
+        if (call.args().size() == 2 && "DATETIME".equals(SqlTypes.dateTimeTypeName(getType(arg)))) {
+            // timestamp(datetime, tz): the date and time in that time zone (SqlTypes).
+            callSqlTypeFunction(expr);
+            return;
+        }
 
         dialect.writeTimestampCast(str, () -> visit(arg));
+    }
+
+    /**
+     * Converts {@code interval(n, PART)} (declared by {@link SqlTypes#library()}) to the dialect's
+     * interval of {@code n} units. The unit must be one of {@link SqlTypes#DATE_PARTS}.
+     */
+    private void callInterval(CelExpr expr) throws ConversionException {
+        CelCall call = expr.call();
+        if (!SqlTypes.isInterval(getType(expr)) || call.args().size() != 2) {
+            throw new ConversionException(ErrorMessages.UNSUPPORTED_EXPRESSION,
+                    "unsupported function: interval");
+        }
+        CelExpr part = call.args().get(1);
+        if (part.getKind() != Kind.IDENT || !isDatePartType(getType(part))
+                || !SqlTypes.DATE_PARTS.contains(part.ident().name())) {
+            throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                    "the unit of interval() must be one of " + SqlTypes.DATE_PARTS);
+        }
+        CelExpr count = call.args().get(0);
+        dialect.writeInterval(str, () -> visit(count), part.ident().name());
+    }
+
+    /**
+     * Converts the functions of {@link SqlTypes#library()} that build a date or time value:
+     * {@code date()}, {@code time()}, {@code datetime()}, {@code current_date()},
+     * {@code current_datetime()} and {@code timestamp(datetime, tz)}.
+     */
+    private void callSqlTypeFunction(CelExpr expr) throws ConversionException {
+        CelCall call = expr.call();
+        String fun = call.function();
+        CelType result = getType(expr);
+        boolean declared = TYPE_CONVERT_TIMESTAMP.equals(fun)
+                ? isTimestampType(result)
+                : SqlTypes.dateTimeTypeName(result) != null;
+        if (!declared || call.target().isPresent()) {
+            throw new ConversionException(ErrorMessages.UNSUPPORTED_EXPRESSION, "unsupported function: " + fun);
+        }
+        List<SqlWriter> args = new ArrayList<>();
+        for (CelExpr arg : call.args()) {
+            args.add(() -> visit(arg));
+        }
+        dialect.writeSqlTypeFunction(str, fun, args);
+    }
+
+    /**
+     * Converts a SQL date or time value plus or minus an interval, each operand in parentheses
+     * if it needs them beside {@code op}.
+     */
+    private void callDateIntervalOperation(CelExpr expr, CelExpr value, CelExpr interval, String op)
+            throws ConversionException {
+        dialect.writeDateIntervalArithmetic(str, op, SqlTypes.dateTimeTypeName(getType(value)),
+                () -> visitMaybeNested(expr, value),
+                () -> visitMaybeNested(expr, interval));
+    }
+
+    private static boolean isDatePartType(CelType type) {
+        return type != null && type.kind() == CelKind.OPAQUE && SqlTypes.DATE_PART.name().equals(type.name());
     }
 
     /**

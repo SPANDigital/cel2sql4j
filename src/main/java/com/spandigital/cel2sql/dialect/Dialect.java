@@ -763,6 +763,66 @@ public interface Dialect {
     /** Writes timestamp arithmetic. */
     void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException;
 
+    // --- SQL date and time types (com.spandigital.cel2sql.sqltypes.SqlTypes) ---
+
+    /**
+     * Writes {@code value + interval} or {@code value - interval} ({@code op} is {@code "+"} or
+     * {@code "-"}) for a value of the SQL type {@code sqlType}, {@code "DATE"}, {@code "TIME"} or
+     * {@code "DATETIME"}, and an interval from {@code interval(n, part)} ({@link #writeInterval}).
+     * The default is the infix operator, {@code birthday + INTERVAL '1 MONTH'}. The converter
+     * parenthesizes an operand that needs it.
+     */
+    default void writeDateIntervalArithmetic(StringBuilder w, String op, String sqlType, SqlWriter writeValue,
+                                             SqlWriter writeInterval) throws ConversionException {
+        writeValue.write();
+        w.append(' ').append(op).append(' ');
+        writeInterval.write();
+    }
+
+    /**
+     * Writes a call of one of the functions {@code SqlTypes.library()} declares, other than
+     * {@code interval()}: {@code date(s)}, {@code time(s)}, {@code datetime(s)},
+     * {@code datetime(date, time)}, {@code current_date()}, {@code current_datetime(tz)} and
+     * {@code timestamp(datetime, tz)}. {@code args} writes each argument.
+     *
+     * <p>The default is PostgreSQL's: {@code DATE(s)} (the form the conformance suite expects
+     * on every dialect), {@code CAST(s AS TIME)}, {@code CAST(s AS TIMESTAMP)},
+     * {@code (date + time)}, {@code CURRENT_DATE}, {@code (CURRENT_TIMESTAMP AT TIME ZONE tz)}
+     * and {@code datetime AT TIME ZONE tz}. A dialect overrides the forms it writes otherwise,
+     * and throws for one it cannot express.</p>
+     */
+    default void writeSqlTypeFunction(StringBuilder w, String function, List<SqlWriter> args)
+            throws ConversionException {
+        switch (function) {
+            case "date" -> SqlEmitters.writeCall(w, "DATE", args);
+            case "time" -> SqlEmitters.writeCast(w, args.get(0), "TIME");
+            case "datetime" -> {
+                if (args.size() == 2) {
+                    w.append('(');
+                    args.get(0).write();
+                    w.append(" + ");
+                    args.get(1).write();
+                    w.append(')');
+                } else {
+                    SqlEmitters.writeCast(w, args.get(0), "TIMESTAMP");
+                }
+            }
+            case "current_date" -> w.append("CURRENT_DATE");
+            case "current_datetime" -> {
+                w.append("(CURRENT_TIMESTAMP AT TIME ZONE ");
+                args.get(0).write();
+                w.append(')');
+            }
+            case "timestamp" -> {
+                args.get(0).write();
+                w.append(" AT TIME ZONE ");
+                args.get(1).write();
+            }
+            default -> throw ConversionException.of(com.spandigital.cel2sql.error.ErrorMessages.UNSUPPORTED_EXPRESSION,
+                    "unsupported function: " + function);
+        }
+    }
+
     // --- String Functions ---
 
     /** Writes a string contains expression. */

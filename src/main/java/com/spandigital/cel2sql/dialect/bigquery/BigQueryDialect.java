@@ -500,4 +500,27 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             default -> typeName.toUpperCase();
         };
     }
+
+    // --- SQL date and time types ---
+
+    /**
+     * {@code CAST(s AS DATETIME)}, {@code DATETIME(date, time)}, {@code CURRENT_DATETIME(tz)}
+     * and {@code TIMESTAMP(dt, tz)}, BigQuery's own functions.
+     */
+    @Override
+    public void writeSqlTypeFunction(StringBuilder w, String function, List<SqlWriter> args)
+            throws ConversionException {
+        switch (function) {
+            case "datetime" -> {
+                if (args.size() == 2) {
+                    SqlEmitters.writeCall(w, "DATETIME", args);
+                } else {
+                    SqlEmitters.writeCast(w, args.get(0), "DATETIME");
+                }
+            }
+            case "current_datetime" -> SqlEmitters.writeCall(w, "CURRENT_DATETIME", args);
+            case "timestamp" -> SqlEmitters.writeCall(w, "TIMESTAMP", args);
+            default -> Dialect.super.writeSqlTypeFunction(w, function, args);
+        }
+    }
 }

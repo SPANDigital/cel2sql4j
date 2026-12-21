@@ -21,6 +21,27 @@ public final class SqlEmitters {
     private SqlEmitters() {
     }
 
+    /** Writes {@code CAST(expr AS type)}. */
+    public static void writeCast(StringBuilder w, SqlWriter writeExpr, String type) throws ConversionException {
+        w.append("CAST(");
+        writeExpr.write();
+        w.append(" AS ").append(type).append(')');
+    }
+
+    /**
+     * Writes a function call: {@code func(a, b, ...)}, or {@code func()} with no arguments.
+     */
+    public static void writeCall(StringBuilder w, String func, List<SqlWriter> args) throws ConversionException {
+        w.append(func).append('(');
+        for (int i = 0; i < args.size(); i++) {
+            if (i > 0) {
+                w.append(", ");
+            }
+            args.get(i).write();
+        }
+        w.append(')');
+    }
+
     /**
      * Writes a two-argument function call: {@code func(a, b)}.
      */

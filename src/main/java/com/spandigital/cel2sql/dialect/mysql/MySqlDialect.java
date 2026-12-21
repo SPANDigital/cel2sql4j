@@ -617,4 +617,40 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         String sanitized = column.replace(".", "_").replace(" ", "_").replace("-", "_");
         return sanitized.length() > 50 ? sanitized.substring(0, 50) : sanitized;
     }
+
+    // --- SQL date and time types ---
+
+    /**
+     * {@code CAST(s AS DATETIME)} and {@code TIMESTAMP(date, time)}; the time zone conversions
+     * through {@code CONVERT_TZ}, which needs the server's time zone tables for a named zone (as
+     * a timestamp accessor with a zone does): {@code timestamp(dt, tz)} is
+     * {@code CONVERT_TZ(dt, tz, '+00:00')}, the UTC datetime a timestamp is stored as, and
+     * {@code current_datetime(tz)} is {@code CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', tz)}.
+     */
+    @Override
+    public void writeSqlTypeFunction(StringBuilder w, String function, List<SqlWriter> args)
+            throws ConversionException {
+        switch (function) {
+            case "datetime" -> {
+                if (args.size() == 2) {
+                    SqlEmitters.writeCall(w, "TIMESTAMP", args);
+                } else {
+                    SqlEmitters.writeCast(w, args.get(0), "DATETIME");
+                }
+            }
+            case "current_datetime" -> {
+                w.append("CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', ");
+                args.get(0).write();
+                w.append(')');
+            }
+            case "timestamp" -> {
+                w.append("CONVERT_TZ(");
+                args.get(0).write();
+                w.append(", ");
+                args.get(1).write();
+                w.append(", '+00:00')");
+            }
+            default -> Dialect.super.writeSqlTypeFunction(w, function, args);
+        }
+    }
 }

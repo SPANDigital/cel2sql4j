@@ -517,4 +517,37 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             default -> typeName.toUpperCase();
         };
     }
+
+    // --- SQL date and time types ---
+
+    /**
+     * A datetime is a {@code TIMESTAMP_NTZ}: {@code CAST(s AS TIMESTAMP_NTZ)},
+     * {@code CAST(concat(date, ' ', time) AS TIMESTAMP_NTZ)},
+     * {@code convert_timezone(tz, current_timestamp())}; {@code timestamp(dt, tz)} is
+     * {@code to_utc_timestamp(dt, tz)}.
+     */
+    @Override
+    public void writeSqlTypeFunction(StringBuilder w, String function, List<SqlWriter> args)
+            throws ConversionException {
+        switch (function) {
+            case "datetime" -> {
+                if (args.size() == 2) {
+                    w.append("CAST(concat(");
+                    args.get(0).write();
+                    w.append(", ' ', ");
+                    args.get(1).write();
+                    w.append(") AS TIMESTAMP_NTZ)");
+                } else {
+                    SqlEmitters.writeCast(w, args.get(0), "TIMESTAMP_NTZ");
+                }
+            }
+            case "current_datetime" -> {
+                w.append("convert_timezone(");
+                args.get(0).write();
+                w.append(", current_timestamp())");
+            }
+            case "timestamp" -> SqlEmitters.writeCall(w, "to_utc_timestamp", args);
+            default -> Dialect.super.writeSqlTypeFunction(w, function, args);
+        }
+    }
 }

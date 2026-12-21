@@ -7,6 +7,7 @@ import com.spandigital.cel2sql.dialect.IndexPattern;
 import com.spandigital.cel2sql.dialect.IndexRecommendation;
 import com.spandigital.cel2sql.dialect.PatternType;
 import com.spandigital.cel2sql.dialect.RegexResult;
+import com.spandigital.cel2sql.dialect.SqlEmitters;
 import com.spandigital.cel2sql.dialect.SqlWriter;
 import com.spandigital.cel2sql.error.ConversionException;
 
@@ -101,6 +102,16 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         w.append(", ");
         writeRHS.write();
         w.append(')');
+    }
+
+    /**
+     * {@code DATE_ADD(x, INTERVAL n UNIT)} or {@code DATE_SUB(...)}: there is no {@code +} or
+     * {@code -} between a date or time and an interval, as for a timestamp and a duration.
+     */
+    @Override
+    public void writeDateIntervalArithmetic(StringBuilder w, String op, String sqlType, SqlWriter writeValue,
+                                            SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeValue, writeInterval);
     }
 
     /** Throws: OpenSearch has no array values to concatenate. */
@@ -793,5 +804,27 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     @Override
     public List<PatternType> supportedPatterns() {
         return List.of();
+    }
+
+    // --- SQL date and time types ---
+
+    /**
+     * {@code TIMESTAMP(date, time)} for {@code datetime(date, time)}; there is no
+     * {@code AT TIME ZONE}, so {@code current_datetime(tz)} and {@code timestamp(dt, tz)} throw.
+     */
+    @Override
+    public void writeSqlTypeFunction(StringBuilder w, String function, List<SqlWriter> args)
+            throws ConversionException {
+        switch (function) {
+            case "datetime" -> {
+                if (args.size() == 2) {
+                    SqlEmitters.writeCall(w, "TIMESTAMP", args);
+                } else {
+                    Dialect.super.writeSqlTypeFunction(w, function, args);
+                }
+            }
+            case "current_datetime", "timestamp" -> throw unsupported(function + "() with a time zone");
+            default -> Dialect.super.writeSqlTypeFunction(w, function, args);
+        }
     }
 }

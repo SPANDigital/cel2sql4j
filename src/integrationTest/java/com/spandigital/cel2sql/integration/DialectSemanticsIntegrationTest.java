@@ -62,6 +62,7 @@ class DialectSemanticsIntegrationTest {
     private static Environments.Built env;
     private static Environments.Built extEnv;
     private static Environments.Built productEnv;
+    private static Environments.Built dateTimeEnv;
 
     @BeforeAll
     static void setUp() throws Exception {
@@ -69,6 +70,7 @@ class DialectSemanticsIntegrationTest {
         env = Environments.build("default", suite.environments().get("default"), false);
         extEnv = Environments.build("default", suite.environments().get("default"), true);
         productEnv = Environments.build("product", suite.environments().get("product"), false);
+        dateTimeEnv = Environments.build("sql-datetime", suite.environments().get("sql-datetime"), false);
         engines = new ConformanceEngines(suite);
         engines.add("postgresql", DriverManager.getConnection(
             postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
@@ -740,5 +742,78 @@ class DialectSemanticsIntegrationTest {
         assertThat(productIds(engine,
             "[].map(x, x).filter(y, y != \"a\").exists(z, z == product.name) || product.price > 9.0"))
             .containsExactly(1L, 2L);
+    }
+
+    // ===== SQL date and time types (SqlTypes) =====
+
+    /**
+     * The ids the CEL condition, in the sql-datetime environment, selects on the engine, inline;
+     * the parameterized SQL must select the same.
+     */
+    private static Set<Long> dateTimeIds(String engine, String cel) throws Exception {
+        var ast = dateTimeEnv.compiler().compile(cel).getAst();
+        String sql = Cel2Sql.convert(ast, dateTimeEnv.options(DIALECTS.get(engine)));
+        ConvertResult params = Cel2Sql.convertParameterized(ast, dateTimeEnv.options(DIALECTS.get(engine)));
+        Set<Long> inline;
+        try {
+            inline = new TreeSet<>(engines.queryIds(engine, "SELECT id FROM people WHERE " + sql, null));
+        } catch (SQLException e) {
+            throw new AssertionError("CEL '" + cel + "' -> " + sql + " failed on " + engine + ": " + e.getMessage(), e);
+        }
+        try {
+            Set<Long> bound = new TreeSet<>(engines.queryIds(engine, "SELECT id FROM people WHERE " + params.sql(),
+                params.parameters()));
+            assertThat(bound).as("'%s' -> %s on %s, parameterized", cel, params.sql(), engine).isEqualTo(inline);
+        } catch (SQLException e) {
+            throw new AssertionError("CEL '" + cel + "' -> " + params.sql() + " failed on " + engine + ": "
+                + e.getMessage(), e);
+        }
+        return inline;
+    }
+
+    /**
+     * The forms of SqlTypes the suite does not cover, run on the fixture's dates, times and
+     * datetimes (rows 1 to 3; the other rows have none): arithmetic with an interval whose count
+     * is not a literal, subtraction, TIME and DATETIME values, the accessors and constructors.
+     */
+    static Stream<Arguments> sqlDateTimeForms() {
+        Set<String> none = Set.of();
+        Set<String> sqlite = Set.of("sqlite");
+        return Stream.of(
+            Arguments.of("birthday - interval(1, YEAR) < date(\"1979-01-01\")", Set.of(3L), none),
+            Arguments.of("birthday + interval(age, DAY) > date(\"2007-03-10\")", Set.of(2L), none),
+            Arguments.of("birthday == date(\"1994-05-17\")", Set.of(1L), none),
+            Arguments.of("birthday.getMonth() == 4 && birthday.getDayOfMonth() == 16", Set.of(1L), none),
+            Arguments.of("fixed_time + interval(30, MINUTE) > time(\"12:15:00\")", Set.of(2L, 3L), none),
+            Arguments.of("fixed_time.getMinutes() == 45 && fixed_time.getSeconds() == 10", Set.of(2L), none),
+            Arguments.of("scheduled_at - interval(1, HOUR) < datetime(\"2024-01-15 09:00:00\")", Set.of(1L, 3L), none),
+            Arguments.of("scheduled_at.getHours() == 18 && scheduled_at.getDayOfMonth() == 0", Set.of(2L), none),
+            Arguments.of("scheduled_at.getFullYear() == 2023", Set.of(3L), none),
+            Arguments.of("birthday < current_date()", Set.of(1L, 2L, 3L), none),
+            Arguments.of("datetime(birthday, fixed_time) == datetime(\"1994-05-17 08:30:00\")", Set.of(1L), none),
+            // SQLite has no time zone data.
+            Arguments.of("scheduled_at < current_datetime(\"UTC\")", Set.of(1L, 2L, 3L), sqlite),
+            Arguments.of("timestamp(scheduled_at, \"UTC\") == timestamp(\"2024-03-01T18:00:00Z\")", Set.of(2L), sqlite),
+            Arguments.of("timestamp(scheduled_at, \"Asia/Tokyo\") == timestamp(\"2024-03-01T09:00:00Z\")",
+                Set.of(2L), sqlite));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("sqlDateTimeForms")
+    void sqlDateTimeTypes(String cel, Set<Long> want, Set<String> refusedOn) throws Exception {
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (String engine : new TreeSet<>(DIALECTS.keySet())) {
+            if (refusedOn.contains(engine)) {
+                soft.assertThatThrownBy(() -> dateTimeIds(engine, cel)).as("'%s' on %s", cel, engine)
+                    .isInstanceOf(ConversionException.class);
+                continue;
+            }
+            try {
+                soft.assertThat(dateTimeIds(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(want);
+            } catch (AssertionError e) {
+                soft.fail(e.getMessage());
+            }
+        }
+        soft.assertAll();
     }
 }
