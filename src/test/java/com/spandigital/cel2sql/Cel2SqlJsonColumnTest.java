@@ -311,8 +311,9 @@ class Cel2SqlJsonColumnTest {
     }
 
     // Missing keys and JSON null (conformance SPEC.md, suite v0.13.0), in positions the suite does
-    // not assert. The suite asserts FALSE NOT IN at the top and NOT (TRUE IN ...); on MySQL 8.0
-    // and 8.4 the other positions are (form) = TRUE, as a semijoin of the bare form selects nothing.
+    // not assert. On MySQL 8.0 and 8.4 FALSE NOT IN is bare at the top, TRUE IN under a NOT at the
+    // top, and every other position is (form) = TRUE, as a semijoin of the bare form selects
+    // nothing (suite v0.14.0).
 
     static Stream<Arguments> missingKeysAndJsonNull() {
         String pgItems = "jsonb_array_elements(product.items) AS i";
@@ -321,6 +322,7 @@ class Cel2SqlJsonColumnTest {
         String existsIsTrue = "product.items.exists(i, i.qty > 5) == true";
         String underNotOr = "!(product.name == \"Blank\" || product.items.exists(i, i.qty > 5))";
         String underNotAnd = "!(product.name != \"Blank\" && product.items.exists(i, i.qty > 5))";
+        String notNot = "!(!product.items.exists(i, i.qty > 5))";
         String allOfKeyList = "!product.metadata.variants.all(v, v.qty > 1)";
         String numberIn = "!(product.metadata.delta in [5, -1])";
         return Stream.of(
@@ -330,9 +332,13 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(existsIsTrue, PG, "TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM " + pgItems + ") IS TRUE"),
             Arguments.of(existsIsTrue, MYSQL,
                 "(TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM " + myItems + ")) = TRUE IS TRUE"),
-            // A conjunct below an odd number of NOTs keeps the plain form on MySQL too.
-            Arguments.of(underNotOr, MYSQL, "NOT (product.name = 'Blank' OR TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
-                + myItems + "))"),
+            // Under a NOT that is not at the top, TRUE IN is compared with TRUE on MySQL.
+            Arguments.of(underNotOr, MYSQL, "NOT (product.name = 'Blank' OR (TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
+                + myItems + ")) = TRUE)"),
+            // Under two NOTs too: NOT NOT (TRUE IN (...)) selects nothing on MySQL 8.0 and 8.4.
+            Arguments.of(notNot, MYSQL, "NOT NOT ((TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
+                + myItems + ")) = TRUE)"),
+            Arguments.of(notNot, PG, "NOT NOT (TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM " + pgItems + "))"),
             Arguments.of(underNotAnd, MYSQL, "NOT (product.name != 'Blank' AND (TRUE IN (SELECT (i.value->>'$.qty') + 0 > 5 FROM "
                 + myItems + ")) = TRUE)"),
             Arguments.of(underNotAnd, PG, "NOT (product.name != 'Blank' AND TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM "

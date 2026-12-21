@@ -568,6 +568,20 @@ public interface Dialect {
     void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException;
 
     /**
+     * Writes the length of a list held in JSON, knowing whether the value is {@code jsonb}. The
+     * default ignores {@code isJSONB} and calls {@link #writeJSONArrayLength(StringBuilder, SqlWriter)}.
+     * PostgreSQL overrides it: {@code jsonb_array_length} does not take {@code json}, so a
+     * {@code json} value takes {@code json_array_length}.
+     *
+     * @param isJSONB whether the value is {@code jsonb} rather than {@code json}, where the
+     *                dialect tells them apart
+     */
+    default void writeJSONArrayLength(StringBuilder w, boolean isJSONB, SqlWriter writeExpr)
+            throws ConversionException {
+        writeJSONArrayLength(w, writeExpr);
+    }
+
+    /**
      * Writes a condition that is true where the value at {@code path} (at least one key) inside
      * the JSON value {@code writeBase} writes is JSON null, false where it is another value, and
      * NULL where the key is missing: PostgreSQL {@code jsonb_typeof(x->'k') = 'null'}
@@ -606,13 +620,15 @@ public interface Dialect {
      * Whether {@code TRUE IN (SELECT p FROM <JSON elements>)} and
      * {@code FALSE NOT IN (SELECT p FROM <JSON elements>)}, the forms of {@code exists()} and
      * {@code all()} over a list of objects whose predicate reads a field of the element, are
-     * written {@code (<form>) = TRUE} except where they are a conjunct of the {@code WHERE}
-     * clause that selects the rows the subquery does not match ({@code TRUE IN} below an odd
-     * number of {@code NOT}s, {@code FALSE NOT IN} below an even one), or inside the guard of a
-     * list read from a JSON key. The default is false. MySQL answers true: 8.0 and 8.4 make a
-     * semijoin of {@code TRUE IN (SELECT ... FROM JSON_TABLE(outer.col ...))} at the top or
-     * under {@code IS TRUE}, and of {@code NOT (FALSE NOT IN (...))}, which loses the
-     * correlation and selects nothing.
+     * written {@code (<form>) = TRUE} except in three places: {@code FALSE NOT IN} at the top of
+     * the condition, {@code TRUE IN} as the operand of a {@code NOT} that is at the top, and
+     * either inside the guard of a list read from a JSON key (cel2sql-conformance SPEC.md,
+     * "Missing keys and JSON null", MySQL). The default is false. MySQL answers true: 8.0 and
+     * 8.4 make a semijoin of an {@code IN} subquery that is a conjunct of the {@code WHERE} once
+     * {@code NOT} is pushed through {@code AND}, {@code OR} and {@code NOT}, and over a
+     * {@code JSON_TABLE} of a column of the outer row the semijoin selects nothing:
+     * {@code TRUE IN (...)} at the top, under {@code IS TRUE} or under two {@code NOT}s, and
+     * {@code NOT (FALSE NOT IN (...))}.
      */
     default boolean anyOfSubqueryNeedsTruthTest() {
         return false;

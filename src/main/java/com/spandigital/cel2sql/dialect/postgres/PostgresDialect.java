@@ -232,6 +232,15 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /** {@code jsonb_array_length}, or {@code json_array_length} for a {@code json} value. */
+    @Override
+    public void writeJSONArrayLength(StringBuilder w, boolean isJSONB, SqlWriter writeExpr)
+            throws ConversionException {
+        w.append(isJSONB ? "jsonb_array_length(" : "json_array_length(");
+        writeExpr.write();
+        w.append(')');
+    }
+
     /** {@code jsonb_typeof(x->'k') = 'null'}, {@code json_typeof} for a {@code json} value. */
     @Override
     public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)

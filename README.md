@@ -190,7 +190,8 @@ what the SQL plugin's current engine runs (the rules of the conformance suite's 
 Bytes literals, `split()`/`join()`, list indexing, `size()` of a list or a string (`LENGTH`
 counts bytes), `lastIndexOf()`, list `+`, `format()`, `all()`, `exists_one()`, `map()`,
 `filter()`, any other `exists()`, `has()` on a JSON or map key (a JSON null is not indexed),
-`!` of `exists()` over a list read from a JSON key, `==` or `in` of a `dyn` JSON value away from
+`!` of `exists()` over a list read from a JSON key, `exists()` over a list held in a field used
+as a value (the condition of a conditional, an operand of a comparison), `==` or `in` of a `dyn` JSON value away from
 the top of the condition and its `!=` anywhere (see "Missing keys and JSON null" below),
 membership in anything but a literal list, and timestamp accessors with a time zone throw
 `ConversionException("Unsupported dialect feature")`.
@@ -306,12 +307,21 @@ and JSON null"):
 | `product.items.all(i, i.qty < 10)` | `FALSE NOT IN (SELECT (i->>'qty')::numeric < 10 FROM jsonb_array_elements(product.items) AS i)` |
 | `!(product.metadata.brand == "Acme")` | `NOT (CASE WHEN jsonb_typeof(product.metadata->'brand') = 'null' THEN FALSE ELSE product.metadata->>'brand' = 'Acme' END)` |
 | `product.metadata.brand != "Acme"` | `CASE WHEN jsonb_typeof(product.metadata->'brand') = 'null' THEN TRUE ELSE product.metadata->>'brand' != 'Acme' END` |
+| `(page.title == "home" ? 1 : 0) == 0` | `(CASE page->>'title' = 'home' WHEN TRUE THEN 1 WHEN FALSE THEN 0 END) = 0` |
+| `size(product.metadata.labels) == 0` | `jsonb_array_length(product.metadata->'labels') = 0` |
+
+A conditional `c ? a : b` is `CASE c WHEN TRUE THEN a WHEN FALSE THEN b END` on every dialect, so
+it is NULL where `c` is, as CEL fails there; `CASE WHEN c THEN a ELSE b END` would take the
+`ELSE`. `size()` of a `dyn` value under a JSON column is the length of the JSON array, read as
+membership reads it (`json_array_length` for a PostgreSQL `json` column, `JSON_LENGTH` on MySQL,
+`json_array_length(json_extract(...))` on SQLite).
 
 The list guard is not written on MySQL and Spark, whose membership is NULL for a NULL list
 already. On MySQL 8.0 and 8.4 a `TRUE IN`/`FALSE NOT IN` subquery over `JSON_TABLE` selects
-nothing where the optimizer makes it a semijoin, so outside `NOT (TRUE IN ...)` and a bare
-`FALSE NOT IN ...` it is written `(...) = TRUE`: `!product.items.all(...)` is
-`NOT ((FALSE NOT IN (...)) = TRUE)`. The JSON null test is for a `dyn` value only (a field of a
+nothing where the optimizer makes it a semijoin, so it is written `(...) = TRUE` except
+`FALSE NOT IN ...` at the top, `NOT (TRUE IN ...)` where that `NOT` is at the top, and inside a
+list guard: `!product.items.all(...)` is `NOT ((FALSE NOT IN (...)) = TRUE)`, and
+`!(!product.items.exists(...))` is `NOT NOT ((TRUE IN (...)) = TRUE)`. The JSON null test is for a `dyn` value only (a field of a
 JSON column or of a JSON list element), not a value of a `map<K,V>` variable. OpenSearch cannot
 tell a missing list from an empty one or a JSON null from a missing key, so there these forms
 throw `ConversionException("Unsupported dialect feature")`.
@@ -476,7 +486,7 @@ cel2sql4j enforces several caps to keep generated SQL safe and bounded:
 | `name.matches("^a.*z$")` | `name ~ '^a.*z$'` |
 | `"admin" in roles` | `'admin' = ANY(roles)` |
 | `scores.all(s, s >= 60)` | `NOT EXISTS (SELECT 1 FROM UNNEST(scores) AS s WHERE NOT (s >= 60))` |
-| `age > 18 ? "adult" : "minor"` | `CASE WHEN age > 18 THEN 'adult' ELSE 'minor' END` |
+| `age > 18 ? "adult" : "minor"` | `CASE age > 18 WHEN TRUE THEN 'adult' WHEN FALSE THEN 'minor' END` |
 
 ## Building from Source
 

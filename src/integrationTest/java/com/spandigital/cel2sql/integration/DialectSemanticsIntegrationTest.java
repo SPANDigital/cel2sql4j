@@ -687,8 +687,8 @@ class DialectSemanticsIntegrationTest {
      * the positions the suite does not assert: under one or two NOTs, under AND and OR below a
      * NOT, compared with a boolean, and as the condition of a conditional. Row 4's only item has
      * no qty, where CEL fails, so no form may select it unless CEL's && or || decides without it.
-     * On MySQL 8.0 and 8.4 the TRUE IN and FALSE NOT IN forms are written (form) = TRUE outside
-     * the shapes that select the rows the subquery does not match (a semijoin there selects
+     * On MySQL 8.0 and 8.4 the TRUE IN and FALSE NOT IN forms are written (form) = TRUE except
+     * FALSE NOT IN at the top and TRUE IN under a NOT at the top (a semijoin elsewhere selects
      * nothing); this checks that every shape selects the rows CEL does.
      */
     @ParameterizedTest
@@ -698,6 +698,12 @@ class DialectSemanticsIntegrationTest {
         assertThat(productIds(engine, "!product.items.all(i, i.qty < 10)")).containsExactly(1L);
         assertThat(productIds(engine, "product.items.all(i, i.qty < 10)")).containsExactly(2L, 3L, 5L);
         assertThat(productIds(engine, "!!product.items.all(i, i.qty < 10)")).containsExactly(2L, 3L, 5L);
+        // Under two NOTs, the second not at the top: NOT NOT (TRUE IN (...)) selects nothing on
+        // MySQL 8.0 and 8.4, so TRUE IN is compared with TRUE there (suite v0.14.0).
+        assertThat(productIds(engine, "!(!product.items.exists(i, i.qty > 5))")).containsExactly(1L, 5L);
+        // A conditional whose branch is an exists(): CASE c WHEN TRUE ... is NULL where c is.
+        assertThat(productIds(engine,
+            "product.items.all(i, i.qty < 10) ? product.items.exists(i, i.qty > 5) : false")).containsExactly(5L);
         assertThat(productIds(engine, "product.items.exists(i, i.qty > 5) == true")).containsExactly(1L, 5L);
         assertThat(productIds(engine, "product.items.exists(i, i.qty > 5) == false")).containsExactly(2L, 3L);
         assertThat(productIds(engine, "product.items.all(i, i.qty < 10) == false")).containsExactly(1L);

@@ -278,7 +278,10 @@ class OpenSearchDialectTest {
             Arguments.of("-age < 3", "0 - age < 3"),
             Arguments.of("3 - -age > 1", "3 - (0 - age) > 1"),
             Arguments.of("age > 18 && active", "age > 18 AND active = true"),
-            Arguments.of("adult ? 1 : 2", "CASE WHEN adult = true THEN 1 ELSE 2 END"),
+            Arguments.of("adult ? 1 : 2", "CASE adult = true WHEN TRUE THEN 1 WHEN FALSE THEN 2 END"),
+            // An exists() over a list literal is an OR of conditions, which has a value in a script.
+            Arguments.of("([\"a\", \"b\"].exists(t, t == name) ? 1 : 0) == 1",
+                "(CASE ('a' = name OR 'b' = name) WHEN TRUE THEN 1 WHEN FALSE THEN 0 END) = 1"),
             Arguments.of("adult == true", "adult = true"),
             Arguments.of("adult == false", "adult = false"),
             Arguments.of("name + \"_x\" == \"a_x\"", "CONCAT(name, '_x') = 'a_x'"),
@@ -325,6 +328,10 @@ class OpenSearchDialectTest {
         "has(page.title)",
         "size(name) > 3",
         "!(adult ? active : adult)",
+        // An exists() over a list held in a field has no value in a script (SPEC.md, "Conditionals").
+        "(age > 30 ? tags.exists(t, t == \"a\") : false)",
+        "tags.exists(t, t == \"a\") == true",
+        "(tags.exists(t, t == \"a\") ? 1 : 0) == 1",
         "\"a\" in tags",
         "size(tags) > 0",
         "tags[0] == \"a\"",

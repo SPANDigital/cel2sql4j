@@ -72,7 +72,7 @@ class Cel2SqlConstantConditionTest {
             Arguments.of("true", OPENSEARCH, "1 = 1"),
             Arguments.of("!true", OPENSEARCH, "1 = 0"),
             Arguments.of("!(age > 30 && false)", OPENSEARCH, "age <= 30 OR 1 = 1"),
-            Arguments.of("(true ? age : 0) > 30", OPENSEARCH, "(CASE WHEN 1 = 1 THEN age ELSE 0 END) > 30"),
+            Arguments.of("(true ? age : 0) > 30", OPENSEARCH, "(CASE 1 = 1 WHEN TRUE THEN age WHEN FALSE THEN 0 END) > 30"),
 
             // A literal or an empty-list membership that is an operand of a comparison is not a
             // condition: it is written as the literal is.
