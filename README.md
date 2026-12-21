@@ -2,6 +2,9 @@
 
 A Java library that converts [CEL (Common Expression Language)](https://cel.dev/) expressions into SQL WHERE clauses. Write filter expressions once in CEL and target any supported SQL dialect.
 
+cel2sql4j is a Java port of [cel2sql](https://github.com/SPANDigital/cel2sql), the original Go library, with the same API design, dialect coverage and test cases. See [The cel2sql family](#the-cel2sql-family) for the other implementations.
+
+[![CI](https://github.com/SPANDigital/cel2sql4j/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SPANDigital/cel2sql4j/actions/workflows/ci.yml)
 [![Java 17+](https://img.shields.io/badge/Java-17%2B-blue)](https://openjdk.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Maven Central](https://img.shields.io/maven-central/v/com.spandigital/cel2sql4j)](https://central.sonatype.com/artifact/com.spandigital/cel2sql4j)
@@ -34,7 +37,7 @@ A Java library that converts [CEL (Common Expression Language)](https://cel.dev/
 
 ```kotlin
 dependencies {
-    implementation("com.spandigital:cel2sql4j:1.0.0-SNAPSHOT")
+    implementation("com.spandigital:cel2sql4j:0.16.0")
 }
 ```
 
@@ -42,7 +45,7 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'com.spandigital:cel2sql4j:1.0.0-SNAPSHOT'
+    implementation 'com.spandigital:cel2sql4j:0.16.0'
 }
 ```
 
@@ -52,7 +55,7 @@ dependencies {
 <dependency>
     <groupId>com.spandigital</groupId>
     <artifactId>cel2sql4j</artifactId>
-    <version>1.0.0-SNAPSHOT</version>
+    <version>0.16.0</version>
 </dependency>
 ```
 
@@ -339,7 +342,7 @@ only where CEL fails, and so is the comparison ("Comparisons with true and false
 | `!("a" in string_list)` | `NOT ('a' = ANY(string_list))` | SQLite and DuckDB, whose forms are false for a NULL list, guard it: `NOT (CASE WHEN string_list IS NOT NULL THEN 'a' = ANY(string_list) END)` |
 | `(page.title == "home") != true` | `(page->>'title' = 'home') != TRUE` | `== true/false` too below the top; a boolean column keeps `IS [NOT] TRUE/FALSE` |
 
-Up to 0.15.0 these were the plain operators, `COALESCE(ARRAY_LENGTH(x, 1), 0)` and `IS [NOT]
+Up to cel2sql4j 0.15.0 these were the plain operators, `COALESCE(ARRAY_LENGTH(x, 1), 0)` and `IS [NOT]
 TRUE`, which select rows CEL does not where a column or a list is NULL.
 
 A conditional `c ? a : b` is `CASE c WHEN TRUE THEN a WHEN FALSE THEN b END` on every dialect, so
@@ -416,7 +419,7 @@ ConvertResult res = Cel2Sql.convertParameterized(ast, opts -> opts
 > at least 1e-4 and less than 1e15 (`2.0`, `0.0001`, `10000000.0`, `999999999999999.0`), and
 > otherwise with a lower-case exponent (`1e15`, `-1.5e16`, `9.999e-5`, `5e-324`), however the
 > CEL source spells it (`1.0e7` is `10000000.0`, `1E21` is `1e21`). This is the rule of the
-> conformance suite's `SPEC.md`, "Double literals"; up to 0.8.0 the text was Java's
+> conformance suite's `SPEC.md`, "Double literals"; up to cel2sql4j 0.8.0 the text was Java's
 > `Double.toString`, as in `1.0E7`. A point makes the literal an exact `DECIMAL` on MySQL, DuckDB
 > and Spark, so a product of two literals is decimal arithmetic there (see `SPEC.md`). With
 > parameters a double is a bound `Double`, unchanged.
@@ -441,16 +444,16 @@ something else there:
 | `tags + string_list` (lists) | MySQL | `JSON_MERGE_PRESERVE(tags, string_list)` | Lists are JSON arrays there, and `\|\|` is logical OR |
 | `name.matches("(?i)^alice$")` | MySQL, BigQuery | `REGEXP_LIKE(name, '^alice$', 'i')`, `REGEXP_CONTAINS(name, '(?i)^alice$')` | MySQL's `REGEXP` follows the column's collation, which may compare case-sensitively; `REGEXP_CONTAINS` has no match option and reads the flag in the pattern |
 | `name.matches(pattern)` (not a literal) | all with regex | `name ~ pattern`, `name REGEXP pattern`, `regexp_matches(name, pattern)`, `REGEXP_CONTAINS(name, pattern)`, `name RLIKE pattern` | The pattern is passed unchanged, with the operator each dialect uses for a literal pattern; it cannot be checked or translated |
-| `name.split(" ")` | PostgreSQL | `regexp_split_to_array(name, '***=' \|\| ' ')` | The director `***=` makes the delimiter a literal string. `STRING_TO_ARRAY` gives `{}` for an empty string and `{s}` for an empty delimiter, where CEL gives `[""]` and the characters; the delimiter is concatenated, so it is written and bound as elsewhere. Up to 0.15.0 the split was `STRING_TO_ARRAY` |
-| `name.split(" ").size()` | PostgreSQL, DuckDB, BigQuery, Spark | `CARDINALITY(regexp_split_to_array(name, '***=' \|\| ' '))`, `array_length(STRING_SPLIT(name, ' '))`, `ARRAY_LENGTH(SPLIT(name, ' '))`, `size(split(name, ' '))` | The split of a NULL string is NULL, and so is its length, as CEL fails on `null.split()`; unlike the length of a stored array, it takes no `COALESCE(..., 0)` (with a limit too). PostgreSQL's `ARRAY_LENGTH(a, 1)` is NULL for an empty array, `CARDINALITY` 0. Up to 0.13.0 the length was wrapped in `COALESCE(..., 0)`, so `name.split(" ").size() == 0` selected a row whose name is NULL |
+| `name.split(" ")` | PostgreSQL | `regexp_split_to_array(name, '***=' \|\| ' ')` | The director `***=` makes the delimiter a literal string. `STRING_TO_ARRAY` gives `{}` for an empty string and `{s}` for an empty delimiter, where CEL gives `[""]` and the characters; the delimiter is concatenated, so it is written and bound as elsewhere. Up to cel2sql4j 0.15.0 the split was `STRING_TO_ARRAY` |
+| `name.split(" ").size()` | PostgreSQL, DuckDB, BigQuery, Spark | `CARDINALITY(regexp_split_to_array(name, '***=' \|\| ' '))`, `array_length(STRING_SPLIT(name, ' '))`, `ARRAY_LENGTH(SPLIT(name, ' '))`, `size(split(name, ' '))` | The split of a NULL string is NULL, and so is its length, as CEL fails on `null.split()`; unlike the length of a stored array, it takes no `COALESCE(..., 0)` (with a limit too). PostgreSQL's `ARRAY_LENGTH(a, 1)` is NULL for an empty array, `CARDINALITY` 0. Up to cel2sql4j 0.13.0 the length was wrapped in `COALESCE(..., 0)`, so `name.split(" ").size() == 0` selected a row whose name is NULL |
 | `name.split(" ")` | MySQL, SQLite | `ConversionException` | Neither has a function that splits a string into an array |
-| `name.split(" ", n)` | PostgreSQL, DuckDB, BigQuery, Spark | `n` < 0: the split without a limit; 0: `CASE WHEN name IS NOT NULL THEN ARRAY[]::text[] END`; 1: `CASE WHEN name IS NOT NULL THEN ARRAY[name] END`; 2 or more: `CASE WHEN CARDINALITY(A) > n THEN (A)[1:n-1] \|\| ARRAY_TO_STRING((A)[n:], ' ') ELSE A END`, `A` the split (DuckDB and BigQuery alike; Spark `split(name, ' ', n)`) | As CEL, the last piece holds the rest of the string and a negative limit is no limit. The limit must be an integer literal (anything else is refused) and is never bound; the delimiter is bound each time it is written. Indexed, the `CASE` is in parentheses. Up to 0.14.0 the first `n` pieces were taken, `[1:n]` |
+| `name.split(" ", n)` | PostgreSQL, DuckDB, BigQuery, Spark | `n` < 0: the split without a limit; 0: `CASE WHEN name IS NOT NULL THEN ARRAY[]::text[] END`; 1: `CASE WHEN name IS NOT NULL THEN ARRAY[name] END`; 2 or more: `CASE WHEN CARDINALITY(A) > n THEN (A)[1:n-1] \|\| ARRAY_TO_STRING((A)[n:], ' ') ELSE A END`, `A` the split (DuckDB and BigQuery alike; Spark `split(name, ' ', n)`) | As CEL, the last piece holds the rest of the string and a negative limit is no limit. The limit must be an integer literal (anything else is refused) and is never bound; the delimiter is bound each time it is written. Indexed, the `CASE` is in parentheses. Up to cel2sql4j 0.14.0 the first `n` pieces were taken, `[1:n]` |
 | `tags + string_list` (lists) | SQLite | `ConversionException` | A list is JSON text there and SQLite has no function that joins two JSON arrays; `\|\|` would join the text, `[1][2,3]` |
 | `name.reverse()`, `name.lastIndexOf(s)` | SQLite | `ConversionException` | SQLite has no `REVERSE` |
 | `name.lastIndexOf("o", 3)` | all but SQLite | `CASE WHEN LENGTH(name) > 3 AND POSITION(REVERSE('o') IN REVERSE(SUBSTRING(name, 1, 3 + LENGTH('o')))) > 0 THEN LENGTH(SUBSTRING(…)) - POSITION(…) - LENGTH('o') + 1 ELSE -1 END` | The last match that starts at or before the offset, so the prefix searched runs on past it by the length of the substring; an offset at or past the end gives -1, as in CEL |
-| `name.lastIndexOf("o", -1)` | all | `ConversionException` (invalid arguments) | A negative offset is an error in CEL. Up to 0.6.0 it converted, to SQL that selected rows |
+| `name.lastIndexOf("o", -1)` | all | `ConversionException` (invalid arguments) | A negative offset is an error in CEL. Up to cel2sql4j 0.6.0 it converted, to SQL that selected rows |
 | `name.indexOf("o", 3)` | all | `CASE WHEN POSITION('o' IN SUBSTRING(name, 4)) > 0 THEN POSITION('o' IN SUBSTRING(name, 4)) + 3 - 1 ELSE -1 END` | The first match that starts at or after the offset. A literal offset is folded into the position; any other is `offset + 1` (PostgreSQL: `CAST(offset AS INTEGER) + 1`). An offset at or past the end gives -1 |
-| `name.indexOf("o", -1)` | all | `ConversionException` (invalid arguments) | A negative offset is an error in CEL. Up to 0.7.0 it converted, to SQL that selected rows |
+| `name.indexOf("o", -1)` | all | `ConversionException` (invalid arguments) | A negative offset is an error in CEL. Up to cel2sql4j 0.7.0 it converted, to SQL that selected rows |
 | `name.substring(size(name) - 2, size(name))` | all | `SUBSTRING(name, LENGTH(name) - 2 + 1, LENGTH(name) - (LENGTH(name) - 2))` (PostgreSQL: each bound `CAST(… AS INTEGER)`) | A start that is not a literal is subtracted whole in the length |
 | `name.indexOf("o")` | SQLite, BigQuery | `INSTR(name, 'o')`, `STRPOS(name, 'o')` inside the `CASE` | Neither has `POSITION(… IN …)` |
 | `name.startsWith(p)` (not a literal) | all | `name LIKE REPLACE(REPLACE(REPLACE(p, '\', '\\'), '%', '\%'), '_', '\_') \|\| '%' ESCAPE …` (`CONCAT(…, '%')` on MySQL) | The prefix's `LIKE` metacharacters are escaped at run time; `POSITION` does not exist on SQLite |
@@ -567,7 +570,7 @@ cel2sql4j enforces several caps to keep generated SQL safe and bounded:
 
 ```bash
 # Clone the repository
-git clone https://github.com/spandigital/cel2sql4j.git
+git clone https://github.com/SPANDigital/cel2sql4j.git
 cd cel2sql4j
 
 # Build
@@ -585,7 +588,7 @@ cd cel2sql4j
 ## Conformance suite
 
 cel2sql4j is tested against [cel2sql-conformance](https://github.com/SPANDigital/cel2sql-conformance),
-the test cases it shares with the Go original and the .NET and Python ports. Each case is a CEL
+the test cases it shares with the rest of [the cel2sql family](#the-cel2sql-family). Each case is a CEL
 expression, the SQL it must become on each dialect, and the rows that SQL must select on a real
 database. The suite's `SPEC.md` defines the format and what a runner must do.
 
@@ -612,9 +615,23 @@ missing one. The OpenSearch rows checks
 are opt-in, since the node is large and slow to start: the suite's `fixtures/opensearch` indices are
 loaded into it, and a query that the SQL plugin runs only on its legacy engine fails.
 
-## Origin
+## Contributing
 
-This library is a Java port of [cel2sql](https://github.com/spandigital/cel2sql), originally written in Go. It preserves the same API design, dialect coverage, and test cases.
+Issues and pull requests are welcome on [GitHub](https://github.com/SPANDigital/cel2sql4j). Run `./gradlew build` and `./gradlew integrationTest` before opening a pull request (see [Building from Source](#building-from-source) and [Conformance suite](#conformance-suite)). `conformance/cases/`, `environments.yaml` and `fixtures/` are a copy of the suite and are never edited here: if a case looks wrong, report it to [cel2sql-conformance](https://github.com/SPANDigital/cel2sql-conformance).
+
+## The cel2sql family
+
+cel2sql is implemented in five languages. Every implementation converts CEL to SQL for the same seven dialects — PostgreSQL, MySQL, SQLite, DuckDB, BigQuery, Spark and OpenSearch — and is held to the same [conformance suite](https://github.com/SPANDigital/cel2sql-conformance): each case is a CEL expression, the SQL it must become on each dialect, and the rows that SQL must select on a real database.
+
+| Language | Repository | Package | Install |
+|---|---|---|---|
+| Go (the original) | [cel2sql](https://github.com/SPANDigital/cel2sql) | [`github.com/spandigital/cel2sql/v4`](https://pkg.go.dev/github.com/spandigital/cel2sql/v4) | `go get github.com/spandigital/cel2sql/v4` |
+| Python | [pycel2sql](https://github.com/SPANDigital/pycel2sql) | [`pycel2sql`](https://pypi.org/project/pycel2sql/) | `pip install pycel2sql` |
+| Java — this library | [cel2sql4j](https://github.com/SPANDigital/cel2sql4j) | [`com.spandigital:cel2sql4j`](https://central.sonatype.com/artifact/com.spandigital/cel2sql4j) | Gradle or Maven, see the cel2sql4j README |
+| .NET | [Cel2Sql.NET](https://github.com/SPANDigital/Cel2Sql.NET) | `Cel2Sql` (not yet on NuGet) | build from source |
+| Rust | [cel2sql-rs](https://github.com/SPANDigital/cel2sql-rs) | `cel2sql` (in development) | not yet on crates.io |
+
+This library pins suite [v0.16.0](https://github.com/SPANDigital/cel2sql-conformance/releases/tag/v0.16.0) in `conformance/VERSION` and passes every case. See how every implementation does on each case on the [parity page](https://spandigital.github.io/cel2sql-conformance/parity.html), and this library's known gaps in [`conformance/gaps.yaml`](conformance/gaps.yaml).
 
 ## License
 
