@@ -245,6 +245,9 @@ class Converter {
     // The ids of the operands of a NOT that is at the top (topExprs). On MySQL TRUE IN (...) is
     // written bare only there (see Dialect.anyOfSubqueryNeedsTruthTest).
     private final Set<Long> topNotOperands = new java.util.HashSet<>();
+    // The ids of the conditions of the conditionals being written. On OpenSearch == of a column
+    // is null-safe there only (Dialect.nullSafeEqualsInConditionalOnly).
+    private final Set<Long> conditionalConditions = new java.util.HashSet<>();
     // How many of the expressions being written, where the dialect writes exists() as a field
     // predicate (OpenSearch), have their value taken rather than run as a query: a conditional,
     // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
@@ -987,14 +990,18 @@ class Converter {
         }
 
         // Handle boolean comparisons: IS TRUE / IS NOT TRUE / IS FALSE / IS NOT FALSE
-        if (isBoolLiteral(rhs)) {
-            dialect.writeBoolComparison(str, () -> visitComparisonOperand(expr, lhs, true),
-                    rhs.constant().booleanValue(), !isEquals);
-            return;
-        }
-        if (isBoolLiteral(lhs)) {
-            dialect.writeBoolComparison(str, () -> visitComparisonOperand(expr, rhs, true),
-                    lhs.constant().booleanValue(), !isEquals);
+        boolean top = topExprs.contains(expr.id());
+        if (isBoolLiteral(rhs) || isBoolLiteral(lhs)) {
+            CelExpr operand = isBoolLiteral(rhs) ? lhs : rhs;
+            boolean value = (isBoolLiteral(rhs) ? rhs : lhs).constant().booleanValue();
+            if (isConditionExpression(operand) && (!isEquals || !top)) {
+                // A condition that is not a column is NULL only where CEL fails, and so must the
+                // comparison be: (e) != TRUE wherever it is, (e) = TRUE below the top (SPEC.md,
+                // "Comparisons with true and false"). e is the whole of its parentheses.
+                dialect.writeConditionBoolComparison(str, () -> visitWhole(operand), value, !isEquals);
+                return;
+            }
+            dialect.writeBoolComparison(str, () -> visitComparisonOperand(expr, operand, true), value, !isEquals);
             return;
         }
 
@@ -1002,11 +1009,148 @@ class Converter {
         // first (SPEC.md, "Missing keys and JSON null"): CEL's null == "x" is false and
         // null != "x" true, where SQL gives NULL.
         CelExpr dyn = jsonNullOperand(lhs, rhs);
-        if (dyn != null && (!isEquals || !topExprs.contains(expr.id()))) {
+        if (dyn != null && (!isEquals || !top)) {
             writeJSONNullGuarded(dyn, !isEquals, () -> writeEquality(expr, lhs, rhs, isEquals));
             return;
         }
+
+        // A column or an element of a list of scalars, whose NULL is CEL's null, compared with a
+        // literal or another such value: != is null-safe wherever it is, and == below the top
+        // (SPEC.md, "NULL columns"), where FALSE and NULL do not select the same rows.
+        if (nullSafeOperands(lhs, rhs)) {
+            SqlWriter writeLHS = () -> visitComparisonOperand(expr, lhs, true);
+            SqlWriter writeRHS = () -> visitComparisonOperand(expr, rhs, false);
+            if (!isEquals) {
+                dialect.writeNullSafeNotEquals(str, writeLHS, writeRHS);
+                return;
+            }
+            boolean below = dialect.nullSafeEqualsInConditionalOnly()
+                    ? conditionalConditions.contains(expr.id())
+                    : !top;
+            if (below) {
+                dialect.writeNullSafeEquals(str, writeLHS, writeRHS);
+                return;
+            }
+        }
         writeEquality(expr, lhs, rhs, isEquals);
+    }
+
+    /**
+     * Writes {@code expr}, an operand of a comparison ({@link #valueDepth}), as a whole expression
+     * ({@link #wholeExpr}): nothing precedes it inside the parentheses the dialect writes.
+     */
+    private void visitWhole(CelExpr expr) throws ConversionException {
+        CelExpr outer = wholeExpr;
+        wholeExpr = expr;
+        valueDepth++;
+        try {
+            visit(expr);
+        } finally {
+            valueDepth--;
+            wholeExpr = outer;
+        }
+    }
+
+    /**
+     * Whether {@code expr} is a condition that is not a column: a comparison, a logical operator,
+     * a function or method of type {@code bool}, a comprehension or a conditional. It is NULL only
+     * where CEL fails (SPEC.md, "Comparisons with true and false"). A boolean column, a JSON value
+     * and an index are not.
+     */
+    private boolean isConditionExpression(CelExpr expr) {
+        if (expr.getKind() == Kind.COMPREHENSION) {
+            return true;
+        }
+        return expr.getKind() == Kind.CALL && !INDEX.equals(expr.call().function()) && isBoolType(getType(expr));
+    }
+
+    /**
+     * Whether {@code expr} is a value whose NULL is CEL's {@code null} (SPEC.md, "NULL columns"): a
+     * column, that is a variable of the environment or a field of a row-typed variable
+     * ({@code product.name}) that is not JSON, or the element of a comprehension over a list of
+     * scalars (one whose elements are not JSON values, {@link #jsonElementVars}). Decided by the
+     * CEL type first: a column has a scalar type, a row-typed variable a struct type; then by the
+     * schema and the JSON variables, which make a field a JSON value.
+     */
+    private boolean isNullableColumn(CelExpr expr) {
+        if (expr.getKind() == Kind.IDENT) {
+            String name = expr.ident().name();
+            if (iterVars.contains(name)) {
+                if (isJSONElementVar(name)) {
+                    return false;
+                }
+                CelType type = getType(expr);
+                return type == null || type.kind() == CelKind.DYN || isScalarType(type);
+            }
+            return !jsonVariables.contains(name) && isScalarType(getType(expr)) && !isSchemaJSONColumn(name);
+        }
+        if (expr.getKind() != Kind.SELECT || expr.select().testOnly() || !isScalarType(getType(expr))) {
+            return false;
+        }
+        if (shouldUseJSONPath(expr) || isSchemaJSONValue(expr)) {
+            return false;
+        }
+        return isFieldOfRowVariable(expr);
+    }
+
+    /**
+     * Whether the select chain {@code expr} is a field of a row-typed variable: every operand down
+     * to the root is of a struct type, and the root is a variable, not a comprehension's element
+     * or a JSON variable.
+     */
+    private boolean isFieldOfRowVariable(CelExpr expr) {
+        CelExpr cur = expr;
+        while (cur.getKind() == Kind.SELECT) {
+            CelExpr operand = cur.select().operand();
+            CelType operandType = getType(operand);
+            if (operandType == null || operandType.kind() != CelKind.STRUCT) {
+                return false;
+            }
+            cur = operand;
+        }
+        return cur.getKind() == Kind.IDENT && !iterVars.contains(cur.ident().name())
+                && !jsonVariables.contains(cur.ident().name());
+    }
+
+    /** Whether a schema declares a column {@code name} as JSON (a variable that is a JSON column). */
+    private boolean isSchemaJSONColumn(String name) {
+        if (schemas == null) {
+            return false;
+        }
+        for (Schema schema : schemas.values()) {
+            Optional<FieldSchema> field = schema.findField(name);
+            if (field.isPresent()) {
+                return field.get().isJSON() || field.get().isJSONB();
+            }
+        }
+        return false;
+    }
+
+    /** Whether {@code type} is a scalar CEL type: a string, a number, bytes, a bool, a timestamp or a duration. */
+    private static boolean isScalarType(CelType type) {
+        if (type == null) {
+            return false;
+        }
+        return switch (type.kind()) {
+            case STRING, INT, UINT, DOUBLE, BYTES, BOOL, TIMESTAMP, DURATION -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Whether a comparison of {@code lhs} and {@code rhs} is written null-safe (SPEC.md, "NULL
+     * columns"): one is a column or an element ({@link #isNullableColumn}) and the other a literal
+     * other than {@code null} or a boolean, or another such value.
+     */
+    private boolean nullSafeOperands(CelExpr lhs, CelExpr rhs) {
+        boolean lhsColumn = isNullableColumn(lhs);
+        boolean rhsColumn = isNullableColumn(rhs);
+        return (lhsColumn && (rhsColumn || isValueLiteral(rhs))) || (rhsColumn && isValueLiteral(lhs));
+    }
+
+    /** Whether {@code expr} is a literal other than {@code null} or a boolean. */
+    private boolean isValueLiteral(CelExpr expr) {
+        return expr.getKind() == Kind.CONSTANT && !isNullLiteral(expr) && !isBoolLiteral(expr);
     }
 
     /** {@code lhs = rhs} or {@code lhs != rhs}, a JSON number converted. */
@@ -1252,16 +1396,37 @@ class Converter {
 
         valueDepth++;
         try {
+            conditionalConditions.add(condition.id());
             str.append("CASE ");
             visitPredicate(condition);
             str.append(" WHEN TRUE THEN ");
-            visit(trueExpr);
+            visitConditionalBranch(trueExpr, falseExpr);
             str.append(" WHEN FALSE THEN ");
-            visit(falseExpr);
+            visitConditionalBranch(falseExpr, trueExpr);
             str.append(" END");
         } finally {
             valueDepth--;
         }
+    }
+
+    /**
+     * Writes a branch of a conditional. An integer literal next to a branch that is not one goes
+     * through {@link Dialect#writeConditionalIntLiteral} ({@code CAST(n AS LONG)} on OpenSearch;
+     * SPEC.md, "Conditionals").
+     */
+    private void visitConditionalBranch(CelExpr branch, CelExpr other) throws ConversionException {
+        if (isIntLiteral(branch) && !isIntLiteral(other)) {
+            dialect.writeConditionalIntLiteral(str, () -> visit(branch));
+            return;
+        }
+        visit(branch);
+    }
+
+    /** Whether {@code expr} is an int or uint literal. */
+    private static boolean isIntLiteral(CelExpr expr) {
+        return expr.getKind() == Kind.CONSTANT
+                && (expr.constant().getKind() == CelConstant.Kind.INT64_VALUE
+                    || expr.constant().getKind() == CelConstant.Kind.UINT64_VALUE);
     }
 
     // ========================================================================
@@ -1461,14 +1626,22 @@ class Converter {
                     + "or strings on the " + dialect.name() + " dialect");
         }
         List<CelExpr> elements = collection.list().elements();
+        boolean column = isNullableColumn(elem);
         SqlWriter writeConjunction = () -> {
             for (int i = 0; i < elements.size(); i++) {
                 if (i > 0) {
                     str.append(" AND ");
                 }
+                CelExpr element = elements.get(i);
+                if (column) {
+                    // NOT x = a selects a missing x, as CEL's null != a is true (SPEC.md, "NULL
+                    // columns").
+                    dialect.writeNullSafeNotEquals(str, () -> visitInElement(in, elem), () -> visit(element));
+                    continue;
+                }
                 visitInElement(in, elem);
                 str.append(" != ");
-                visit(elements.get(i));
+                visit(element);
             }
         };
         if (isDynJSONValue(elem)) {
@@ -1657,6 +1830,29 @@ class Converter {
             return;
         }
 
+        // A column or an element in a literal list below the top: CEL's null in [...] is false,
+        // where SQL's membership is NULL (SPEC.md, "NULL columns").
+        if (!top && collection.getKind() == Kind.LIST && isNullableColumn(elem)
+                && !dialect.literalListMembershipIsNullSafe()) {
+            str.append("CASE WHEN ");
+            visitInElement(expr, elem);
+            str.append(" IS NULL THEN FALSE ELSE ");
+            writeIn(expr, elem, collection, true);
+            str.append(" END");
+            return;
+        }
+
+        // Membership in a native list column away from the top, where the dialect's form is
+        // false, not NULL, for a NULL list (SPEC.md, "NULL list columns").
+        if (!top && dialect.listColumnMembershipNeedsGuard() && isNativeListColumn(collection)) {
+            str.append("CASE WHEN ");
+            visit(collection);
+            str.append(" IS NOT NULL THEN ");
+            writeIn(expr, elem, collection, true);
+            str.append(" END");
+            return;
+        }
+
         // Check if the collection is a regular array field
         if (isListType(collectionType)) {
             // Check for JSON array in schema
@@ -1794,7 +1990,15 @@ class Converter {
         }
         writeJSONKeyListGuard(collection);
         str.append(" THEN ");
-        writeForm.write();
+        if (dialect.jsonArrayMembershipNeedsCoalesce()) {
+            // NULL for a list that holds a JSON null and not the value, where CEL gives false
+            // (SPEC.md, "NULL columns").
+            str.append("COALESCE(");
+            writeForm.write();
+            str.append(", FALSE)");
+        } else {
+            writeForm.write();
+        }
         str.append(" END");
     }
 
@@ -2083,6 +2287,11 @@ class Converter {
         }
         if (isListType(targetType)) {
             int dimension = getArrayDimension(target);
+            if (dimension == 1 && isNativeListColumn(target)) {
+                // NULL for a NULL list, as CEL fails on size(null) (SPEC.md, "NULL list columns").
+                dialect.writeListColumnLength(str, () -> visit(target));
+                return;
+            }
             dialect.writeArrayLength(str, dimension, () -> visit(target));
             return;
         }
@@ -2392,7 +2601,7 @@ class Converter {
     }
 
     /**
-     * Converts {@code str.split(delim)} to the dialect's split ({@code STRING_TO_ARRAY(str, delim)}
+     * Converts {@code str.split(delim)} to the dialect's split ({@code regexp_split_to_array(str, '***=' || delim)}
      * on PostgreSQL), and {@code str.split(delim, n)} as the conformance suite's SPEC.md,
      * "Splitting a string", says: the limit decides the form, so it must be an integer literal,
      * written as a number and never bound. A negative limit is no limit; 0 is the empty list and
@@ -3011,7 +3220,7 @@ class Converter {
                 switch (kind) {
                     case ALL -> writeExistsOrAll(comp, true, expr.id());
                     case EXISTS -> writeExistsOrAll(comp, false, expr.id());
-                    case EXISTS_ONE -> visitComprehensionExistsOne(comp);
+                    case EXISTS_ONE -> visitComprehensionExistsOne(comp, expr.id());
                     case MAP -> visitComprehensionMap(comp);
                     case FILTER -> visitComprehensionFilter(comp);
                     default -> throw new ConversionException(
@@ -3096,6 +3305,11 @@ class Converter {
             // A missing list and an empty one both have no values, and the must_not of NOT
             // selects both (SPEC.md, "Missing keys and JSON null").
             throw unsupportedComprehension("a negated exists() over a list read from a JSON key");
+        }
+        if (negated && isNativeListColumn(range)) {
+            // A NULL list and an empty one both have no values, and the must_not of NOT selects
+            // both (SPEC.md, "NULL list columns").
+            throw unsupportedComprehension("a negated exists() over a list column");
         }
         ElementComparison comparison = elementComparison(iterVar, predicate);
         if (comparison == null || !isFieldPath(range)) {
@@ -3550,14 +3764,14 @@ class Converter {
         CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
         boolean top = !isAll && topExprs.contains(id);
         boolean anyOf = !top && jsonElementsOf(comp) != null;
-        boolean guard = !top && isJSONKeyList(iterRange);
+        boolean guard = !top && isNullableList(iterRange);
         boolean parens = notOperands.contains(id) && (anyOf || guard);
         if (parens) {
             str.append('(');
         }
         if (guard) {
             str.append("CASE WHEN ");
-            writeJSONKeyListGuard(iterRange);
+            writeNullableListGuard(iterRange);
             str.append(" THEN ");
         }
         if (anyOf) {
@@ -3597,19 +3811,93 @@ class Converter {
     }
 
     /**
-     * Converts list.exists_one(x, predicate) to:
-     * (SELECT COUNT(*) FROM UNNEST(list) AS x WHERE predicate) = 1
+     * Converts list.exists_one(x, predicate) to
+     * {@code (SELECT COUNT(*) FROM UNNEST(list) AS x WHERE predicate) = 1}; {@code id} is the
+     * comprehension's.
+     *
+     * <p>Over a list of objects whose predicate reads a field of the element
+     * ({@link #jsonElementsOf}), wherever it is, {@code (SELECT CASE WHEN COUNT(*) = COUNT(p) THEN
+     * COUNT(CASE WHEN p THEN 1 END) = 1 END FROM <source>)}: NULL unless {@code p} is not NULL on
+     * every element, as CEL fails if it fails on any; {@code p} is written, and its parameters
+     * bound, twice. Away from the top a list that may be NULL ({@link #isNullableList}) is guarded
+     * as {@code exists()} is (SPEC.md, "Missing keys and JSON null", "NULL list columns").</p>
      */
-    private void visitComprehensionExistsOne(CelComprehension comp) throws ConversionException {
+    private void visitComprehensionExistsOne(CelComprehension comp, long id) throws ConversionException {
         CelExpr iterRange = comp.iterRange();
         String iterVar = comp.iterVar();
         CelExpr predicate = extractExistsOnePredicate(comp.loopStep());
+        boolean guard = !topExprs.contains(id) && isNullableList(iterRange);
+        boolean parens = guard && notOperands.contains(id);
+        if (parens) {
+            str.append('(');
+        }
+        if (guard) {
+            str.append("CASE WHEN ");
+            writeNullableListGuard(iterRange);
+            str.append(" THEN ");
+        }
+        if (jsonElementsOf(comp) != null) {
+            str.append("(SELECT CASE WHEN COUNT(*) = COUNT(");
+            visitSelectedPredicate(iterVar, predicate);
+            str.append(") THEN COUNT(CASE WHEN ");
+            visitSelectedPredicate(iterVar, predicate);
+            str.append(" THEN 1 END) = 1 END FROM ");
+            writeComprehensionSource(iterRange, iterVar);
+            str.append(')');
+        } else {
+            str.append("(SELECT COUNT(*) FROM ");
+            writeComprehensionSource(iterRange, iterVar);
+            str.append(" WHERE ");
+            visitConditionWithElement(iterVar, predicate, true);
+            str.append(") = 1");
+        }
+        if (guard) {
+            str.append(" END");
+        }
+        if (parens) {
+            str.append(')');
+        }
+    }
 
-        str.append("(SELECT COUNT(*) FROM ");
-        writeComprehensionSource(iterRange, iterVar);
-        str.append(" WHERE ");
-        visitConditionWithElement(iterVar, predicate, true);
-        str.append(") = 1");
+    /**
+     * Whether {@code list} is NULL where CEL fails: a list read from a JSON key
+     * ({@link #isJSONKeyList}; SPEC.md, "Missing keys and JSON null"), or a native list column
+     * ({@link #isNativeListColumn}) where the dialect stores NULL lists
+     * ({@link Dialect#listColumnsCanBeNull}; SPEC.md, "NULL list columns").
+     */
+    private boolean isNullableList(CelExpr list) {
+        return isJSONKeyList(list) || (isNativeListColumn(list) && dialect.listColumnsCanBeNull());
+    }
+
+    /** Writes {@code <list> IS NOT NULL} for a list that {@link #isNullableList}. */
+    private void writeNullableListGuard(CelExpr list) throws ConversionException {
+        if (isJSONKeyList(list)) {
+            writeJSONKeyListGuard(list);
+            return;
+        }
+        visit(list);
+        str.append(" IS NOT NULL");
+    }
+
+    /**
+     * Whether {@code expr} is a column of a native list type (SPEC.md, "NULL list columns"): a
+     * variable of list type that is not a comprehension's element or a JSON variable, or a field of
+     * a row-typed variable, of list type, that the schema does not declare JSON. A repeated JSON
+     * column ({@code product.tags}) is not one.
+     */
+    private boolean isNativeListColumn(CelExpr expr) {
+        if (!isListType(getType(expr))) {
+            return false;
+        }
+        if (expr.getKind() == Kind.IDENT) {
+            String name = expr.ident().name();
+            return !iterVars.contains(name) && !jsonVariables.contains(name) && !isSchemaJSONColumn(name);
+        }
+        if (expr.getKind() != Kind.SELECT || expr.select().testOnly()
+                || shouldUseJSONPath(expr) || isSchemaJSONValue(expr)) {
+            return false;
+        }
+        return isFieldOfRowVariable(expr);
     }
 
     /**

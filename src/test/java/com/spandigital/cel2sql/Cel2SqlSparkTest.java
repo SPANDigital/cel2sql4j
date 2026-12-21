@@ -39,7 +39,7 @@ class Cel2SqlSparkTest {
 
             // Arrays: array_contains / COALESCE(size).
             Arguments.of("array_membership","\"x\" in tags",             "array_contains(tags, 'x')"),
-            Arguments.of("array_size_method","string_list.size()",       "COALESCE(size(string_list), 0)"),
+            Arguments.of("array_size_method","string_list.size()",       "size(string_list)"),
 
             // Timestamps: EXTRACT(... FROM ts), with the dayofweek -1 adjustment.
             Arguments.of("year",            "created_at.getFullYear()",  "EXTRACT(YEAR FROM created_at)"),

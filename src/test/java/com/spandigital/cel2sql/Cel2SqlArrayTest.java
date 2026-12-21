@@ -41,9 +41,9 @@ class Cel2SqlArrayTest {
 
             // size_list_var_method: array size via .size() method
             Arguments.of("size_list_var_method", "string_list.size()", "PostgreSQL", PG,
-                "COALESCE(ARRAY_LENGTH(string_list, 1), 0)"),
+                "CARDINALITY(string_list)"),
             Arguments.of("size_list_var_method", "string_list.size()", "DuckDB", DUCKDB,
-                "COALESCE(array_length(string_list), 0)"),
+                "array_length(string_list)"),
             Arguments.of("size_list_var_method", "string_list.size()", "BigQuery", BQ,
                 "ARRAY_LENGTH(string_list)")
         );

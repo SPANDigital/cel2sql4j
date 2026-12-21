@@ -118,7 +118,8 @@ class DialectSemanticsIntegrationTest {
     void boolToInt(String engine) throws Exception {
         assertSameRows(engine, "int(adult) == 0", "!adult");
         assertSameRows(engine, "int(age > 18) == 1", "age > 18");
-        assertSameRows(engine, "int(adult && active) + age > age", "adult && active");
+        // Row 29's age is NULL, on which CEL fails.
+        assertSameRows(engine, "int(adult && active) + age > age", "adult && active && age >= 0");
         // The other conversions to int still work.
         assertSameRows(engine, "int(\"42\") == 42", "true");
         assertSameRows(engine, "int(created_at) > 0", "true");
@@ -411,7 +412,9 @@ class DialectSemanticsIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"postgresql", "mysql", "duckdb"})
     void listConcatenation(String engine) throws Exception {
-        assertSameRows(engine, "size(tags + string_list) == size(tags) + size(string_list)", "true");
+        // Row 28's lists are NULL, on which CEL fails.
+        assertSameRows(engine, "size(tags + string_list) == size(tags) + size(string_list)",
+            "size(tags) >= 0 && size(string_list) >= 0");
     }
 
     // ===== split() =====
@@ -625,9 +628,10 @@ class DialectSemanticsIntegrationTest {
         assertThat(productIds(engine, "product.attributes.size == \"L\"")).containsExactly(1L);
         // Not != "red": row 5 holds JSON null there, which MySQL's ->> gives as the text 'null'.
         assertThat(productIds(engine, "product.metadata.specs.color == \"blue\"")).containsExactly(2L);
-        assertThat(productIds(engine, "\"toys\" in product.tags")).containsExactly(2L);
-        assertThat(productIds(engine, "size(product.tags) > 1")).containsExactly(1L);
-        assertThat(productIds(engine, "size(product.tags) == 0")).containsExactly(3L, 5L);
+        // Row 7's tags are [null, "toys"].
+        assertThat(productIds(engine, "\"toys\" in product.tags")).containsExactly(2L, 7L);
+        assertThat(productIds(engine, "size(product.tags) > 1")).containsExactly(1L, 7L);
+        assertThat(productIds(engine, "size(product.tags) == 0")).containsExactly(3L, 5L, 6L);
     }
 
     // ===== JSON lists (suite v0.6.0 defect classes, forms the suite does not assert) =====
@@ -642,7 +646,7 @@ class DialectSemanticsIntegrationTest {
             assertThat(productIds(engine, "product." + column + ".exists(i, has(i.sku))"))
                 .as("%s on %s", column, engine).containsExactly(1L, 2L, 5L);
             assertThat(productIds(engine, "product." + column + ".all(i, has(i.sku))"))
-                .as("%s on %s", column, engine).containsExactly(1L, 2L, 3L, 5L);
+                .as("%s on %s", column, engine).containsExactly(1L, 2L, 3L, 5L, 7L);
         }
     }
 
@@ -652,7 +656,8 @@ class DialectSemanticsIntegrationTest {
     void comprehensionOverADynJsonList(String engine) throws Exception {
         assertThat(productIds(engine, "product.metadata.specs.finishes.exists(f, f == \"matte\")")).containsExactly(1L);
         assertThat(productIds(engine, "product.attributes.specs.finishes.exists(f, f == \"matte\")")).containsExactly(2L);
-        assertThat(productIds(engine, "product.metadata.labels.exists_one(l, l == \"new\")")).containsExactly(1L);
+        // Row 7's labels are [null, "new"].
+        assertThat(productIds(engine, "product.metadata.labels.exists_one(l, l == \"new\")")).containsExactly(1L, 7L);
     }
 
     /**
@@ -699,7 +704,8 @@ class DialectSemanticsIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
     void jsonValueByIndexInAList(String engine) throws Exception {
-        assertThat(ids(engine, "!(page[\"title\"] in [\"home\", \"about\"])")).containsExactly(17L);
+        // Row 27's title is the empty string.
+        assertThat(ids(engine, "!(page[\"title\"] in [\"home\", \"about\"])")).containsExactly(17L, 27L);
     }
 
     /**
@@ -720,7 +726,8 @@ class DialectSemanticsIntegrationTest {
     @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
     void likeOfAJsonAccessAfterAnOperator(String engine) throws Exception {
         assertSameRows(engine, "age > 1 && page.title.startsWith(\"h\")", "page.title == \"home\"");
-        assertSameRows(engine, "!page.title.endsWith(\"t\")", "page.title == \"home\"");
+        // Row 27's title is the empty string.
+        assertSameRows(engine, "!page.title.endsWith(\"t\")", "page.title == \"home\" || page.title == \"\"");
         assertSameRows(engine, "age > 1 || page.title.endsWith(\"t\")", "age > 1");
     }
 
@@ -731,6 +738,7 @@ class DialectSemanticsIntegrationTest {
      * the positions the suite does not assert: under one or two NOTs, under AND and OR below a
      * NOT, compared with a boolean, and as the condition of a conditional. Row 4's only item has
      * no qty, where CEL fails, so no form may select it unless CEL's && or || decides without it.
+     * Row 6 has an item with qty 7 and one without (exists() true, all() an error), row 7 none.
      * On MySQL 8.0 and 8.4 the TRUE IN and FALSE NOT IN forms are written (form) = TRUE except
      * FALSE NOT IN at the top and TRUE IN under a NOT at the top (a semijoin elsewhere selects
      * nothing); this checks that every shape selects the rows CEL does.
@@ -738,33 +746,51 @@ class DialectSemanticsIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
     void existsAndAllOverObjectsLackingAField(String engine) throws Exception {
-        assertThat(productIds(engine, "!product.items.exists(i, i.qty > 5)")).containsExactly(2L, 3L);
+        assertThat(productIds(engine, "!product.items.exists(i, i.qty > 5)")).containsExactly(2L, 3L, 7L);
         assertThat(productIds(engine, "!product.items.all(i, i.qty < 10)")).containsExactly(1L);
-        assertThat(productIds(engine, "product.items.all(i, i.qty < 10)")).containsExactly(2L, 3L, 5L);
-        assertThat(productIds(engine, "!!product.items.all(i, i.qty < 10)")).containsExactly(2L, 3L, 5L);
+        assertThat(productIds(engine, "product.items.all(i, i.qty < 10)")).containsExactly(2L, 3L, 5L, 7L);
+        assertThat(productIds(engine, "!!product.items.all(i, i.qty < 10)")).containsExactly(2L, 3L, 5L, 7L);
         // Under two NOTs, the second not at the top: NOT NOT (TRUE IN (...)) selects nothing on
         // MySQL 8.0 and 8.4, so TRUE IN is compared with TRUE there (suite v0.14.0).
-        assertThat(productIds(engine, "!(!product.items.exists(i, i.qty > 5))")).containsExactly(1L, 5L);
+        assertThat(productIds(engine, "!(!product.items.exists(i, i.qty > 5))")).containsExactly(1L, 5L, 6L);
         // A conditional whose branch is an exists(): CASE c WHEN TRUE ... is NULL where c is.
         assertThat(productIds(engine,
             "product.items.all(i, i.qty < 10) ? product.items.exists(i, i.qty > 5) : false")).containsExactly(5L);
-        assertThat(productIds(engine, "product.items.exists(i, i.qty > 5) == true")).containsExactly(1L, 5L);
-        assertThat(productIds(engine, "product.items.exists(i, i.qty > 5) == false")).containsExactly(2L, 3L);
+        assertThat(productIds(engine, "product.items.exists(i, i.qty > 5) == true")).containsExactly(1L, 5L, 6L);
+        assertThat(productIds(engine, "product.items.exists(i, i.qty > 5) == false")).containsExactly(2L, 3L, 7L);
         assertThat(productIds(engine, "product.items.all(i, i.qty < 10) == false")).containsExactly(1L);
-        assertThat(productIds(engine, "product.items.all(i, i.qty < 10) == true")).containsExactly(2L, 3L, 5L);
-        assertThat(productIds(engine, "(product.items.exists(i, i.qty > 5) ? 1 : 0) == 1")).containsExactly(1L, 5L);
+        assertThat(productIds(engine, "product.items.all(i, i.qty < 10) == true")).containsExactly(2L, 3L, 5L, 7L);
+        assertThat(productIds(engine, "(product.items.exists(i, i.qty > 5) ? 1 : 0) == 1")).containsExactly(1L, 5L, 6L);
         assertThat(productIds(engine, "(product.items.all(i, i.qty < 10) ? 1 : 0) == 1"))
-            .containsExactly(2L, 3L, 5L);
+            .containsExactly(2L, 3L, 5L, 7L);
         assertThat(productIds(engine, "!(product.name == \"Blank\" || product.items.exists(i, i.qty > 5))"))
-            .containsExactly(2L, 3L);
+            .containsExactly(2L, 3L, 7L);
         assertThat(productIds(engine, "!(product.name == \"Blank\" || !product.items.all(i, i.qty < 10))"))
-            .containsExactly(2L, 3L, 5L);
+            .containsExactly(2L, 3L, 5L, 7L);
         assertThat(productIds(engine, "!(product.name != \"Blank\" && product.items.exists(i, i.qty > 5))"))
-            .containsExactly(2L, 3L, 4L);
+            .containsExactly(2L, 3L, 4L, 7L);
         assertThat(productIds(engine, "product.name != \"Blank\" && !product.items.all(i, i.qty < 10)"))
             .containsExactly(1L);
         assertThat(productIds(engine, "product.name == \"Blank\" || product.items.exists(i, i.qty > 5)"))
-            .containsExactly(1L, 4L, 5L);
+            .containsExactly(1L, 4L, 5L, 6L);
+    }
+
+    /**
+     * NULL columns and NULL list columns (suite v0.16.0) in forms the suite does not assert: two
+     * columns compared (row 29's name and pattern are both NULL, and CEL's null != null is
+     * false), an element in a literal list under the NOT of all() (row 28's list is NULL, where
+     * CEL fails), and exists_one() over a list of objects read from a JSON key, guarded away from
+     * the top (rows 3, 6 and 7 have no variants key; row 5's list is empty).
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"postgresql", "mysql", "sqlite", "duckdb"})
+    void nullColumnsAndListsTheSuiteDoesNotAssert(String engine) throws Exception {
+        Set<Long> allButRow29 = new TreeSet<>(everyone(engine));
+        allButRow29.remove(29L);
+        assertThat(ids(engine, "name != pattern")).isEqualTo(allButRow29);
+        assertThat(ids(engine, "!string_list.all(x, x in [\"a\", \"b\"])")).containsExactly(3L, 15L, 16L);
+        assertThat(productIds(engine, "product.metadata.variants.exists_one(v, v.qty > 1)")).containsExactly(1L, 2L, 4L);
+        assertThat(productIds(engine, "!product.metadata.variants.exists_one(v, v.qty > 1)")).containsExactly(5L);
     }
 
     /**

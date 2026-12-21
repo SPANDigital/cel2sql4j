@@ -132,6 +132,87 @@ public interface Dialect {
     }
 
     /**
+     * Writes the comparison of a condition that is not a column (a comparison, a function, a
+     * comprehension, a conditional) with a boolean literal: {@code e != true} and
+     * {@code e != false} wherever they are, {@code e == true} and {@code e == false} below the
+     * top of the condition (cel2sql-conformance SPEC.md, "Comparisons with true and false").
+     * Such a condition is NULL only where CEL fails, and the comparison must be NULL there too,
+     * which {@code IS [NOT] TRUE} is not. The default is {@code (e) = TRUE}, {@code (e) != FALSE}
+     * and so on, in parentheses since PostgreSQL's comparisons do not associate. OpenSearch writes
+     * the literal in lower case.
+     *
+     * @param value the boolean literal
+     * @param isNot true for {@code !=}
+     */
+    default void writeConditionBoolComparison(StringBuilder w, SqlWriter writeExpr, boolean value, boolean isNot)
+            throws ConversionException {
+        w.append('(');
+        writeExpr.write();
+        w.append(isNot ? ") != " : ") = ").append(value ? "TRUE" : "FALSE");
+    }
+
+    /**
+     * Writes {@code x != v} where {@code x} is a column or an element of a list of scalars, whose
+     * NULL is CEL's {@code null}, and {@code null != v} is true (cel2sql-conformance SPEC.md,
+     * "NULL columns"). The default is {@code x IS DISTINCT FROM v} (PostgreSQL, DuckDB,
+     * BigQuery); MySQL and Spark write {@code NOT (x <=> v)}, SQLite {@code x IS NOT v} and
+     * OpenSearch {@code NOT x = v}, a {@code must_not} query that selects a document with no value.
+     */
+    default void writeNullSafeNotEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        writeLHS.write();
+        w.append(" IS DISTINCT FROM ");
+        writeRHS.write();
+    }
+
+    /**
+     * Writes {@code x == v} below the top of the condition, for {@code x} as in
+     * {@link #writeNullSafeNotEquals}: FALSE, not NULL, for a NULL {@code x}. The default is
+     * {@code x IS NOT DISTINCT FROM v}; MySQL and Spark write {@code x <=> v}, SQLite
+     * {@code x IS v}, and OpenSearch, which uses it only in the condition of a conditional
+     * ({@link #nullSafeEqualsInConditionalOnly}), {@code x IS NOT NULL AND x = v}.
+     */
+    default void writeNullSafeEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        writeLHS.write();
+        w.append(" IS NOT DISTINCT FROM ");
+        writeRHS.write();
+    }
+
+    /**
+     * Whether {@link #writeNullSafeEquals} is used only for the condition of a conditional rather
+     * than wherever {@code ==} is below the top. OpenSearch answers true: under its pushed-down
+     * negation {@code x = v} and {@code NOT x = v} are each other's negation, and only the
+     * condition of a {@code CASE}, which runs as a script, gives NULL for a missing field. The
+     * default is false.
+     */
+    default boolean nullSafeEqualsInConditionalOnly() {
+        return false;
+    }
+
+    /**
+     * Whether membership of a NULL column in a literal list is already false, so that below the
+     * top it needs no {@code CASE WHEN x IS NULL THEN FALSE ELSE ... END}
+     * (cel2sql-conformance SPEC.md, "NULL columns"): MySQL's
+     * {@code JSON_OVERLAPS(JSON_ARRAY(x), ...)}, and OpenSearch, whose negated membership is
+     * {@code NOT x = a AND NOT x = b}. The default is false.
+     */
+    default boolean literalListMembershipIsNullSafe() {
+        return false;
+    }
+
+    /**
+     * Writes an integer literal that is a branch of a conditional whose other branch is not an
+     * integer literal. The default writes it as it is. OpenSearch writes {@code CAST(n AS LONG)}:
+     * the branches of a {@code CASE} must have one type there, and an int column is a
+     * {@code LONG} where a literal is an {@code INTEGER} (cel2sql-conformance SPEC.md,
+     * "Conditionals").
+     */
+    default void writeConditionalIntLiteral(StringBuilder w, SqlWriter writeLiteral) throws ConversionException {
+        writeLiteral.write();
+    }
+
+    /**
      * Writes a condition that is constant whatever the row: a boolean literal that is the whole
      * condition, an operand of {@code AND}/{@code OR}/{@code NOT}, the condition of a conditional
      * or a comprehension's predicate, and membership in or {@code exists()}, {@code exists_one()}
@@ -480,6 +561,38 @@ public interface Dialect {
         writeArrayLength(w, 1, writeSplit);
     }
 
+    /**
+     * Writes {@code size()} of a column of a native list type, NULL for a NULL list as CEL fails
+     * on {@code size(null)}: no {@code COALESCE(..., 0)} (cel2sql-conformance SPEC.md, "NULL list
+     * columns"). The default is {@link #writeSplitLength}, the bare length (PostgreSQL
+     * {@code CARDINALITY(x)}, DuckDB {@code array_length(x)}, BigQuery {@code ARRAY_LENGTH(x)},
+     * Spark {@code size(x)}); MySQL writes {@code JSON_LENGTH(x)} and SQLite
+     * {@code json_array_length(x)}.
+     */
+    default void writeListColumnLength(StringBuilder w, SqlWriter writeList) throws ConversionException {
+        writeSplitLength(w, writeList);
+    }
+
+    /**
+     * Whether a column of a native list type can be NULL, so that {@code all()} over it, and
+     * {@code exists()} and {@code exists_one()} away from the top, are guarded
+     * {@code CASE WHEN x IS NOT NULL THEN ... END} (cel2sql-conformance SPEC.md, "NULL list
+     * columns"). The default is true. BigQuery answers false: it stores no NULL array.
+     */
+    default boolean listColumnsCanBeNull() {
+        return true;
+    }
+
+    /**
+     * Whether membership in a column of a native list type away from the top is guarded
+     * {@code CASE WHEN x IS NOT NULL THEN ... END}, because the dialect's form is false, not NULL,
+     * for a NULL list: SQLite's {@code IN (SELECT value FROM json_each(NULL))} and DuckDB's
+     * {@code = ANY(NULL)} (cel2sql-conformance SPEC.md, "NULL list columns"). The default is false.
+     */
+    default boolean listColumnMembershipNeedsGuard() {
+        return false;
+    }
+
     /** Writes a list index expression with dynamic index. */
     void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException;
 
@@ -637,9 +750,21 @@ public interface Dialect {
      * membership in a list read from a JSON key away from the top of the condition:
      * {@code CASE WHEN <list> IS NOT NULL THEN ... END} (cel2sql-conformance SPEC.md, "Missing
      * keys and JSON null"). The default is false. MySQL ({@code JSON_OVERLAPS},
-     * {@code MEMBER OF}) and Spark ({@code array_contains}) answer true.
+     * {@code MEMBER OF}) answers true. Spark's {@code array_contains} is NULL for a NULL list too,
+     * but it is guarded for {@link #jsonArrayMembershipNeedsCoalesce}.
      */
     default boolean jsonArrayMembershipIsNullSafe() {
+        return false;
+    }
+
+    /**
+     * Whether membership in a list read from a JSON key, inside its guard below the top, is
+     * written {@code COALESCE(<form>, FALSE)}: the form is NULL for a list that holds a JSON null
+     * and not the value ({@code = ANY}, {@code IN UNNEST}, {@code array_contains}), where CEL gives
+     * false (cel2sql-conformance SPEC.md, "NULL columns"). The default is false; PostgreSQL,
+     * BigQuery and Spark answer true.
+     */
+    default boolean jsonArrayMembershipNeedsCoalesce() {
         return false;
     }
 

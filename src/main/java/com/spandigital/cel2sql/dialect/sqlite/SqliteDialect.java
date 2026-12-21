@@ -488,6 +488,38 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
 
     // --- Capabilities ---
 
+    /** {@code x IS NOT v} (SPEC.md, "NULL columns"). */
+    @Override
+    public void writeNullSafeNotEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        writeLHS.write();
+        w.append(" IS NOT ");
+        writeRHS.write();
+    }
+
+    /** {@code x IS v}. */
+    @Override
+    public void writeNullSafeEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
+            throws ConversionException {
+        writeLHS.write();
+        w.append(" IS ");
+        writeRHS.write();
+    }
+
+    /** {@code x IN (SELECT value FROM json_each(NULL))} is false, not NULL. */
+    @Override
+    public boolean listColumnMembershipNeedsGuard() {
+        return true;
+    }
+
+    /** {@code json_array_length(x)}: a list column is JSON text, and the length of NULL is NULL. */
+    @Override
+    public void writeListColumnLength(StringBuilder w, SqlWriter writeList) throws ConversionException {
+        w.append("json_array_length(");
+        writeList.write();
+        w.append(')');
+    }
+
     @Override
     public boolean supportsNativeArrays() {
         return false;

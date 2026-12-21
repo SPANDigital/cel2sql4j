@@ -72,7 +72,7 @@ class Cel2SqlConstantConditionTest {
             Arguments.of("true", OPENSEARCH, "1 = 1"),
             Arguments.of("!true", OPENSEARCH, "1 = 0"),
             Arguments.of("!(age > 30 && false)", OPENSEARCH, "age <= 30 OR 1 = 1"),
-            Arguments.of("(true ? age : 0) > 30", OPENSEARCH, "(CASE 1 = 1 WHEN TRUE THEN age WHEN FALSE THEN 0 END) > 30"),
+            Arguments.of("(true ? age : 0) > 30", OPENSEARCH, "(CASE 1 = 1 WHEN TRUE THEN age WHEN FALSE THEN CAST(0 AS LONG) END) > 30"),
 
             // A literal or an empty-list membership that is an operand of a comparison is not a
             // condition: it is written as the literal is.
@@ -97,7 +97,7 @@ class Cel2SqlConstantConditionTest {
             Arguments.of(index, PG, "page->>'title' = ANY(ARRAY['home', 'about'])"),
             Arguments.of(inJson, MYSQL, "NOT (page->>'$.title' MEMBER OF(doc->'$.labels'))"),
             Arguments.of(inJson, PG, "NOT (CASE WHEN page->>'title' IS NOT NULL AND doc->'labels' IS NOT NULL THEN "
-                + "page->>'title' = ANY(ARRAY(SELECT jsonb_array_elements_text(doc->'labels'))) END)"),
+                + "COALESCE(page->>'title' = ANY(ARRAY(SELECT jsonb_array_elements_text(doc->'labels'))), FALSE) END)"),
             // A column keeps JSON_OVERLAPS: its NULL is CEL's null, which is in no list of strings.
             Arguments.of(column, MYSQL, "JSON_OVERLAPS(JSON_ARRAY(name), JSON_ARRAY('a', 'b'))"));
     }
