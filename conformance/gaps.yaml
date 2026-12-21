@@ -32,36 +32,3 @@
   reason: >-
     Text only. The indexed column is wrapped in parentheses: (string_list)[1] = 'a'. The suite
     expects string_list[1] = 'a'. The rows check selects the expected rows on PostgreSQL 16 and 17.
-
-- id: arrays/size_list
-  dialects: [bigquery]
-  reason: >-
-    Text only. size() is emitted as COALESCE(ARRAY_LENGTH(string_list), 0). The suite expects
-    ARRAY_LENGTH(string_list), without the COALESCE. BigQuery cannot be run here; by its
-    documentation ARRAY_LENGTH gives NULL only for a NULL array, and a stored array is never
-    NULL, so the two forms give the same value.
-
-- id: arrays/size_list_comparison
-  dialects: [bigquery]
-  reason: >-
-    Text only, as arrays/size_list: COALESCE(ARRAY_LENGTH(string_list), 0) > 0, where the suite
-    expects ARRAY_LENGTH(string_list) > 0. A NULL length is not > 0 either, so the rows are the same.
-
-# ----- comprehensions -----
-
-- id: comprehensions/filter_size
-  dialects: [bigquery]
-  reason: >-
-    Text only, as arrays/size_list:
-    COALESCE(ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST(string_list) AS x WHERE x != 'bad')), 0) = 1,
-    where the suite expects no COALESCE; ARRAY(subquery) is never NULL, so the value is the same.
-
-# ----- json -----
-
-- id: json/json_int_compared_with_expression
-  dialects: [bigquery]
-  reason: >-
-    Text only, as arrays/size_list:
-    COALESCE(ARRAY_LENGTH(string_list), 0) = CAST(JSON_VALUE(string_int_map, '$.one') AS FLOAT64),
-    where the suite expects ARRAY_LENGTH(string_list) without the COALESCE. A stored array is
-    never NULL, so the two forms give the same value.

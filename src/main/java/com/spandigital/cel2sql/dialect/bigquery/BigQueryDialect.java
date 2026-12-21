@@ -180,10 +180,19 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeArrayLength(StringBuilder w, int dimension, SqlWriter writeExpr) throws ConversionException {
-        // Wrap in COALESCE so size(arr) > 0 correctly excludes NULL arrays
-        // (matches PostgreSQL/MySQL/SQLite/DuckDB behavior).
-        w.append("COALESCE(ARRAY_LENGTH(");
+        // No COALESCE, as the conformance suite expects: BigQuery stores no NULL array (a NULL
+        // written to an ARRAY column is an empty array), and ARRAY_LENGTH of an empty array is 0,
+        // unlike PostgreSQL's ARRAY_LENGTH, which is NULL for an empty array.
+        w.append("ARRAY_LENGTH(");
         writeExpr.write();
+        w.append(')');
+    }
+
+    /** {@code COALESCE(ARRAY_LENGTH(SPLIT(...)), 0)}: {@code SPLIT} of a NULL string is NULL. */
+    @Override
+    public void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
+        w.append("COALESCE(ARRAY_LENGTH(");
+        writeSplit.write();
         w.append("), 0)");
     }
 

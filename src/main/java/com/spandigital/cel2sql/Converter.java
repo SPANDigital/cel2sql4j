@@ -2019,6 +2019,10 @@ class Converter {
         }
 
         // Array size
+        if (isListType(targetType) && target.getKind() == Kind.CALL && SPLIT.equals(target.call().function())) {
+            dialect.writeSplitLength(str, () -> visit(target));
+            return;
+        }
         if (isListType(targetType)) {
             int dimension = getArrayDimension(target);
             dialect.writeArrayLength(str, dimension, () -> visit(target));

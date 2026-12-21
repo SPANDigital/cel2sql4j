@@ -177,7 +177,7 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(filter, MYSQL,
                 "COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(t.value) FROM JSON_TABLE(product.tags, '$[*]' COLUMNS(value TEXT PATH '$')) AS t WHERE t.value != 'x')), 0) > 0"),
             Arguments.of(filter, BQ,
-                "COALESCE(ARRAY_LENGTH(ARRAY(SELECT t FROM UNNEST(JSON_VALUE_ARRAY(product.tags)) AS t WHERE t != 'x')), 0) > 0"),
+                "ARRAY_LENGTH(ARRAY(SELECT t FROM UNNEST(JSON_VALUE_ARRAY(product.tags)) AS t WHERE t != 'x')) > 0"),
             Arguments.of(filter, SPARK,
                 "COALESCE(size((SELECT collect_list(t) FROM EXPLODE(from_json(product.tags, 'ARRAY<STRING>')) AS t WHERE t != 'x')), 0) > 0"));
     }

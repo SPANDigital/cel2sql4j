@@ -37,7 +37,7 @@ class Cel2SqlArrayTest {
         return Stream.of(
             // size_list: BigQuery (PostgreSQL and DuckDB are in the conformance suite)
             Arguments.of("size_list", "size(string_list)", "BigQuery", BQ,
-                "COALESCE(ARRAY_LENGTH(string_list), 0)"),
+                "ARRAY_LENGTH(string_list)"),
 
             // size_list_var_method: array size via .size() method
             Arguments.of("size_list_var_method", "string_list.size()", "PostgreSQL", PG,
@@ -45,7 +45,7 @@ class Cel2SqlArrayTest {
             Arguments.of("size_list_var_method", "string_list.size()", "DuckDB", DUCKDB,
                 "COALESCE(array_length(string_list), 0)"),
             Arguments.of("size_list_var_method", "string_list.size()", "BigQuery", BQ,
-                "COALESCE(ARRAY_LENGTH(string_list), 0)")
+                "ARRAY_LENGTH(string_list)")
         );
     }
 

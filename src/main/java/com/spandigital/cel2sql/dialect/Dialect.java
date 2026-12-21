@@ -467,6 +467,16 @@ public interface Dialect {
     /** Writes an array length expression. */
     void writeArrayLength(StringBuilder w, int dimension, SqlWriter writeExpr) throws ConversionException;
 
+    /**
+     * Writes the length of the array a {@code split()} gives, {@code size(s.split(d))}. Unlike a
+     * stored array, it is NULL when the string is. The default is {@link #writeArrayLength}, whose
+     * {@code COALESCE(..., 0)} already makes that 0; BigQuery, whose {@code ARRAY_LENGTH} of a
+     * stored array takes no {@code COALESCE}, adds it here.
+     */
+    default void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
+        writeArrayLength(w, 1, writeSplit);
+    }
+
     /** Writes a list index expression with dynamic index. */
     void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException;
 

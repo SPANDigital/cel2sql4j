@@ -147,6 +147,27 @@ class Cel2SqlDialectOperatorFormsTest {
     // ===== split() =====
 
     /**
+     * BigQuery's ARRAY_LENGTH of a stored array takes no COALESCE (no stored array is NULL), but
+     * the array SPLIT gives is NULL for a NULL string, so its length keeps COALESCE(..., 0), as the
+     * conformance suite expects (strings/split_size).
+     */
+    static Stream<Arguments> splitLength() {
+        return Stream.of(
+            Arguments.of("name.split(\" \").size() == 3", "BigQuery", BQ,
+                "COALESCE(ARRAY_LENGTH(SPLIT(name, ' ')), 0) = 3"),
+            Arguments.of("size(string_list) == 3", "BigQuery", BQ, "ARRAY_LENGTH(string_list) = 3"),
+            Arguments.of("name.split(\" \").size() == 3", "PostgreSQL", PG,
+                "COALESCE(ARRAY_LENGTH(STRING_TO_ARRAY(name, ' '), 1), 0) = 3")
+        );
+    }
+
+    @ParameterizedTest(name = "{1}: {0}")
+    @MethodSource("splitLength")
+    void splitLength(String cel, String dialectName, Dialect dialect, String sql) throws Exception {
+        assertThat(convert(cel, dialect)).isEqualTo(sql);
+    }
+
+    /**
      * MySQL has no function that splits a string into an array, so split() is refused, as on
      * SQLite, instead of JSON_ARRAY(str), which ignores the delimiter.
      */
