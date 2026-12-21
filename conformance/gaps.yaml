@@ -16,7 +16,124 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.14.1 on every
-# dialect. The last text-only differences (the COALESCE around size() of a
-# split(), expected up to v0.14.0) were closed in the sync to v0.14.1.
-[]
+# Suite v0.15.0 added split() with a limit and intervals with a negative or
+# computed quantity; the entries below are what it found. A reason begins
+# "Defect" for wrong rows on an engine (PostgreSQL 16, MySQL 8.4, SQLite and
+# DuckDB in ./gradlew integrationTest), or SQL where an error is due, and
+# "Text only" otherwise, including BigQuery, Spark and an unexecuted case,
+# which are compared as text only.
+
+- id: strings/split_limit_negative
+  dialects: [postgresql]
+  reason: >-
+    Defect. A negative limit is taken as a slice end: CARDINALITY((STRING_TO_ARRAY(name, ' '))[1:-1]) = 3, which is empty and selects [] where [17, 21] are due. The suite expects the split without a limit, CARDINALITY(STRING_TO_ARRAY(name, ' ')) = 3.
+
+- id: strings/split_limit_negative
+  dialects: [duckdb, bigquery, spark]
+  reason: >-
+    Text only. A negative limit is written: DuckDB array_length(STRING_SPLIT(name, ' ')[1:-1]) = 3 (the whole list on DuckDB, so the rows match), BigQuery ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST(SPLIT(name, ' ')) AS x WITH OFFSET WHERE OFFSET < -1)) = 3 (empty, by its documentation), Spark size(split(name, ' ', -1)) = 3. The suite expects the split without a limit.
+
+- id: strings/split_limit_negative_two
+  dialects: [postgresql, duckdb]
+  reason: >-
+    Defect. A limit of -2 is taken as a slice end: CARDINALITY((STRING_TO_ARRAY(name, ' '))[1:-2]) = 3 (PostgreSQL) and array_length(STRING_SPLIT(name, ' ')[1:-2]) = 3 (DuckDB) select [] where [17, 21] are due.
+
+- id: strings/split_limit_negative_two
+  dialects: [bigquery, spark]
+  reason: >-
+    Text only, as strings/split_limit_negative: ... WHERE OFFSET < -2 on BigQuery, split(name, ' ', -2) on Spark; the suite expects the split without a limit.
+
+- id: strings/split_limit_zero
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: >-
+    Text only. A limit of 0 is a slice: CARDINALITY((STRING_TO_ARRAY(pattern, ' '))[1:0]) = 0, DuckDB STRING_SPLIT(pattern, ' ')[1:0], BigQuery ARRAY(... WHERE OFFSET < 0), Spark split(pattern, ' ', 0) (no limit on Spark). PostgreSQL and DuckDB select the expected rows. The suite expects CASE WHEN pattern IS NOT NULL THEN <empty list> END.
+
+- id: strings/split_limit_one
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: >-
+    Text only. A limit of 1 is a slice: CARDINALITY((STRING_TO_ARRAY(pattern, ' '))[1:1]) = 1, DuckDB [1:1], BigQuery ARRAY(... WHERE OFFSET < 1), Spark split(pattern, ' ', 1). PostgreSQL and DuckDB select the expected rows. The suite expects CASE WHEN pattern IS NOT NULL THEN <list of pattern> END.
+
+- id: strings/split_limit_size
+  dialects: [postgresql, duckdb, bigquery]
+  reason: >-
+    Text only. The first n pieces are taken, CARDINALITY((STRING_TO_ARRAY(name, ' '))[1:3]) = 3, which has the right length; the suite expects the CASE form that keeps the rest of the string in the last piece.
+
+- id: strings/split_limit_size_null
+  dialects: [postgresql, duckdb, bigquery]
+  reason: >-
+    Text only, as strings/split_limit_size: CARDINALITY((STRING_TO_ARRAY(pattern, ' '))[1:2]) < 2. On BigQuery ARRAY(SELECT ...) is empty for a NULL pattern, by its documentation.
+
+- id: strings/split_limit_rest
+  dialects: [postgresql, duckdb]
+  reason: >-
+    Defect. The first n pieces are taken, so the last piece lacks the rest of the string: ((STRING_TO_ARRAY(name, ' '))[1:2])[2] = 'test now' (PostgreSQL), STRING_SPLIT(name, ' ')[1:2][2] = 'test now' (DuckDB) select [] where [17] is due.
+
+- id: strings/split_limit_rest
+  dialects: [bigquery]
+  reason: >-
+    Text only, as the defect on PostgreSQL: ARRAY(SELECT x FROM UNNEST(SPLIT(name, ' ')) AS x WITH OFFSET WHERE OFFSET < 2)[OFFSET(1)] = 'test now'.
+
+- id: strings/split_limit_rest_membership
+  dialects: [postgresql, duckdb]
+  reason: >-
+    Defect, as strings/split_limit_rest: 'OR 1=1 -- tail' = ANY((STRING_TO_ARRAY(name, ' '))[1:2]) selects [] where [9] is due.
+
+- id: strings/split_limit_rest_membership
+  dialects: [bigquery]
+  reason: >-
+    Text only, as the defect on PostgreSQL: 'OR 1=1 -- tail' IN UNNEST(ARRAY(SELECT x FROM UNNEST(SPLIT(name, ' ')) AS x WITH OFFSET WHERE OFFSET < 2)).
+
+- id: strings/split_limit_expression
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: >-
+    Defect. A limit that is not a literal is ignored and the split converts, CARDINALITY(STRING_TO_ARRAY(name, ' ')) = 5 on PostgreSQL; the suite expects unsupported-expression.
+
+- id: timestamps/interval_negative
+  dialects: [sqlite, spark]
+  reason: >-
+    Text only (the case is not executed). SQLite writes '+'||-2||' days', the modifier '+-2 days', which date() rejects; the suite expects (-2)||' days'. Spark binds the quantity as INTERVAL ? DAY; the suite expects (?) * INTERVAL 1 DAY.
+
+- id: timestamps/date_plus_negative_interval
+  dialects: [sqlite]
+  reason: >-
+    Defect. DATE('2007-03-01') > date(birthday, '+'||-2||' days'): the modifier '+-2 days' is NULL and selects [] where [1, 2, 3] are due.
+
+- id: timestamps/date_plus_negative_interval
+  dialects: [spark]
+  reason: >-
+    Text only. The bound quantity is INTERVAL ? DAY; the suite expects (?) * INTERVAL 1 DAY.
+
+- id: timestamps/date_plus_interval_expression
+  dialects: [sqlite]
+  reason: >-
+    Defect. date(birthday, '+'||age - 19||' days') is ('+'||age) - (19||' days'), a number, and selects [] where [1, 2, 3] are due.
+
+- id: timestamps/date_plus_interval_expression
+  dialects: [spark]
+  reason: >-
+    Text only. INTERVAL age - 19 DAY; the suite expects (age - 19) * INTERVAL 1 DAY, as a Spark interval literal takes a number only.
+
+- id: timestamps/date_minus_negative_interval
+  dialects: [sqlite]
+  reason: >-
+    Defect. date(birthday, '-'||-2||' days'): the modifier '--2 days' is NULL and selects [] where [2] is due.
+
+- id: timestamps/date_minus_negative_interval
+  dialects: [spark]
+  reason: >-
+    Text only, as timestamps/date_plus_negative_interval.
+
+- id: timestamps/date_minus_interval_expression
+  dialects: [sqlite]
+  reason: >-
+    Defect. date(birthday, '-'||age - 19||' days') is a number and selects [] where [2] is due.
+
+- id: timestamps/date_minus_interval_expression
+  dialects: [spark]
+  reason: >-
+    Text only, as timestamps/date_plus_interval_expression.
+
+- id: timestamps/datetime_plus_negative_interval
+  dialects: [sqlite]
+  reason: >-
+    Defect. datetime(scheduled_at, '+'||-2||' days') is NULL and selects [] where [2] is due.
