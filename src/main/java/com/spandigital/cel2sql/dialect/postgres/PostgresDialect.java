@@ -157,6 +157,14 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append(", ").append(dimension).append("), 0)");
     }
 
+    /** {@code CARDINALITY(x)}: 0 for an empty array, where {@code ARRAY_LENGTH(x, 1)} is NULL; no {@code COALESCE}. */
+    @Override
+    public void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
+        w.append("CARDINALITY(");
+        writeSplit.write();
+        w.append(')');
+    }
+
     @Override
     public void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException {
         writeArray.write();

@@ -173,6 +173,14 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append("), 0)");
     }
 
+    /** {@code array_length(x)}, without the {@code COALESCE} of a stored array's length. */
+    @Override
+    public void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
+        w.append("array_length(");
+        writeSplit.write();
+        w.append(')');
+    }
+
     @Override
     public void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException {
         writeArray.write();

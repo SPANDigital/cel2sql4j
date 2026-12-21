@@ -468,10 +468,13 @@ public interface Dialect {
     void writeArrayLength(StringBuilder w, int dimension, SqlWriter writeExpr) throws ConversionException;
 
     /**
-     * Writes the length of the array a {@code split()} gives, {@code size(s.split(d))}. Unlike a
-     * stored array, it is NULL when the string is. The default is {@link #writeArrayLength}, whose
-     * {@code COALESCE(..., 0)} already makes that 0; BigQuery, whose {@code ARRAY_LENGTH} of a
-     * stored array takes no {@code COALESCE}, adds it here.
+     * Writes the length of the array a {@code split()} gives, {@code size(s.split(d))} (with or
+     * without a limit). The split of a NULL string is NULL, and so is its length, as CEL fails on
+     * {@code null.split(d)}: no {@code COALESCE(..., 0)} goes around it (the conformance suite's
+     * SPEC.md, "Splitting a string"). The default is {@link #writeArrayLength}; a dialect whose
+     * array length takes a {@code COALESCE} overrides this: PostgreSQL {@code CARDINALITY(x)}
+     * (0 for an empty array, where {@code ARRAY_LENGTH(x, 1)} is NULL), DuckDB
+     * {@code array_length(x)}, Spark {@code size(x)}.
      */
     default void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
         writeArrayLength(w, 1, writeSplit);

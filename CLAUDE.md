@@ -70,7 +70,8 @@ Key dialect differences to be aware of:
 | Comprehension over a JSON array | `jsonb_array_elements_text(a)` | `JSON_TABLE(a, ..)` | `json_each(a)` | `UNNEST(CAST(a AS VARCHAR[]))` | `UNNEST(JSON_VALUE_ARRAY(a))` | `EXPLODE(from_json(a, 'ARRAY<STRING>'))` | the field itself (`product.tags = 'a'`) |
 | JSON number | `(v)::numeric` | `(v) + 0` | `(v) + 0` | `(v)::DOUBLE` | `CAST(v AS FLOAT64)` | `(v) + 0` | `(v)` |
 | `split()` | `STRING_TO_ARRAY` | throws | throws | `STRING_SPLIT` | `SPLIT` | `split` | throws |
-| Native array length (`size(list)`) | `COALESCE(ARRAY_LENGTH(a, 1), 0)` | n/a (JSON) | n/a (JSON) | `COALESCE(array_length(a), 0)` | `ARRAY_LENGTH(a)` (no NULL arrays; 0 for empty); `COALESCE(ARRAY_LENGTH(SPLIT(..)), 0)` for a `split()` (`writeSplitLength`) | `COALESCE(size(a), 0)` | throws |
+| Native array length (`size(list)`) | `COALESCE(ARRAY_LENGTH(a, 1), 0)` | n/a (JSON) | n/a (JSON) | `COALESCE(array_length(a), 0)` | `ARRAY_LENGTH(a)` (no NULL arrays; 0 for empty) | `COALESCE(size(a), 0)` | throws |
+| Length of a `split()` (`writeSplitLength`; no `COALESCE`, the split of a NULL string is NULL) | `CARDINALITY(STRING_TO_ARRAY(..))` (0 for empty, where `ARRAY_LENGTH(a, 1)` is NULL) | throws | throws | `array_length(STRING_SPLIT(..))` | `ARRAY_LENGTH(SPLIT(..))` | `size(split(..))` | throws |
 | Modulo | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` |
 | Negative interval | `INTERVAL '-30 MINUTE'` | `INTERVAL -30 MINUTE` | a `datetime()` modifier | `INTERVAL (-30) MINUTE` | `INTERVAL -30 MINUTE` | `INTERVAL -30 MINUTE` | `INTERVAL -30 MINUTE` |
 | JSON access | `->>` | `->>'$.k'` | `json_extract` | `->>` | `JSON_VALUE` | `get_json_object` | dot path `c.k` |
