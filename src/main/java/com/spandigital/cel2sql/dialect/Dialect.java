@@ -56,13 +56,16 @@ public interface Dialect {
 
     /**
      * Writes CEL's {@code lhs % rhs}, the remainder of an integer division whose sign follows
-     * the dividend. The default is the infix operator {@code lhs % rhs}. A dialect without that
-     * operator, such as BigQuery, overrides it with {@code MOD(lhs, rhs)}.
+     * the dividend. The default is {@code MOD(lhs, rhs)}, which every built-in dialect has and
+     * the conformance suite expects (BigQuery has no {@code %} operator at all). An operand
+     * keeps the parentheses it would have beside {@code %}: redundant inside the call, but valid.
      */
     default void writeModulo(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        w.append("MOD(");
         writeLHS.write();
-        w.append(" % ");
+        w.append(", ");
         writeRHS.write();
+        w.append(')');
     }
 
     /**

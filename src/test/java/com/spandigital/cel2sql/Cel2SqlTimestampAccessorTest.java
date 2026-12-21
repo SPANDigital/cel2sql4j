@@ -252,8 +252,8 @@ class Cel2SqlTimestampAccessorTest {
             String sql = on(template, timestamps.get(i));
             String wrapped = operand(sql);
             for (String op : List.of("+", "-", "*", "/", "%")) {
-                if (op.equals("%") && dialectName.equals("BigQuery")) {
-                    // BigQuery has no % operator: MOD(x, y), with the operand as it would be beside %.
+                if (op.equals("%")) {
+                    // % is MOD(x, y), with the operand as it would be beside %.
                     assertThat(convert(call + " % 7 == 5", dialect)).isEqualTo("MOD(" + wrapped + ", 7) = 5");
                     assertThat(convert("7 % " + call + " == 5", dialect)).isEqualTo("MOD(7, " + wrapped + ") = 5");
                     continue;

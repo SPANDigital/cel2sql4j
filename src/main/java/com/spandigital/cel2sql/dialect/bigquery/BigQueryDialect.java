@@ -220,16 +220,6 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(", '$.").append(escapedField).append("')");
     }
 
-    /** BigQuery has no {@code %} operator; the remainder is {@code MOD(x, y)}. */
-    @Override
-    public void writeModulo(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
-        w.append("MOD(");
-        writeLHS.write();
-        w.append(", ");
-        writeRHS.write();
-        w.append(')');
-    }
-
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         String escapedField = escapeJSONFieldName(fieldName);

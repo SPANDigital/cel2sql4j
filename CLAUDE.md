@@ -70,7 +70,7 @@ Key dialect differences to be aware of:
 | Comprehension over a JSON array | `jsonb_array_elements_text(a)` | `JSON_TABLE(a, ..)` | `json_each(a)` | `UNNEST(CAST(a AS VARCHAR[]))` | `UNNEST(JSON_VALUE_ARRAY(a))` | `EXPLODE(from_json(a, 'ARRAY<STRING>'))` | the field itself (`product.tags = 'a'`) |
 | JSON number | `(v)::numeric` | `(v) + 0` | `(v) + 0` | `(v)::DOUBLE` | `CAST(v AS FLOAT64)` | `(v) + 0` | `(v)` |
 | `split()` | `STRING_TO_ARRAY` | throws | throws | `STRING_SPLIT` | `SPLIT` | `split` | throws |
-| Modulo | `%` | `%` | `%` | `%` | `MOD(x, y)` | `%` | `MOD(x, y)` |
+| Modulo | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` | `MOD(x, y)` |
 | Negative interval | `INTERVAL '-30 MINUTE'` | `INTERVAL -30 MINUTE` | a `datetime()` modifier | `INTERVAL (-30) MINUTE` | `INTERVAL -30 MINUTE` | `INTERVAL -30 MINUTE` | `INTERVAL -30 MINUTE` |
 | JSON access | `->>` | `->>'$.k'` | `json_extract` | `->>` | `JSON_VALUE` | `get_json_object` | dot path `c.k` |
 | Nested JSON access | `c->'a'->>'b'` | `c->>'$.a.b'` | `json_extract(json_extract(c, '$.a'), '$.b')` | `(c->'a'->>'b')` | `JSON_VALUE(JSON_QUERY(c, '$.a'), '$.b')` | nested `get_json_object` | `c.a.b` |
@@ -119,7 +119,7 @@ Missing keys and JSON null (suite SPEC.md, "Missing keys and JSON null"): the co
 
 Conditionals (suite SPEC.md, "Conditionals"): `c ? a : b` is `CASE c WHEN TRUE THEN a WHEN FALSE THEN b END` on every dialect (`visitCallConditional`), NULL where `c` is; `c` is written by `visitPredicate` below the top and not as a whole expression, so a dyn `==` is tested for JSON null, DuckDB parenthesizes a JSON access and MySQL compares an any-of with `TRUE`. `string(bool)` keeps `CASE WHEN x THEN 'true' WHEN NOT x THEN 'false' END`. On OpenSearch `Converter.valueDepth` counts the conditionals and comparison/arithmetic operands being written (`visitComparisonOperand`, `visitNumericOperand`); `writeExistsAsFieldPredicate` throws for an `exists()` over a list held in a field there, which has no value in the plugin's script (an `exists()` over a list literal is an `OR` of conditions and is kept).
 
-Other rules: a constant list index that is negative or `Long.MAX_VALUE` is rejected (`invalid-arguments`) on every dialect; `matches` is accepted in both the member form and CEL's function form `matches(s, re)`; `%` goes through `Dialect.writeModulo` (BigQuery has no `%` operator: `MOD(x, y)`); DuckDB regex is `regexp_matches`, because its `~` must match the whole string before 2.0.
+Other rules: a constant list index that is negative or `Long.MAX_VALUE` is rejected (`invalid-arguments`) on every dialect; `matches` is accepted in both the member form and CEL's function form `matches(s, re)`; `%` goes through `Dialect.writeModulo`, `MOD(x, y)` on every dialect (the suite's form; BigQuery has no `%` operator); DuckDB regex is `regexp_matches`, because its `~` must match the whole string before 2.0.
 
 Spark notes: regex passes through unchanged (Spark's engine is `java.util.regex`, same as Java), array length uses `COALESCE(size(arr), 0)` so `size(null)` is 0, `getDayOfWeek` emits `(dayofweek(...) - 1)` to convert Spark's 1=Sunday convention to CEL's 0=Sunday convention, `getSeconds` emits `second(x)` because Spark's `EXTRACT(SECOND ...)` keeps the fraction of a second. Index analysis is intentionally a no-op on Spark — `analyzeQuery` returns an empty recommendations list because indexing on Spark is storage-layer-specific (Delta Z-order vs Iceberg sort vs plain Parquet) and not portable.
 

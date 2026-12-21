@@ -103,16 +103,6 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
-    /** Writes {@code MOD(lhs, rhs)}, the form the conformance suite expects (as Go writes it). */
-    @Override
-    public void writeModulo(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
-        w.append("MOD(");
-        writeLHS.write();
-        w.append(", ");
-        writeRHS.write();
-        w.append(')');
-    }
-
     /** Throws: OpenSearch has no array values to concatenate. */
     @Override
     public void writeListConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {

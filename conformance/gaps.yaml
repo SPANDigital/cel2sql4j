@@ -65,14 +65,3 @@
     COALESCE(ARRAY_LENGTH(string_list), 0) = CAST(JSON_VALUE(string_int_map, '$.one') AS FLOAT64),
     where the suite expects ARRAY_LENGTH(string_list) without the COALESCE. A stored array is
     never NULL, so the two forms give the same value.
-
-# ----- operators -----
-
-- id: operators/modulo
-  dialects: [postgresql, mysql, sqlite, duckdb, spark]
-  reason: >-
-    Text only. The modulo operator is emitted as the infix operator, 5 % 3 = 2, where the suite
-    expects MOD(5, 3) = 2. The rows checks select the expected rows on PostgreSQL 16 and 17,
-    MySQL 8.0 and 8.4, SQLite and DuckDB 1.4.5, 1.5.6 and 2.0.0. Spark cannot be run here; its
-    documentation defines expr1 % expr2 as the remainder, the same as MOD. (BigQuery, which has
-    no % operator, gets MOD(5, 3).)
