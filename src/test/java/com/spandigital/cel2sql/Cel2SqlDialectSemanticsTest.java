@@ -598,7 +598,26 @@ class Cel2SqlDialectSemanticsTest {
             c("created_at == timestamp(\"2024-03-08T15:25:07.123Z\")", "PostgreSQL", PG,
                 "created_at = CAST('2024-03-08T15:25:07.123Z' AS TIMESTAMP WITH TIME ZONE)"),
             c("created_at == timestamp(name)", "MySQL", MYSQL, "created_at = CAST(name AS DATETIME)"),
-            c("created_at == timestamp(name)", "SQLite", SQLITE, "created_at = datetime(name)"));
+            c("created_at == timestamp(name)", "SQLite", SQLITE, "created_at = datetime(name)"),
+            // On SQLite arithmetic on a literal with a fraction keeps it, where datetime() would
+            // drop it; arithmetic on anything else keeps datetime() (SPEC.md, "Intervals").
+            c("timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\") == timestamp(\"2024-03-08T15:25:08.500Z\")",
+                "SQLite", SQLITE,
+                "strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.500Z'), '+1 seconds')"
+                    + " = strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:08.500Z')"),
+            c("created_at < timestamp(\"2024-01-01T00:19:59.600Z\") - duration(\"1h\") - duration(\"-1h\")",
+                "SQLite", SQLITE,
+                "created_at < strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f',"
+                    + " strftime('%Y-%m-%d %H:%M:%f', '2024-01-01T00:19:59.600Z'), '-1 hours'), '+1 hours')"),
+            c("duration(\"1s\") + timestamp(\"2024-03-08T15:25:07.5Z\") > created_at", "SQLite", SQLITE,
+                "strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.5Z'), '+1 seconds')"
+                    + " > created_at"),
+            c("created_at + duration(\"1s\") < timestamp(\"2024-01-01T00:20:00.600Z\")", "SQLite", SQLITE,
+                "datetime(created_at, '+1 seconds') < strftime('%Y-%m-%d %H:%M:%f', '2024-01-01T00:20:00.600Z')"),
+            c("timestamp(\"2024-01-01T00:20:00Z\") + duration(\"1s\") > created_at", "SQLite", SQLITE,
+                "datetime(datetime('2024-01-01T00:20:00Z'), '+1 seconds') > created_at"),
+            c("timestamp(name) + duration(\"1s\") > created_at", "SQLite", SQLITE,
+                "datetime(datetime(name), '+1 seconds') > created_at"));
     }
 
     @ParameterizedTest(name = "{0} [{1}]")
@@ -612,6 +631,10 @@ class Cel2SqlDialectSemanticsTest {
         String cel = "created_at == timestamp(\"2024-03-08T15:25:07.5Z\")";
         assertThat(convertParameterized(cel, SQLITE).sql()).isEqualTo("created_at = strftime('%Y-%m-%d %H:%M:%f', ?)");
         assertThat(convertParameterized(cel, MYSQL).sql()).isEqualTo("created_at = CAST(? AS DATETIME(6))");
+        assertThat(convertParameterized("timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\")"
+                + " == timestamp(\"2024-03-08T15:25:08.500Z\")", SQLITE).sql())
+            .isEqualTo("strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', ?), '+1 seconds')"
+                + " = strftime('%Y-%m-%d %H:%M:%f', ?)");
         assertThatThrownBy(() -> convert("created_at == timestamp(\"2024-03-08T15:25:07.123456Z\")", SQLITE))
             .isInstanceOf(ConversionException.class)
             .hasMessage("Unsupported dialect feature");

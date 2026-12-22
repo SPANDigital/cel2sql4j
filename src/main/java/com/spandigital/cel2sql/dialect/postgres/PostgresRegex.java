@@ -51,22 +51,24 @@ final class PostgresRegex {
         }
 
         // 3. Detect unsupported features
-        if (pattern.contains("(?=") || pattern.contains("(?!")) {
+        // A (?= inside a bracket expression, an escape or \Q...\E is not a lookahead.
+        String masked = RegexSafety.maskLiterals(pattern);
+        if (masked.contains("(?=") || masked.contains("(?!")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "lookahead assertions (?=...), (?!...) are not supported in PostgreSQL POSIX regex");
         }
-        if (pattern.contains("(?<=") || pattern.contains("(?<!")) {
+        if (masked.contains("(?<=") || masked.contains("(?<!")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "lookbehind assertions (?<=...), (?<!...) are not supported in PostgreSQL POSIX regex");
         }
-        if (pattern.contains("(?P<")) {
+        if (masked.contains("(?P<")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "named capture groups (?P<name>...) are not supported in PostgreSQL POSIX regex");
         }
-        if (pattern.contains("(?m") || pattern.contains("(?s") || pattern.contains("(?-")) {
+        if (masked.contains("(?m") || masked.contains("(?s") || masked.contains("(?-")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "inline flags other than (?i) are not supported in PostgreSQL POSIX regex");
