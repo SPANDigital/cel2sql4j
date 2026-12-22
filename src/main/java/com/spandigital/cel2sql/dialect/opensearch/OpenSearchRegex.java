@@ -26,16 +26,18 @@ final class OpenSearchRegex {
         String toValidate = re2Pattern.startsWith("(?i)") ? re2Pattern.substring(4) : re2Pattern;
 
         RegexSafety.checkLength(toValidate);
-        if (toValidate.contains("(?=") || toValidate.contains("(?!")) {
+        // A (?= inside a bracket expression, an escape or \Q...\E is not a lookahead.
+        String masked = RegexSafety.maskLiterals(toValidate);
+        if (masked.contains("(?=") || masked.contains("(?!")) {
             throw invalid("lookahead assertions (?=...), (?!...) are not supported");
         }
-        if (toValidate.contains("(?<=") || toValidate.contains("(?<!")) {
+        if (masked.contains("(?<=") || masked.contains("(?<!")) {
             throw invalid("lookbehind assertions (?<=...), (?<!...) are not supported");
         }
-        if (toValidate.contains("(?P<")) {
+        if (masked.contains("(?P<")) {
             throw invalid("named capture groups (?P<name>...) are not supported");
         }
-        if (toValidate.contains("(?m") || toValidate.contains("(?s") || toValidate.contains("(?-")) {
+        if (masked.contains("(?m") || masked.contains("(?s") || masked.contains("(?-")) {
             throw invalid("inline flags other than (?i) are not supported");
         }
         RegexSafety.checkReDoS(toValidate);

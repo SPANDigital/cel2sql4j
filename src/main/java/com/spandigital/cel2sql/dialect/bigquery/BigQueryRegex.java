@@ -59,17 +59,19 @@ final class BigQueryRegex {
         }
 
         // 3. Reject lookahead, lookbehind, and named groups
-        if (re2Pattern.contains("(?=") || re2Pattern.contains("(?!")) {
+        // A (?= inside a bracket expression, an escape or \Q...\E is not a lookahead.
+        String masked = RegexSafety.maskLiterals(re2Pattern);
+        if (masked.contains("(?=") || masked.contains("(?!")) {
             throw ConversionException.of(
                     "Invalid regex pattern",
                     "lookahead assertions (?=...), (?!...) are not supported in BigQuery regex");
         }
-        if (re2Pattern.contains("(?<=") || re2Pattern.contains("(?<!")) {
+        if (masked.contains("(?<=") || masked.contains("(?<!")) {
             throw ConversionException.of(
                     "Invalid regex pattern",
                     "lookbehind assertions (?<=...), (?<!...) are not supported in BigQuery regex");
         }
-        if (re2Pattern.contains("(?P<")) {
+        if (masked.contains("(?P<")) {
             throw ConversionException.of(
                     "Invalid regex pattern",
                     "named capture groups (?P<name>...) are not supported in BigQuery regex");
@@ -88,7 +90,7 @@ final class BigQueryRegex {
         }
 
         // 10. Reject other inline flags
-        if (pattern.contains("(?m") || pattern.contains("(?s") || pattern.contains("(?-")) {
+        if (masked.contains("(?m") || masked.contains("(?s") || masked.contains("(?-")) {
             throw ConversionException.of(
                     "Invalid regex pattern",
                     "inline flags other than (?i) are not supported in BigQuery regex");

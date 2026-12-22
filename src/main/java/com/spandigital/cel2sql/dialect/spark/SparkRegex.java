@@ -38,17 +38,19 @@ final class SparkRegex {
                     "Invalid pattern in expression",
                     "regex pattern does not compile: " + e.getDescription());
         }
-        if (re2Pattern.contains("(?=") || re2Pattern.contains("(?!")) {
+        // A (?= inside a bracket expression, an escape or \Q...\E is not a lookahead.
+        String masked = RegexSafety.maskLiterals(re2Pattern);
+        if (masked.contains("(?=") || masked.contains("(?!")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "lookahead assertions (?=...), (?!...) are not supported in Spark regex");
         }
-        if (re2Pattern.contains("(?<=") || re2Pattern.contains("(?<!")) {
+        if (masked.contains("(?<=") || masked.contains("(?<!")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "lookbehind assertions (?<=...), (?<!...) are not supported in Spark regex");
         }
-        if (re2Pattern.contains("(?P<")) {
+        if (masked.contains("(?P<")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "named capture groups (?P<name>...) are not supported in Spark regex");
@@ -57,7 +59,7 @@ final class SparkRegex {
         // quantified alternation, nesting depth)
         RegexSafety.checkReDoS(re2Pattern);
 
-        if (re2Pattern.contains("(?m") || re2Pattern.contains("(?s") || re2Pattern.contains("(?-")) {
+        if (masked.contains("(?m") || masked.contains("(?s") || masked.contains("(?-")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "inline flags other than (?i) are not supported in Spark regex");

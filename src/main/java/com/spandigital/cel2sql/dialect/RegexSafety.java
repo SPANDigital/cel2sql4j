@@ -17,7 +17,9 @@ import java.util.regex.Pattern;
  * into each {@code XxxRegex} class.</p>
  *
  * <p>Dialect-specific concerns (unsupported-feature detection, the actual
- * RE2-to-native conversion) remain in the per-dialect classes.</p>
+ * RE2-to-native conversion) remain in the per-dialect classes. They read the
+ * pattern through {@link #maskLiterals(String)}, as these checks do, so that a
+ * {@code (?=} inside a bracket expression is not taken for a lookahead.</p>
  */
 public final class RegexSafety {
 
@@ -61,10 +63,16 @@ public final class RegexSafety {
      *   <li>group nesting-depth limit</li>
      * </ol>
      *
-     * @param pattern the RE2 regex pattern (after any case-insensitivity flag has been stripped)
+     * <p>The checks read the pattern through {@link #maskLiterals(String)}: a {@code (},
+     * {@code )}, {@code |} or quantifier inside a bracket expression, an escape or quoted text
+     * is not syntax. Read as syntax it could close a group early and hide a nested quantifier:
+     * {@code ([)*a]+)+b} is {@code ([...]+)+b}.</p>
+     *
+     * @param re2Pattern the RE2 regex pattern (after any case-insensitivity flag has been stripped)
      * @throws ConversionException if any limit is exceeded or a catastrophic construct is detected
      */
-    public static void checkReDoS(String pattern) throws ConversionException {
+    public static void checkReDoS(String re2Pattern) throws ConversionException {
+        String pattern = maskLiterals(re2Pattern);
         if (NESTED_QUANTIFIERS.matcher(pattern).find()) {
             throw new ConversionException(
                     "Invalid pattern in expression",
@@ -93,6 +101,91 @@ public final class RegexSafety {
                     "Invalid pattern in expression",
                     String.format("nesting depth %d exceeds limit of %d", maxDepth, MAX_NESTING_DEPTH));
         }
+    }
+
+    /**
+     * Returns the pattern with each piece that matches one character, and holds no group,
+     * alternation or quantifier, replaced by the single character {@code x}: a bracket
+     * expression from {@code [} to the {@code ]} that closes it, an escape such as {@code \(}
+     * or {@code \d} (with its braces, for {@code \p{Greek}} and {@code \x{41}}), and quoted
+     * text from {@code \Q} to {@code \E} or the end. In a bracket expression a {@code ]} right
+     * after the {@code [} or after {@code [^} is a member, and so are a class such as
+     * {@code [:alpha:]} and an escaped character. The result has the groups, alternations and
+     * quantifiers of the pattern and nothing else that the structural checks read as syntax.
+     * An unterminated bracket expression is left as it stands, from its {@code [} to the end.
+     *
+     * @param pattern the regex pattern
+     * @return the pattern with its literal pieces masked
+     */
+    public static String maskLiterals(String pattern) {
+        StringBuilder out = new StringBuilder(pattern.length());
+        int i = 0;
+        while (i < pattern.length()) {
+            char ch = pattern.charAt(i);
+            if (ch == '\\') {
+                if (i + 1 < pattern.length() && pattern.charAt(i + 1) == 'Q') {
+                    int end = pattern.indexOf("\\E", i + 2);
+                    i = end < 0 ? pattern.length() : end + 2;
+                } else {
+                    i = skipEscape(pattern, i);
+                }
+                out.append('x');
+            } else if (ch == '[') {
+                int end = bracketEnd(pattern, i);
+                if (end < 0) {
+                    out.append(pattern, i, pattern.length());
+                    return out.toString();
+                }
+                out.append('x');
+                i = end + 1;
+            } else {
+                out.append(ch);
+                i++;
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * Returns the offset just past the escape that begins with the backslash at
+     * {@code pattern[i]}, including a braced argument: {@code \p{Greek}}, {@code \x{41}}.
+     */
+    private static int skipEscape(String pattern, int i) {
+        if (i + 2 < pattern.length() && pattern.charAt(i + 2) == '{' && "pPx".indexOf(pattern.charAt(i + 1)) >= 0) {
+            int end = pattern.indexOf('}', i + 2);
+            if (end >= 0) {
+                return end + 1;
+            }
+        }
+        return Math.min(i + 2, pattern.length());
+    }
+
+    /**
+     * Returns the offset of the {@code ]} that closes the bracket expression opening at
+     * {@code pattern[start]}, or -1 if none does.
+     */
+    private static int bracketEnd(String pattern, int start) {
+        int i = start + 1;
+        if (i < pattern.length() && pattern.charAt(i) == '^') {
+            i++;
+        }
+        if (i < pattern.length() && pattern.charAt(i) == ']') {
+            i++; // a ] first in the set is a member
+        }
+        while (i < pattern.length()) {
+            char ch = pattern.charAt(i);
+            if (ch == '\\') {
+                i = skipEscape(pattern, i);
+            } else if (ch == ']') {
+                return i;
+            } else if (pattern.startsWith("[:", i)) {
+                int end = pattern.indexOf(":]", i + 2);
+                i = end < 0 ? i + 1 : end + 2;
+            } else {
+                i++;
+            }
+        }
+        return -1;
     }
 
     /**

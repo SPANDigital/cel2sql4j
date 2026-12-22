@@ -58,17 +58,19 @@ final class DuckDbRegex {
         }
 
         // 3. Reject unsupported features: lookahead, lookbehind, named groups
-        if (re2Pattern.contains("(?=") || re2Pattern.contains("(?!")) {
+        // A (?= inside a bracket expression, an escape or \Q...\E is not a lookahead.
+        String masked = RegexSafety.maskLiterals(re2Pattern);
+        if (masked.contains("(?=") || masked.contains("(?!")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "lookahead assertions (?=...), (?!...) are not supported in DuckDB regex");
         }
-        if (re2Pattern.contains("(?<=") || re2Pattern.contains("(?<!")) {
+        if (masked.contains("(?<=") || masked.contains("(?<!")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "lookbehind assertions (?<=...), (?<!...) are not supported in DuckDB regex");
         }
-        if (re2Pattern.contains("(?P<")) {
+        if (masked.contains("(?P<")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "named capture groups (?P<name>...) are not supported in DuckDB regex");
@@ -87,7 +89,7 @@ final class DuckDbRegex {
         }
 
         // 10. Reject other inline flags
-        if (pattern.contains("(?m") || pattern.contains("(?s") || pattern.contains("(?-")) {
+        if (masked.contains("(?m") || masked.contains("(?s") || masked.contains("(?-")) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "inline flags other than (?i) are not supported in DuckDB regex");
