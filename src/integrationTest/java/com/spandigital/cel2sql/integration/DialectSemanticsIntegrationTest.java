@@ -893,7 +893,8 @@ class DialectSemanticsIntegrationTest {
     /**
      * Timestamp literals with a fraction of a second (conformance SPEC.md, "Timestamp literals"):
      * MySQL's DATETIME(6) and SQLite's strftime('%Y-%m-%d %H:%M:%f', s). The suite covers .123,
-     * .500, .000 and .2504; these are trailing zeros, six digits, an offset and an ordering.
+     * .500, .000 and .2504; these are trailing zeros, six digits, an offset, an ordering and
+     * arithmetic on a literal with a fraction.
      * Row 23 is at 15:25:07.123, row 26 at 12:00:00.2504 and row 18 at 12:00:45.
      */
     static Stream<Arguments> timestampLiteralFractions() {
@@ -901,7 +902,16 @@ class DialectSemanticsIntegrationTest {
             Arguments.of("created_at == timestamp(\"2024-03-08T15:25:07.1230Z\")", Set.of(23L), Set.of()),
             Arguments.of("created_at == timestamp(\"2024-03-08T17:25:07.123+02:00\")", Set.of(23L), Set.of()),
             Arguments.of("created_at > timestamp(\"2024-06-01T12:00:00.25Z\")", Set.of(18L, 26L), Set.of()),
-            Arguments.of("created_at == timestamp(\"2024-06-01T12:00:00.250400Z\")", Set.of(26L), Set.of("sqlite")));
+            Arguments.of("created_at == timestamp(\"2024-06-01T12:00:00.250400Z\")", Set.of(26L), Set.of("sqlite")),
+            // SQLite: arithmetic on a literal with a fraction was datetime(), which dropped it:
+            // 15:25:06.123 plus a second was 15:25:07, and row 23 was not selected; and the sum
+            // of two literals equalled no literal.
+            Arguments.of("created_at == timestamp(\"2024-03-08T15:25:06.123Z\") + duration(\"1s\")", Set.of(23L), Set.of()),
+            Arguments.of("created_at == timestamp(\"2024-03-08T16:25:08.123Z\") - duration(\"1h\") - duration(\"1s\")",
+                Set.of(23L), Set.of()),
+            Arguments.of("created_at == timestamp(\"2024-03-08T15:25:07.123Z\")"
+                + " && timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\") == timestamp(\"2024-03-08T15:25:08.500Z\")",
+                Set.of(23L), Set.of()));
     }
 
     @ParameterizedTest(name = "{0}")

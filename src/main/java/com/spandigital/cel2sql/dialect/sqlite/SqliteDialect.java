@@ -158,7 +158,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         if (digits == 0) {
             writeTimestampCast(w, writeExpr);
         } else if (digits <= 3) {
-            w.append("strftime('%Y-%m-%d %H:%M:%f', ");
+            w.append(FRACTIONAL_TIMESTAMP_OPEN);
             writeExpr.write();
             w.append(')');
         } else {
@@ -166,6 +166,13 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                     "a timestamp literal with a fraction of a second finer than a millisecond is not supported in SQLite");
         }
     }
+
+    /**
+     * Opens the form of a timestamp with a fraction of a second: a timestamp literal with one
+     * ({@link #writeTimestampLiteralCast}), and arithmetic on such a value
+     * ({@link #writeModified}).
+     */
+    private static final String FRACTIONAL_TIMESTAMP_OPEN = "strftime('%Y-%m-%d %H:%M:%f', ";
 
     // --- Arrays ---
 
@@ -347,22 +354,16 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(") AS INTEGER)");
     }
 
+    /**
+     * SQLite has no interval type: a duration is a {@code datetime()} modifier such as
+     * {@code '+1 hours'}, and subtracting one means writing the modifier with the opposite sign.
+     * Prefixing the modifier with another sign does not work, because {@code '-+1 hours'} is not
+     * a valid modifier and makes {@code datetime()} return NULL. A timestamp with a fraction of a
+     * second keeps it (see {@code writeModified}).
+     */
     @Override
     public void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException {
-        // SQLite has no interval type: a duration is a datetime() modifier such
-        // as '+1 hours', and subtracting one means writing the modifier with the
-        // opposite sign. Prefixing the modifier with another sign does not work,
-        // because '-+1 hours' is not a valid modifier and makes datetime()
-        // return NULL.
-        w.append("datetime(");
-        writeTS.write();
-        w.append(", ");
-        int start = w.length();
-        writeDur.write();
-        if ("-".equals(op)) {
-            negateModifier(w, start);
-        }
-        w.append(')');
+        writeModified(w, "datetime", op, writeTS, writeDur);
     }
 
     /**
@@ -374,15 +375,64 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeDateIntervalArithmetic(StringBuilder w, String op, String sqlType, SqlWriter writeValue,
                                             SqlWriter writeInterval) throws ConversionException {
-        w.append(sqlType.toLowerCase(java.util.Locale.ROOT)).append('(');
+        writeModified(w, sqlType.toLowerCase(java.util.Locale.ROOT), op, writeValue, writeInterval);
+    }
+
+    /**
+     * Writes {@code function(x, m)}, the value {@code x} moved by the modifier {@code m}, with
+     * the sign of {@code m} flipped for {@code -}. {@code datetime()} drops a fraction of a
+     * second, so where {@code x} is itself written in {@link #FRACTIONAL_TIMESTAMP_OPEN} form (a
+     * timestamp literal with a fraction, or arithmetic on one), {@code datetime(x, m)} is
+     * {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}. A duration or interval SQLite takes is a
+     * whole number of seconds or more, so the result keeps the literal's fraction, and its text
+     * compares as a literal with that fraction does (conformance SPEC.md, "Timestamp literals").
+     * Any other {@code x} keeps {@code datetime()}, as the suite asserts (SPEC.md, "Intervals").
+     */
+    private static void writeModified(StringBuilder w, String function, String op, SqlWriter writeValue,
+                                      SqlWriter writeModifier) throws ConversionException {
+        int open = w.length();
+        w.append(function).append('(');
+        int valueStart = w.length();
         writeValue.write();
+        if ("datetime".equals(function) && isFractionalTimestamp(w, valueStart)) {
+            w.replace(open, valueStart, FRACTIONAL_TIMESTAMP_OPEN);
+        }
         w.append(", ");
         int start = w.length();
-        writeInterval.write();
+        writeModifier.write();
         if ("-".equals(op)) {
             negateModifier(w, start);
         }
         w.append(')');
+    }
+
+    /**
+     * Whether the SQL from offset {@code start} to the end of {@code w} is one call in
+     * {@link #FRACTIONAL_TIMESTAMP_OPEN} form: it opens with it, and the parenthesis that opens
+     * closes at the end. Parentheses in quoted text do not count.
+     */
+    private static boolean isFractionalTimestamp(StringBuilder w, int start) {
+        if (!w.substring(start).startsWith(FRACTIONAL_TIMESTAMP_OPEN)) {
+            return false;
+        }
+        int depth = 0;
+        boolean inQuote = false;
+        for (int i = start; i < w.length(); i++) {
+            char ch = w.charAt(i);
+            if (ch == '\'') {
+                inQuote = !inQuote; // '' inside quoted text toggles twice
+            } else if (inQuote) {
+                continue;
+            } else if (ch == '(') {
+                depth++;
+            } else if (ch == ')') {
+                depth--;
+                if (depth == 0) {
+                    return i == w.length() - 1;
+                }
+            }
+        }
+        return false;
     }
 
     /**
