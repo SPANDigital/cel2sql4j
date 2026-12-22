@@ -33,7 +33,6 @@ public final class RegexSafety {
     public static final int MAX_NESTING_DEPTH = 10;
 
     private static final Pattern NESTED_QUANTIFIERS = Pattern.compile("[*+][*+]");
-    private static final Pattern QUANTIFIED_ALTERNATION = Pattern.compile("\\([^)]*\\|[^)]*\\)[*+]");
 
     private RegexSafety() {
     }
@@ -59,7 +58,8 @@ public final class RegexSafety {
      *   <li>simple back-to-back quantifiers ({@code a*+}, {@code a++})</li>
      *   <li>quantified groups that themselves contain inner quantifiers ({@code (a+)+})</li>
      *   <li>capture-group count limit</li>
-     *   <li>quantified alternation ({@code (a|b)+})</li>
+     *   <li>quantified alternation ({@code (a|b)+}), also where the alternation is in a nested
+     *       group ({@code (a|(?:aa))+}, {@code (x(a|aa))+})</li>
      *   <li>group nesting-depth limit</li>
      * </ol>
      *
@@ -89,7 +89,7 @@ public final class RegexSafety {
                             groupCount, MAX_GROUPS));
         }
 
-        if (QUANTIFIED_ALTERNATION.matcher(pattern).find()) {
+        if (hasQuantifiedAlternation(pattern)) {
             throw new ConversionException(
                     "Invalid pattern in expression",
                     "regex contains quantified alternation that could cause ReDoS");
@@ -247,6 +247,69 @@ public final class RegexSafety {
                 }
             }
         }
+    }
+
+    /**
+     * Reports whether a group that holds an alternation, at its own level or in a group nested
+     * in it, repeats without bound: it is followed by {@code *}, {@code +} or a {@code {n,}} or
+     * {@code {n,m}} repetition. {@code (a|aa)+b}, {@code (a|(?:aa))+b} and {@code (x(a|aa))+b}
+     * each try every way of splitting a run of {@code a} among the alternatives. A {@code |}
+     * outside every group, as in {@code a|b+}, and an alternation in a group that is not
+     * repeated, {@code (?:a|b)c+}, are not refused; nor are {@code {n}} and {@code ?}, which
+     * are bounded. The pattern is the one {@link #maskLiterals(String)} returns, so a {@code |}
+     * in a bracket expression or after a backslash is no alternation.
+     */
+    private static boolean hasQuantifiedAlternation(String pattern) {
+        boolean[] hasAlt = new boolean[pattern.length() + 1]; // per open group: holds an alternation
+        int top = -1;
+        for (int i = 0; i < pattern.length(); i++) {
+            switch (pattern.charAt(i)) {
+                case '\\' -> i++;
+                case '(' -> hasAlt[++top] = false;
+                case '|' -> {
+                    if (top >= 0) {
+                        hasAlt[top] = true;
+                    }
+                }
+                case ')' -> {
+                    if (top < 0) {
+                        continue;
+                    }
+                    boolean alt = hasAlt[top--];
+                    if (!alt) {
+                        continue;
+                    }
+                    if (unboundedRepeatAt(pattern, i + 1)) {
+                        return true;
+                    }
+                    if (top >= 0) {
+                        hasAlt[top] = true;
+                    }
+                }
+                default -> {
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reports whether {@code pattern[i..]} opens with {@code *}, {@code +} or a counted
+     * repetition with a comma, {@code {n,}} or {@code {n,m}}.
+     */
+    private static boolean unboundedRepeatAt(String pattern, int i) {
+        if (i >= pattern.length()) {
+            return false;
+        }
+        char ch = pattern.charAt(i);
+        if (ch == '*' || ch == '+') {
+            return true;
+        }
+        if (ch == '{') {
+            int end = pattern.indexOf('}', i);
+            return end > i && pattern.substring(i, end).indexOf(',') >= 0;
+        }
+        return false;
     }
 
     /**
