@@ -504,6 +504,22 @@ public interface Dialect {
     void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException;
 
     /**
+     * Writes {@code timestamp(s)} of a string literal {@code s}, whose text is {@code literal};
+     * {@code writeExpr} writes the literal (inline, or as a bound parameter). The default is
+     * {@link #writeTimestampCast}, whatever the fraction of a second. MySQL and SQLite override
+     * it (cel2sql-conformance SPEC.md, "Timestamp literals"), since their form for a string that is
+     * not a literal drops or rounds a fraction: MySQL writes {@code CAST(s AS DATETIME(6))} for a
+     * fraction that is not all zeros, and SQLite {@code strftime('%Y-%m-%d %H:%M:%f', s)} for one
+     * of one to three digits and fails for a finer one.
+     *
+     * @see SqlEmitters#timestampFractionDigits(String)
+     */
+    default void writeTimestampLiteralCast(StringBuilder w, String literal, SqlWriter writeExpr)
+            throws ConversionException {
+        writeTimestampCast(w, writeExpr);
+    }
+
+    /**
      * Writes the conversion of a boolean expression to an integer: CEL {@code int(bool)}.
      * The default is {@code CAST(expr AS <int type>)}. A dialect overrides it when its
      * integer type cannot be cast from a boolean.
@@ -958,6 +974,18 @@ public interface Dialect {
 
     /** Writes a string split expression. */
     void writeSplit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim) throws ConversionException;
+
+    /**
+     * Whether the dialect's split takes its delimiter as a Java regular expression
+     * (cel2sql-conformance SPEC.md, "Splitting a string", the delimiter on Spark). Where it does,
+     * the converter writes a literal delimiter with a backslash before each of
+     * {@code \^$.|?*+()[]{}}, inline and as the bound value alike, and refuses a delimiter that is
+     * not a literal, which cannot be escaped, as an unsupported dialect feature. The default is
+     * false: the delimiter is passed as text. Spark answers true.
+     */
+    default boolean splitDelimiterIsRegex() {
+        return false;
+    }
 
     /**
      * Writes a string split with a limit of 2 or more: at most {@code limit} pieces, the last

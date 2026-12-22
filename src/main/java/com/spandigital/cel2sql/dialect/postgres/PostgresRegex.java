@@ -29,18 +29,10 @@ final class PostgresRegex {
      *   <li>Check nesting depth</li>
      * </ol>
      *
-     * <p>Conversions performed:
-     * <ul>
-     *   <li>{@code \b} to {@code \y}</li>
-     *   <li>{@code \B} to {@code [^[:alnum:]_]}</li>
-     *   <li>{@code \d} to {@code [[:digit:]]}</li>
-     *   <li>{@code \D} to {@code [^[:digit:]]}</li>
-     *   <li>{@code \w} to {@code [[:alnum:]_]}</li>
-     *   <li>{@code \W} to {@code [^[:alnum:]_]}</li>
-     *   <li>{@code \s} to {@code [[:space:]]}</li>
-     *   <li>{@code \S} to {@code [^[:space:]]}</li>
-     *   <li>{@code (?:} to {@code (}</li>
-     * </ul>
+     * <p>Conversions performed (SPEC.md, "Rewriting regular expressions"): each Perl class
+     * escape that is not inside a bracket expression, another escape or quoted text takes its POSIX form,
+     * see {@link #rewriteClassEscapes(String)}. The rest of the pattern, {@code (?:} included, is
+     * passed as written: PostgreSQL's ARE reads it.</p>
      *
      * @param re2Pattern the RE2 regex pattern
      * @return a {@link RegexResult} with the POSIX pattern and case sensitivity flag
@@ -84,18 +76,85 @@ final class PostgresRegex {
         //      quantified alternation, nesting depth)
         RegexSafety.checkReDoS(pattern);
 
-        // 8. Convert RE2 to POSIX
-        String posix = pattern;
-        posix = posix.replace("\\b", "\\y");
-        posix = posix.replace("\\B", "[^[:alnum:]_]");
-        posix = posix.replace("\\d", "[[:digit:]]");
-        posix = posix.replace("\\D", "[^[:digit:]]");
-        posix = posix.replace("\\w", "[[:alnum:]_]");
-        posix = posix.replace("\\W", "[^[:alnum:]_]");
-        posix = posix.replace("\\s", "[[:space:]]");
-        posix = posix.replace("\\S", "[^[:space:]]");
-        posix = posix.replace("(?:", "(");
+        // 8. Rewrite the class escapes PostgreSQL's ARE reads differently
+        String posix = rewriteClassEscapes(pattern);
 
         return new RegexResult(posix, caseInsensitive);
+    }
+
+    /**
+     * Rewrites each Perl class escape of an RE2 pattern to its POSIX form: {@code \d}
+     * {@code [[:digit:]]}, {@code \D} {@code [^[:digit:]]}, {@code \w} {@code [[:alnum:]_]},
+     * {@code \W} {@code [^[:alnum:]_]}, {@code \s} {@code [[:space:]]}, {@code \S}
+     * {@code [^[:space:]]}, {@code \b} {@code \y} and {@code \B} {@code \Y}.
+     *
+     * <p>The pattern is read from left to right, and three things are copied as they stand:
+     * any other escape (a backslash and the character after it, so {@code \\d} stays a
+     * backslash and then {@code d}); a bracket expression, from {@code [} to the {@code ]} that
+     * closes it, where a {@code ]} right after {@code [} or {@code [^} is a member and so is a
+     * class such as {@code [:alpha:]} (PostgreSQL reads a class escape inside one, so
+     * {@code [\d-]} stays); and quoted text, from {@code \Q} to {@code \E} or the end of the
+     * pattern.</p>
+     */
+    static String rewriteClassEscapes(String pattern) {
+        StringBuilder out = new StringBuilder(pattern.length() + 16);
+        int n = pattern.length();
+        int i = 0;
+        while (i < n) {
+            char ch = pattern.charAt(i);
+            if (ch == '\\' && i + 1 < n) {
+                char next = pattern.charAt(i + 1);
+                if (next == 'Q') {
+                    int end = pattern.indexOf("\\E", i + 2);
+                    end = end < 0 ? n : end + 2;
+                    out.append(pattern, i, end);
+                    i = end;
+                    continue;
+                }
+                String posix = switch (next) {
+                    case 'd' -> "[[:digit:]]";
+                    case 'D' -> "[^[:digit:]]";
+                    case 'w' -> "[[:alnum:]_]";
+                    case 'W' -> "[^[:alnum:]_]";
+                    case 's' -> "[[:space:]]";
+                    case 'S' -> "[^[:space:]]";
+                    case 'b' -> "\\y";
+                    case 'B' -> "\\Y";
+                    default -> null;
+                };
+                if (posix != null) {
+                    out.append(posix);
+                } else {
+                    out.append(ch).append(next);
+                }
+                i += 2;
+            } else if (ch == '[') {
+                int j = i + 1;
+                if (j < n && pattern.charAt(j) == '^') {
+                    j++;
+                }
+                if (j < n && pattern.charAt(j) == ']') {
+                    j++;
+                }
+                while (j < n && pattern.charAt(j) != ']') {
+                    if (pattern.charAt(j) == '\\') {
+                        j++;
+                    } else if (pattern.charAt(j) == '[' && j + 1 < n && pattern.charAt(j + 1) == ':') {
+                        int k = pattern.indexOf(":]", j + 2);
+                        if (k >= 0) {
+                            j = k + 1;
+                        }
+                    }
+                    j++;
+                }
+                int end = Math.min(j + 1, n);
+                out.append(pattern, i, end);
+                i = end;
+            } else {
+                out.append(ch);
+                i++;
+            }
+        }
+        return out.toString();
     }
 }

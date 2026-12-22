@@ -33,8 +33,9 @@ final class MySqlRegex {
      *   <li>Check nesting depth</li>
      *   <li>Handle {@code (?i)} flag</li>
      *   <li>Reject other inline flags</li>
-     *   <li>Convert non-capturing groups to plain groups</li>
      * </ol>
+     *
+     * <p>The pattern is otherwise passed as written; {@code (?:...)} included.</p>
      *
      * <p>MySQL ICU supports {@code \d}, {@code \w}, {@code \s}, {@code \b} natively,
      * so no POSIX class conversion is needed (unlike PostgreSQL).</p>
@@ -92,8 +93,8 @@ final class MySqlRegex {
                     "inline flags other than (?i) are not supported in MySQL regex");
         }
 
-        // 11. Convert non-capturing groups (?:...) to plain groups (...)
-        pattern = pattern.replace("(?:", "(");
+        // The rest of the pattern, (?:...) included, is passed as written (SPEC.md,
+        // "Rewriting regular expressions"): the engine reads it.
 
         // MySQL ICU supports \d, \w, \s, \b natively - no conversion needed
 

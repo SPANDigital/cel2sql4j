@@ -145,6 +145,28 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /**
+     * {@code datetime(s)} for a literal of whole seconds, whose text then equals a stored whole
+     * second; {@code strftime('%Y-%m-%d %H:%M:%f', s)} for a fraction of one to three digits,
+     * which {@code datetime()} would drop. {@code %f} keeps milliseconds only, so a finer fraction
+     * would compare as another instant and is refused.
+     */
+    @Override
+    public void writeTimestampLiteralCast(StringBuilder w, String literal, SqlWriter writeExpr)
+            throws ConversionException {
+        int digits = SqlEmitters.timestampFractionDigits(literal);
+        if (digits == 0) {
+            writeTimestampCast(w, writeExpr);
+        } else if (digits <= 3) {
+            w.append("strftime('%Y-%m-%d %H:%M:%f', ");
+            writeExpr.write();
+            w.append(')');
+        } else {
+            throw ConversionException.of("Unsupported dialect feature",
+                    "a timestamp literal with a fraction of a second finer than a millisecond is not supported in SQLite");
+        }
+    }
+
     // --- Arrays ---
 
     @Override
@@ -164,13 +186,18 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append("), 0)");
     }
 
+    /**
+     * {@code json_extract(l, '$[' || (i) || ']')}: {@code ||} binds more tightly than every other
+     * binary operator, so the index is always in parentheses (cel2sql-conformance SPEC.md,
+     * "Computed list indexes"); {@code '$[' || n + 1 || ']'} would be a number.
+     */
     @Override
     public void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException {
         w.append("json_extract(");
         writeArray.write();
-        w.append(", '$[' || ");
+        w.append(", '$[' || (");
         writeIndex.write();
-        w.append(" || ']')");
+        w.append(") || ']')");
     }
 
     @Override

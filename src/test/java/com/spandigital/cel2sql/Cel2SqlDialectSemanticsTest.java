@@ -543,4 +543,77 @@ class Cel2SqlDialectSemanticsTest {
             .isInstanceOf(ConversionException.class)
             .hasMessage("Unsupported operation");
     }
+
+    // ===== split() on Spark and timestamp literals (conformance SPEC.md, v0.17.0) =====
+
+    /**
+     * Spark's split takes a Java regular expression: a literal delimiter is quoted with a
+     * backslash before each of \^$.|?*+()[]{} (strings/split_regex_metacharacter covers '.' and
+     * no limit), with a limit too, and as the bound value. A delimiter that is not a literal
+     * cannot be quoted and is refused, with a limit too. The other dialects take it as text.
+     */
+    @Test
+    void sparkQuotesALiteralSplitDelimiter() throws Exception {
+        assertThat(convert("name.split(\".\", 2).size() == 2", SPARK)).isEqualTo("size(split(name, '\\\\.', 2)) = 2");
+        assertThat(convert("name.split(\"a|b(c)\").size() == 2", SPARK))
+            .isEqualTo("size(split(name, 'a\\\\|b\\\\(c\\\\)')) = 2");
+        assertThat(convert("name.split(\"-\").size() == 2", SPARK)).isEqualTo("size(split(name, '-')) = 2");
+        ConvertResult result = convertParameterized("name.split(\"[x]\", 3).size() == 2", SPARK);
+        assertThat(result.sql()).isEqualTo("size(split(name, ?, 3)) = ?");
+        assertThat(result.parameters()).containsExactly("\\[x\\]", 2L);
+        assertThat(convert("name.split(\".\").size() == 2", DUCKDB)).isEqualTo("array_length(STRING_SPLIT(name, '.')) = 2");
+        assertThat(convert("name.split(suffix).size() == 2", DUCKDB)).isEqualTo("array_length(STRING_SPLIT(name, suffix)) = 2");
+    }
+
+    @Test
+    void sparkRefusesASplitDelimiterThatIsNotALiteral() {
+        for (String cel : List.of("name.split(suffix, 2).size() == 2", "name.split(suffix, 1).size() == 1",
+                "name.split(suffix, -1).size() == 2")) {
+            assertThatThrownBy(() -> convert(cel, SPARK)).as(cel)
+                .isInstanceOf(ConversionException.class)
+                .hasMessage("Unsupported dialect feature");
+        }
+    }
+
+    /**
+     * A timestamp literal's fraction of a second decides its form on MySQL and SQLite; trailing
+     * zeros do not count. The suite covers .123, .500, .000 and .2504; these are the other
+     * lengths, an offset, the parameterized form, and a string that is not a literal, which keeps
+     * the old form.
+     */
+    static Stream<Arguments> timestampLiterals() {
+        return Stream.of(
+            c("created_at == timestamp(\"2024-03-08T15:25:07.120Z\")", "MySQL", MYSQL,
+                "created_at = CAST('2024-03-08T15:25:07.120Z' AS DATETIME(6))"),
+            c("created_at == timestamp(\"2024-03-08T15:25:07.123456Z\")", "MySQL", MYSQL,
+                "created_at = CAST('2024-03-08T15:25:07.123456Z' AS DATETIME(6))"),
+            c("created_at == timestamp(\"2024-03-08T15:25:07Z\")", "MySQL", MYSQL,
+                "created_at = CAST('2024-03-08T15:25:07Z' AS DATETIME)"),
+            c("created_at == timestamp(\"2024-03-08T15:25:07.120Z\")", "SQLite", SQLITE,
+                "created_at = strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.120Z')"),
+            c("created_at == timestamp(\"2024-03-08T15:25:07.1+02:00\")", "SQLite", SQLITE,
+                "created_at = strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.1+02:00')"),
+            c("created_at == timestamp(\"2024-03-08T15:25:07.000000Z\")", "SQLite", SQLITE,
+                "created_at = datetime('2024-03-08T15:25:07.000000Z')"),
+            c("created_at == timestamp(\"2024-03-08T15:25:07.123Z\")", "PostgreSQL", PG,
+                "created_at = CAST('2024-03-08T15:25:07.123Z' AS TIMESTAMP WITH TIME ZONE)"),
+            c("created_at == timestamp(name)", "MySQL", MYSQL, "created_at = CAST(name AS DATETIME)"),
+            c("created_at == timestamp(name)", "SQLite", SQLITE, "created_at = datetime(name)"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("timestampLiterals")
+    void timestampLiterals(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    @Test
+    void timestampLiteralsParameterized() throws Exception {
+        String cel = "created_at == timestamp(\"2024-03-08T15:25:07.5Z\")";
+        assertThat(convertParameterized(cel, SQLITE).sql()).isEqualTo("created_at = strftime('%Y-%m-%d %H:%M:%f', ?)");
+        assertThat(convertParameterized(cel, MYSQL).sql()).isEqualTo("created_at = CAST(? AS DATETIME(6))");
+        assertThatThrownBy(() -> convert("created_at == timestamp(\"2024-03-08T15:25:07.123456Z\")", SQLITE))
+            .isInstanceOf(ConversionException.class)
+            .hasMessage("Unsupported dialect feature");
+    }
 }

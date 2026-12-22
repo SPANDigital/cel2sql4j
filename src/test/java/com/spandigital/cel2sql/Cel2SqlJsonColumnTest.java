@@ -268,7 +268,16 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(dynNested, SPARK, "EXISTS (SELECT 1 FROM EXPLODE(from_json(get_json_object(get_json_object(product.attributes, '$.specs'), '$.finishes'), 'ARRAY<STRING>')) AS f WHERE f = 'matte')"),
             Arguments.of(dynOne, PG, "(SELECT COUNT(*) FROM jsonb_array_elements_text(product.metadata->'labels') AS l WHERE l = 'new') = 1"),
             Arguments.of(hasJsonColumn, PG, "product.attributes->'specs'->'color' IS NOT NULL"),
-            Arguments.of("has(product.metadata.specs.color)", PG, "jsonb_extract_path(product.metadata, 'specs', 'color') IS NOT NULL"));
+            Arguments.of("has(product.metadata.specs.color)", PG, "jsonb_extract_path(product.metadata, 'specs', 'color') IS NOT NULL"),
+            // has() on BigQuery and Spark tells a JSON null from a missing key (conformance SPEC.md,
+            // "has() on BigQuery and Spark"); the suite covers one and two keys. These are one key
+            // under the element of a comprehension, three keys, and has() inside all().
+            Arguments.of(hasOne, BQ, "EXISTS (SELECT 1 FROM UNNEST(JSON_QUERY_ARRAY(product.items)) AS i WHERE JSON_QUERY(i, '$.sku') IS NOT NULL)"),
+            Arguments.of(hasOne, SPARK, "EXISTS (SELECT 1 FROM EXPLODE(from_json(product.items, 'ARRAY<STRING>')) AS i WHERE array_contains(json_object_keys(i), 'sku'))"),
+            Arguments.of("has(product.metadata.a.b.c)", BQ, "JSON_QUERY(product.metadata, '$.a.b.c') IS NOT NULL"),
+            Arguments.of("has(product.metadata.a.b.c)", SPARK, "array_contains(json_object_keys(get_json_object(product.metadata, '$.a.b')), 'c')"),
+            Arguments.of(allNested, BQ, "FALSE NOT IN (SELECT JSON_QUERY(p, '$.sku.code') IS NOT NULL FROM UNNEST(JSON_QUERY_ARRAY(product.parts)) AS p)"),
+            Arguments.of(allNested, SPARK, "FALSE NOT IN (SELECT array_contains(json_object_keys(get_json_object(p, '$.sku')), 'code') FROM EXPLODE(from_json(product.parts, 'ARRAY<STRING>')) AS p)"));
     }
 
     @ParameterizedTest(name = "{0} [{1}]")

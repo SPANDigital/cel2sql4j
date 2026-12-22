@@ -13,6 +13,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regex matching tests covering simple patterns, word boundary conversion,
@@ -37,7 +38,33 @@ class Cel2SqlRegexTest {
 
             // CEL's function form matches(string, pattern) is the member form, inside a condition
             Arguments.of("function_style_in_condition", "age > 1 && matches(name, \"a\")", "DuckDB", DUCKDB,
-                "age > 1 AND regexp_matches(name, 'a')")
+                "age > 1 AND regexp_matches(name, 'a')"),
+
+            // PostgreSQL rewrites a class escape only outside bracket expressions, other escapes
+            // and \Q...\E (conformance SPEC.md, "Rewriting regular expressions"); the suite covers
+            // [\d-], [(?:] and \(?:. A ] first in the set and a [:class:] are members.
+            Arguments.of("class_escape_after_bracket_first", "name.matches(\"[]\\\\d]\\\\d\")", "PostgreSQL", PG,
+                "name ~ '[]\\d][[:digit:]]'"),
+            Arguments.of("class_escape_after_negated_bracket_first", "name.matches(\"[^]\\\\s]\\\\s\")", "PostgreSQL", PG,
+                "name ~ '[^]\\s][[:space:]]'"),
+            Arguments.of("posix_class_in_bracket", "name.matches(\"[[:alpha:]\\\\w]+\\\\w\")", "PostgreSQL", PG,
+                "name ~ '[[:alpha:]\\w]+[[:alnum:]_]'"),
+            Arguments.of("quoted_text", "name.matches(\"\\\\Q\\\\d\\\\E\\\\d\")", "PostgreSQL", PG,
+                "name ~ '\\Q\\d\\E[[:digit:]]'"),
+            Arguments.of("escaped_backslash", "name.matches(\"\\\\\\\\d\")", "PostgreSQL", PG,
+                "name ~ '\\\\d'"),
+            Arguments.of("word_boundaries", "name.matches(\"\\\\ba\\\\B\")", "PostgreSQL", PG,
+                "name ~ '\\ya\\Y'"),
+            Arguments.of("non_capturing_group_kept", "name.matches(\"(?:\\\\d)+x\")", "PostgreSQL", PG,
+                "name ~ '(?:[[:digit:]])+x'"),
+
+            // The ? of (?: and (?i) opens a group, and is not a quantifier: these convert.
+            Arguments.of("non_capturing_group_star", "name.matches(\"^(?:ab)*$\")", "MySQL", MYSQL,
+                "name REGEXP '^(?:ab)*$'"),
+            Arguments.of("non_capturing_group_case_insensitive", "name.matches(\"(?i)(?:ab)+\")", "DuckDB", DUCKDB,
+                "regexp_matches(name, '(?:ab)+', 'i')"),
+            Arguments.of("non_capturing_group_optional", "name.matches(\"(?:ab)?c\")", "BigQuery", BQ,
+                "REGEXP_CONTAINS(name, '(?:ab)?c')")
         );
     }
 
@@ -50,5 +77,17 @@ class Cel2SqlRegexTest {
         String sql = Cel2Sql.convert(ast, opts);
         assertThat(sql).as("%s: CEL '%s' [%s]", name, celExpr, dialectName)
             .isEqualTo(expectedSql);
+    }
+
+    /** A quantified group that holds a quantifier is refused, a non-capturing one too. */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"(?:a+)+", "(?:a*)*", "((?:ab)+)+", "(?i)(?:a+)+"})
+    void nestedQuantifierIsRefused(String pattern) {
+        for (Dialect dialect : new Dialect[] {PG, MYSQL, DUCKDB, BQ}) {
+            assertThatThrownBy(() -> Cel2Sql.convert(CelHelper.compile("name.matches(\"" + pattern + "\")"),
+                    ConvertOptions.defaults().withDialect(dialect)))
+                .as("%s [%s]", pattern, dialect.name())
+                .isInstanceOf(com.spandigital.cel2sql.error.ConversionException.class);
+        }
     }
 }

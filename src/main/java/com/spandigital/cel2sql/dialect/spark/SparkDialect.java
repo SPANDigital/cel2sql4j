@@ -218,11 +218,17 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append(", '$.").append(escapeJSONFieldName(fieldName)).append("')");
     }
 
+    /**
+     * {@code array_contains(json_object_keys(x), 'k')}: {@code json_object_keys} lists the keys of
+     * the outermost object, a key whose value is JSON null among them, so the test tells such a key
+     * from a missing one, where {@code get_json_object(x, '$.k') IS NOT NULL} is false for both
+     * (cel2sql-conformance SPEC.md, "has() on BigQuery and Spark").
+     */
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
-        w.append("get_json_object(");
+        w.append("array_contains(json_object_keys(");
         writeBase.write();
-        w.append(", '$.").append(escapeJSONFieldName(fieldName)).append("') IS NOT NULL");
+        w.append("), '").append(escapeJSONFieldName(fieldName)).append("')");
     }
 
     @Override
@@ -288,9 +294,18 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         return true;
     }
 
+    /**
+     * {@code array_contains(json_object_keys(get_json_object(x, '$.a')), 'b')}: the keys of the
+     * parent, read with {@code get_json_object} (which gives an object as its JSON text), as
+     * {@link #writeJSONExistence}. A missing parent makes the test NULL.
+     */
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
-        SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot, pathSegments, " IS NOT NULL", SparkDialect::escapeJSONFieldName);
+        List<String> parent = pathSegments.subList(0, pathSegments.size() - 1);
+        String key = pathSegments.get(pathSegments.size() - 1);
+        w.append("array_contains(json_object_keys(");
+        SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot, parent, "", SparkDialect::escapeJSONFieldName);
+        w.append("), '").append(escapeJSONFieldName(key)).append("')");
     }
 
     /**
@@ -417,6 +432,12 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeSplit(StringBuilder w, SqlWriter writeStr, SqlWriter writeDelim) throws ConversionException {
         SqlEmitters.writeBinaryCall(w, "split", writeStr, writeDelim);
+    }
+
+    /** Spark's {@code split} takes a Java regular expression: {@code split(s, '.')} splits at every character. */
+    @Override
+    public boolean splitDelimiterIsRegex() {
+        return true;
     }
 
     @Override

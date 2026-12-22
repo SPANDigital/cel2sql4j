@@ -37,8 +37,9 @@ final class BigQueryRegex {
      *   <li>Check nesting depth</li>
      *   <li>Handle {@code (?i)} flag</li>
      *   <li>Reject other inline flags</li>
-     *   <li>Convert non-capturing groups to plain groups</li>
      * </ol>
+     *
+     * <p>The pattern is otherwise passed as written; {@code (?:...)} included.</p>
      *
      * @param re2Pattern the RE2 regex pattern
      * @return a {@link RegexResult} with the BigQuery pattern and case sensitivity flag
@@ -93,8 +94,8 @@ final class BigQueryRegex {
                     "inline flags other than (?i) are not supported in BigQuery regex");
         }
 
-        // 11. Convert non-capturing groups (?:...) to plain groups (...)
-        pattern = pattern.replace("(?:", "(");
+        // The rest of the pattern, (?:...) included, is passed as written (SPEC.md,
+        // "Rewriting regular expressions"): the engine reads it.
 
         // BigQuery uses RE2 natively - \d, \w, \s, \b are all supported without conversion
 

@@ -162,12 +162,17 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(" + 0");
     }
 
+    /**
+     * {@code double} is {@code DOUBLE} (a cast target from MySQL 8.0.17), not {@code DECIMAL},
+     * which is {@code DECIMAL(10, 0)} and rounds: {@code CAST('1.5' AS DECIMAL)} is 2
+     * (cel2sql-conformance SPEC.md, "double()").
+     */
     @Override
     public void writeTypeName(StringBuilder w, String celTypeName) {
         switch (celTypeName) {
             case "bool" -> w.append("UNSIGNED");
             case "bytes" -> w.append("BINARY");
-            case "double" -> w.append("DECIMAL");
+            case "double" -> w.append("DOUBLE");
             case "int" -> w.append("SIGNED");
             case "string" -> w.append("CHAR");
             case "uint" -> w.append("UNSIGNED");
@@ -202,6 +207,20 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append("CAST(");
         writeExpr.write();
         w.append(" AS DATETIME)");
+    }
+
+    /**
+     * {@code CAST(s AS DATETIME(6))} for a literal with a fraction of a second, which
+     * {@code DATETIME}, {@code DATETIME(0)}, would round; {@code CAST(s AS DATETIME)} otherwise.
+     */
+    @Override
+    public void writeTimestampLiteralCast(StringBuilder w, String literal, SqlWriter writeExpr)
+            throws ConversionException {
+        if (SqlEmitters.timestampFractionDigits(literal) == 0) {
+            writeTimestampCast(w, writeExpr);
+        } else {
+            SqlEmitters.writeCast(w, writeExpr, "DATETIME(6)");
+        }
     }
 
     // --- Arrays ---
@@ -479,11 +498,16 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         throw ConversionException.of("Unsupported operation", "string split is not supported in MySQL");
     }
 
+    /**
+     * MySQL has no function that joins the elements of a JSON array, so join() is refused
+     * (cel2sql-conformance SPEC.md, "Joining a list"): {@code JSON_UNQUOTE(l)} is the JSON text of
+     * the list whatever the delimiter, and {@code GROUP_CONCAT} over {@code JSON_TABLE} truncates
+     * at {@code group_concat_max_len} and is NULL for an empty list, whose join is the empty
+     * string.
+     */
     @Override
     public void writeJoin(StringBuilder w, SqlWriter writeArray, SqlWriter writeDelim) throws ConversionException {
-        w.append("JSON_UNQUOTE(");
-        writeArray.write();
-        w.append(')');
+        throw ConversionException.of("Unsupported operation", "array join is not supported in MySQL");
     }
 
     @Override
