@@ -114,7 +114,7 @@ class Cel2SqlRegexTest {
         "(a|a)*b",
         "(a|(aa))+b", "((aa)|a)+b", "(x(a|aa))+b",
         "(a|(?:aa))+b", "(?:a|(?:aa))*b", "(?:(?:aa)|a)+b",
-        "(a|(?:aa)){1,}b", "(a|aa){2,}b", "(a|aa){2,5}b"})
+        "(a|(?:aa)){1,}b", "(a|(aa)){1,}b", "(a|aa){2,}b", "(a|aa){2,5}b"})
     void quantifiedAlternationIsRefused(String pattern) {
         for (Dialect dialect : REGEX_DIALECTS) {
             assertThatThrownBy(() -> Cel2Sql.convert(CelHelper.compile(matches(pattern)),
@@ -141,5 +141,22 @@ class Cel2SqlRegexTest {
                 ConvertOptions.defaults().withDialect(dialect));
             assertThat(sql).as("%s [%s]", pattern, dialect.name()).isNotEmpty();
         }
+    }
+
+    /**
+     * A brace that opens no counted repetition ({@code {n}}, {@code {n,}}, {@code {n,m}}) is
+     * literal text in RE2, not a quantifier: no quantified alternation and no nested quantifier.
+     * They convert on PostgreSQL. Every other dialect first compiles the pattern with
+     * java.util.regex, which refuses each of these ("Illegal repetition"), so they are not
+     * converted there.
+     */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+        "(a|b){red,blue}", "(a|b){,3}x", "(a|b){x}", "(a|b){2,x}", "(a{x}b)+", "(a+){x}"})
+    void braceThatOpensNoRepetitionIsNoQuantifier(String pattern) throws Exception {
+        com.spandigital.cel2sql.dialect.RegexSafety.checkReDoS(pattern);
+        String sql = Cel2Sql.convert(CelHelper.compile(matches(pattern)),
+            ConvertOptions.defaults().withDialect(PG));
+        assertThat(sql).as(pattern).isNotEmpty();
     }
 }

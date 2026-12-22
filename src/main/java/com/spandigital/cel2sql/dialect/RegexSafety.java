@@ -218,15 +218,10 @@ public final class RegexSafety {
                 case ')' -> {
                     if (depth > 0) {
                         depth--;
-                        if (i + 1 < pattern.length()) {
-                            char next = pattern.charAt(i + 1);
-                            if (next == '*' || next == '+' || next == '?' || next == '{') {
-                                if (stackTop >= 0 && groupHasQuantifier[stackTop]) {
-                                    throw new ConversionException(
-                                            "Invalid pattern in expression",
-                                            "regex contains catastrophic nested quantifiers that could cause ReDoS");
-                                }
-                            }
+                        if (quantifierAt(pattern, i + 1) && stackTop >= 0 && groupHasQuantifier[stackTop]) {
+                            throw new ConversionException(
+                                    "Invalid pattern in expression",
+                                    "regex contains catastrophic nested quantifiers that could cause ReDoS");
                         }
                         if (stackTop > 0 && groupHasQuantifier[stackTop]) {
                             groupHasQuantifier[stackTop - 1] = true;
@@ -241,7 +236,7 @@ public final class RegexSafety {
                     if (ch == '?' && lastGroupOpen == i - 1) {
                         continue;
                     }
-                    if (stackTop >= 0) {
+                    if (stackTop >= 0 && quantifierAt(pattern, i)) {
                         groupHasQuantifier[stackTop] = true;
                     }
                 }
@@ -256,7 +251,8 @@ public final class RegexSafety {
      * each try every way of splitting a run of {@code a} among the alternatives. A {@code |}
      * outside every group, as in {@code a|b+}, and an alternation in a group that is not
      * repeated, {@code (?:a|b)c+}, are not refused; nor are {@code {n}} and {@code ?}, which
-     * are bounded. The pattern is the one {@link #maskLiterals(String)} returns, so a {@code |}
+     * are bounded, and a brace that opens no counted repetition, {@code (a|b){red,blue}}, which
+     * RE2 reads as literal text. The pattern is the one {@link #maskLiterals(String)} returns, so a {@code |}
      * in a bracket expression or after a backslash is no alternation.
      */
     private static boolean hasQuantifiedAlternation(String pattern) {
@@ -305,11 +301,47 @@ public final class RegexSafety {
         if (ch == '*' || ch == '+') {
             return true;
         }
-        if (ch == '{') {
-            int end = pattern.indexOf('}', i);
-            return end > i && pattern.substring(i, end).indexOf(',') >= 0;
+        int end = countedRepeatEnd(pattern, i);
+        return end > 0 && pattern.substring(i, end).indexOf(',') >= 0;
+    }
+
+    /**
+     * Reports whether {@code pattern[i..]} opens with a quantifier: {@code *}, {@code +},
+     * {@code ?} or a counted repetition, {@code {n}}, {@code {n,}} or {@code {n,m}}.
+     */
+    private static boolean quantifierAt(String pattern, int i) {
+        if (i >= pattern.length()) {
+            return false;
         }
-        return false;
+        char ch = pattern.charAt(i);
+        return ch == '*' || ch == '+' || ch == '?' || countedRepeatEnd(pattern, i) > 0;
+    }
+
+    /**
+     * Returns the offset of the closing brace of the counted repetition, {@code {n}},
+     * {@code {n,}} or {@code {n,m}}, opening at {@code pattern[i]}, or -1 if none opens there.
+     * RE2 reads any other brace, such as {@code {red,blue}}, {@code {,3}} or {@code {2,x}}, as
+     * literal text.
+     */
+    private static int countedRepeatEnd(String pattern, int i) {
+        if (i >= pattern.length() || pattern.charAt(i) != '{') {
+            return -1;
+        }
+        int j = skipDigits(pattern, i + 1);
+        if (j == i + 1) {
+            return -1;
+        }
+        if (j < pattern.length() && pattern.charAt(j) == ',') {
+            j = skipDigits(pattern, j + 1);
+        }
+        return j < pattern.length() && pattern.charAt(j) == '}' ? j : -1;
+    }
+
+    private static int skipDigits(String pattern, int i) {
+        while (i < pattern.length() && pattern.charAt(i) >= '0' && pattern.charAt(i) <= '9') {
+            i++;
+        }
+        return i;
     }
 
     /**
