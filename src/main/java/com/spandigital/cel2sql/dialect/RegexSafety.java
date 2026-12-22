@@ -97,12 +97,15 @@ public final class RegexSafety {
 
     /**
      * Validates that no quantified groups contain inner quantifiers (nested quantifiers).
-     * This detects patterns like {@code (a+)+} that can cause catastrophic backtracking.
+     * This detects patterns like {@code (a+)+} and {@code (?:a+)+} that can cause catastrophic
+     * backtracking. The {@code ?} right after a group's {@code (} is part of the group's opening,
+     * not a quantifier, so {@code (?:ab)+} is accepted.
      */
     private static void validateNoNestedQuantifiers(String pattern) throws ConversionException {
         int depth = 0;
         boolean[] groupHasQuantifier = new boolean[pattern.length() + 1]; // oversized but safe
         int stackTop = -1;
+        int lastGroupOpen = -2; // the index of the last unescaped '('
 
         for (int i = 0; i < pattern.length(); i++) {
             char ch = pattern.charAt(i);
@@ -114,6 +117,7 @@ public final class RegexSafety {
 
             switch (ch) {
                 case '(' -> {
+                    lastGroupOpen = i;
                     depth++;
                     stackTop++;
                     groupHasQuantifier[stackTop] = false;
@@ -140,6 +144,10 @@ public final class RegexSafety {
                     }
                 }
                 case '*', '+', '?', '{' -> {
+                    // The ? of (?:, (?i) and the like opens a group; it is not a quantifier.
+                    if (ch == '?' && lastGroupOpen == i - 1) {
+                        continue;
+                    }
                     if (stackTop >= 0) {
                         groupHasQuantifier[stackTop] = true;
                     }

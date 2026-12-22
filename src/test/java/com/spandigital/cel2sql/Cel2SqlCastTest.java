@@ -74,7 +74,7 @@ class Cel2SqlCastTest {
                 Arguments.of("cast_double_from_int", "double(age)", "PostgreSQL", PG,
                     "CAST(age AS DOUBLE PRECISION)"),
                 Arguments.of("cast_double_from_int", "double(age)", "MySQL", MYSQL,
-                    "CAST(age AS DECIMAL)"),
+                    "CAST(age AS DOUBLE)"),
                 Arguments.of("cast_double_from_int", "double(age)", "SQLite", SQLITE,
                     "CAST(age AS REAL)"),
                 Arguments.of("cast_double_from_int", "double(age)", "DuckDB", DUCKDB,

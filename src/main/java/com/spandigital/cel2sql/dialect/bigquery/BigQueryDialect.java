@@ -221,10 +221,16 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(", '$.").append(escapedField).append("')");
     }
 
+    /**
+     * {@code JSON_QUERY(x, '$.k') IS NOT NULL}: on a {@code JSON} value {@code JSON_QUERY} gives
+     * the JSON value {@code null} for a key whose value is JSON null, which is not SQL NULL, so the
+     * test tells such a key from a missing one, where {@code JSON_VALUE} gives SQL NULL for both
+     * (cel2sql-conformance SPEC.md, "has() on BigQuery and Spark").
+     */
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         String escapedField = escapeJSONFieldName(fieldName);
-        w.append("JSON_VALUE(");
+        w.append("JSON_QUERY(");
         writeBase.write();
         w.append(", '$.").append(escapedField).append("') IS NOT NULL");
     }
@@ -253,9 +259,10 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(") = 'null'");
     }
 
+    /** {@code JSON_QUERY(x, '$.a.b') IS NOT NULL}, as {@link #writeJSONExistence}. */
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
-        SqlEmitters.writeJsonPathProbe(w, "JSON_VALUE", writeRoot, pathSegments, " IS NOT NULL", BigQueryDialect::escapeJSONFieldName);
+        SqlEmitters.writeJsonPathProbe(w, "JSON_QUERY", writeRoot, pathSegments, " IS NOT NULL", BigQueryDialect::escapeJSONFieldName);
     }
 
     @Override

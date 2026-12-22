@@ -2600,6 +2600,19 @@ class Converter {
         dialect.writeReverse(str, () -> visit(target));
     }
 
+    /** {@code text} as a Java regular expression that matches it literally: a backslash before each of {@code \^$.|?*+()[]{}}. */
+    static String quoteJavaRegex(String text) {
+        StringBuilder out = new StringBuilder(text.length() + 4);
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if ("\\^$.|?*+()[]{}".indexOf(ch) >= 0) {
+                out.append('\\');
+            }
+            out.append(ch);
+        }
+        return out.toString();
+    }
+
     /**
      * Converts {@code str.split(delim)} to the dialect's split ({@code regexp_split_to_array(str, '***=' || delim)}
      * on PostgreSQL), and {@code str.split(delim, n)} as the conformance suite's SPEC.md,
@@ -2615,6 +2628,22 @@ class Converter {
         CelExpr delim = call.args().get(0);
         SqlWriter writeStr = () -> visit(target);
         SqlWriter writeDelim = () -> visit(delim);
+        if (dialect.splitDelimiterIsRegex()) {
+            // The delimiter is read as a Java regular expression: a literal one is quoted, and
+            // one known only at run time cannot be.
+            if (!isStringLiteral(delim)) {
+                throw unsupportedFeature("split() with a delimiter that is not a string literal is not supported by the "
+                        + dialect.name() + " dialect, whose split takes a regular expression");
+            }
+            String quoted = quoteJavaRegex(delim.constant().stringValue());
+            writeDelim = () -> {
+                if (parameterize) {
+                    writeParam(quoted);
+                } else {
+                    dialect.writeStringLiteral(str, quoted);
+                }
+            };
+        }
 
         if (call.args().size() < 2) {
             dialect.writeSplit(str, writeStr, writeDelim);
@@ -2915,6 +2944,10 @@ class Converter {
             return;
         }
 
+        if (isStringLiteral(arg)) {
+            dialect.writeTimestampLiteralCast(str, arg.constant().stringValue(), () -> visit(arg));
+            return;
+        }
         dialect.writeTimestampCast(str, () -> visit(arg));
     }
 

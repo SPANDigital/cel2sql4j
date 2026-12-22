@@ -889,4 +889,52 @@ class DialectSemanticsIntegrationTest {
         }
         soft.assertAll();
     }
+
+    /**
+     * Timestamp literals with a fraction of a second (conformance SPEC.md, "Timestamp literals"):
+     * MySQL's DATETIME(6) and SQLite's strftime('%Y-%m-%d %H:%M:%f', s). The suite covers .123,
+     * .500, .000 and .2504; these are trailing zeros, six digits, an offset and an ordering.
+     * Row 23 is at 15:25:07.123, row 26 at 12:00:00.2504 and row 18 at 12:00:45.
+     */
+    static Stream<Arguments> timestampLiteralFractions() {
+        return Stream.of(
+            Arguments.of("created_at == timestamp(\"2024-03-08T15:25:07.1230Z\")", Set.of(23L), Set.of()),
+            Arguments.of("created_at == timestamp(\"2024-03-08T17:25:07.123+02:00\")", Set.of(23L), Set.of()),
+            Arguments.of("created_at > timestamp(\"2024-06-01T12:00:00.25Z\")", Set.of(18L, 26L), Set.of()),
+            Arguments.of("created_at == timestamp(\"2024-06-01T12:00:00.250400Z\")", Set.of(26L), Set.of("sqlite")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("timestampLiteralFractions")
+    void timestampLiteralFractions(String cel, Set<Long> want, Set<String> refusedOn) throws Exception {
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (String engine : new TreeSet<>(DIALECTS.keySet())) {
+            if (refusedOn.contains(engine)) {
+                soft.assertThatThrownBy(() -> ids(engine, cel)).as("'%s' on %s", cel, engine)
+                    .isInstanceOf(ConversionException.class);
+                continue;
+            }
+            try {
+                soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(want);
+            } catch (AssertionError e) {
+                soft.fail(e.getMessage());
+            }
+        }
+        soft.assertAll();
+    }
+
+    /**
+     * PostgreSQL rewrites a class escape only outside bracket expressions (conformance SPEC.md,
+     * "Rewriting regular expressions"): with a ] first in the set, a [:class:] in it, and class
+     * escapes outside, it selects what DuckDB's RE2 selects from the pattern as written.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"^[]\\\\d-]+$", "^[[:space:]\\\\d-]+$", "\\\\d{3}-\\\\d", "^\\\\w+\\\\s\\\\w+\\\\b",
+        "(?:\\\\d)+-\\\\S"})
+    void postgresClassEscapesOutsideBrackets(String pattern) throws Exception {
+        String cel = "name.matches(\"" + pattern + "\")";
+        Set<Long> want = ids("duckdb", cel);
+        assertThat(want).as("'%s' on duckdb selects something", cel).isNotEmpty();
+        assertThat(ids("postgresql", cel)).as("'%s' on postgresql", cel).isEqualTo(want);
+    }
 }

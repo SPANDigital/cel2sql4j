@@ -21,6 +21,27 @@ public final class SqlEmitters {
     private SqlEmitters() {
     }
 
+    private static final java.util.regex.Pattern SECOND_FRACTION =
+            java.util.regex.Pattern.compile("\\d{2}:\\d{2}:\\d{2}\\.(\\d+)");
+
+    /**
+     * The number of digits of the fraction of a second in a timestamp literal, trailing zeros not
+     * counted: 0 for {@code 2024-01-01T10:00:00Z} and {@code ...00.000Z}, 1 for {@code ...07.500Z},
+     * 3 for {@code ...07.123Z} (cel2sql-conformance SPEC.md, "Timestamp literals").
+     */
+    public static int timestampFractionDigits(String literal) {
+        java.util.regex.Matcher m = SECOND_FRACTION.matcher(literal);
+        if (!m.find()) {
+            return 0;
+        }
+        String digits = m.group(1);
+        int end = digits.length();
+        while (end > 0 && digits.charAt(end - 1) == '0') {
+            end--;
+        }
+        return end;
+    }
+
     /** Writes {@code CAST(expr AS type)}. */
     public static void writeCast(StringBuilder w, SqlWriter writeExpr, String type) throws ConversionException {
         w.append("CAST(");
