@@ -16,9 +16,158 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.17.0 on every
-# dialect. The gaps that the sync to v0.17.0 found (regular expressions passed
-# as written, (?:ab)+ accepted, has() on BigQuery and Spark, double() on MySQL,
-# join() on MySQL, Spark's split delimiter, timestamp literals with a fraction
-# on MySQL and SQLite, and SQLite's computed list index) are fixed.
-[]
+# Entries found by the sync to suite v0.18.0, before the fixes. "Real defect": an error, an error
+# where SQL was expected or SQL where an error was expected, or wrong rows on a tested engine.
+# "Text only": different SQL that selects the expected rows.
+
+- id: durations/timestamp_minus_duration
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side:
+    datetime(created_at, '-1 hours') < datetime('2024-01-01T00:00:00Z'). The rows check selects the
+    expected rows.
+
+- id: durations/timestamp_plus_duration
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side:
+    datetime(created_at, '+90 seconds') < datetime('2024-01-01T00:00:00Z'). The rows check selects
+    the expected rows.
+
+- id: durations/timestamp_minus_negative_duration
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side:
+    datetime(created_at, '+30 minutes') < datetime('2024-01-01T01:00:00Z'). The rows check selects
+    the expected rows.
+
+- id: timestamps/timestamp_sub_duration
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side:
+    datetime(created_at, '-1 hours') <= datetime('2021-09-01T18:00:00Z'). The rows check selects the
+    expected rows.
+
+- id: timestamps/timestamp_compare_literal
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side: created_at >
+    datetime('2024-06-01T00:00:00Z'). The rows check selects the expected rows.
+
+- id: timestamps/timestamp_literal_milliseconds
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side: created_at =
+    strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.123Z'). The rows check selects the expected
+    rows.
+
+- id: timestamps/timestamp_literal_zero_fraction
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side: created_at =
+    datetime('2024-01-01T10:00:00.000Z'). The rows check selects the expected rows.
+
+- id: timestamps/compare_whole_second_literal
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side: updated_at >
+    datetime('2024-05-01T08:00:07Z'). The rows check selects the expected rows.
+
+- id: timestamps/compare_columns
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side: updated_at <
+    created_at. The rows check selects the expected rows.
+
+- id: timestamps/compare_finer_than_millisecond_stored
+  dialects: [sqlite]
+  reason: >-
+    Text only. A timestamp comparison compares text, not julianday() of each side: created_at =
+    strftime('%Y-%m-%d %H:%M:%f', '2024-06-01T12:00:00.250Z'). The rows check selects the expected
+    rows.
+
+- id: durations/timestamp_plus_milliseconds
+  dialects: [mysql]
+  reason: >-
+    Real defect. updated_at + INTERVAL 100 MILLISECOND: MySQL has no MILLISECOND unit, and the query
+    fails with a syntax error near 'MILLISECOND' (8.0).
+
+- id: durations/timestamp_plus_milliseconds
+  dialects: [sqlite]
+  reason: >-
+    Real defect. datetime(updated_at, '+100 milliseconds') = strftime('%Y-%m-%d %H:%M:%f',
+    '2024-05-01T08:00:07.200Z'): '+100 milliseconds' is no SQLite modifier, datetime() gives NULL,
+    and no row is selected (want [1]).
+
+- id: durations/timestamp_minus_milliseconds
+  dialects: [mysql]
+  reason: >-
+    Real defect. updated_at - INTERVAL 1500 MILLISECOND: a syntax error near 'MILLISECOND' on MySQL
+    (8.0).
+
+- id: durations/timestamp_minus_milliseconds
+  dialects: [sqlite]
+  reason: >-
+    Real defect. datetime(updated_at, '-1500 milliseconds') < strftime('%Y-%m-%d %H:%M:%f',
+    '2024-05-01T08:00:05.600Z'): NULL, and no row is selected (want [3]).
+
+- id: timestamps/compare_fraction_one_digit
+  dialects: [sqlite]
+  reason: >-
+    Real defect. updated_at is compared as text with strftime('%Y-%m-%d %H:%M:%f', ...) of the
+    literal, and a value stored with fewer digits in its fraction compares wrongly: selected ids [],
+    want [1].
+
+- id: timestamps/compare_fraction_two_digits
+  dialects: [sqlite]
+  reason: >-
+    Real defect. updated_at is compared as text with strftime('%Y-%m-%d %H:%M:%f', ...) of the
+    literal, and a value stored with fewer digits in its fraction compares wrongly: selected ids [],
+    want [2].
+
+- id: timestamps/compare_fraction_at_least
+  dialects: [sqlite]
+  reason: >-
+    Real defect. updated_at is compared as text with strftime('%Y-%m-%d %H:%M:%f', ...) of the
+    literal, and a value stored with fewer digits in its fraction compares wrongly: selected ids [2,
+    4], want [1, 2, 4].
+
+- id: timestamps/compare_fraction_less_than
+  dialects: [sqlite]
+  reason: >-
+    Real defect. updated_at is compared as text with strftime('%Y-%m-%d %H:%M:%f', ...) of the
+    literal, and a value stored with fewer digits in its fraction compares wrongly: selected ids [1,
+    2, 3], want [1, 3].
+
+- id: regex/backreference
+  dialects: [postgresql, mysql, duckdb, bigquery, spark, opensearch]
+  reason: >-
+    Real defect. (a)\1 converts (name ~ '(a)\1' on PostgreSQL) where the suite expects
+    invalid-regex: the pattern is compiled with java.util.regex, which has backreferences, and not
+    checked as RE2 (rule 9).
+
+- id: regex/nested_quantifier_hidden_by_nested_class
+  dialects: [postgresql, mysql, duckdb, bigquery, spark, opensearch]
+  reason: >-
+    Real defect. ([a[b]c)]+)+b converts where the suite expects invalid-regex: java.util.regex reads
+    [a[b]c)] as one nested class, where RE2 ends the set at the first ] and finds an unbalanced
+    parenthesis (rule 9).
+
+- id: regex/bracket_in_bracket_expression
+  dialects: [duckdb, bigquery]
+  reason: >-
+    Real defect. ^[[(] is refused (regex pattern does not compile: Unclosed character class) where
+    the suite expects SQL: RE2 reads a set of [ and (, but the pattern is compiled with
+    java.util.regex.
+
+- id: regex/posix_class_in_bracket_expression
+  dialects: [mysql, spark, opensearch]
+  reason: >-
+    Real defect. ^[[:alpha:]] converts (mark REGEXP '^[[:alpha:]]' on MySQL) where the suite expects
+    invalid-regex: rule 8 is not applied.
+
+- id: regex/intersection_in_bracket_expression
+  dialects: [mysql, spark, opensearch]
+  reason: >-
+    Real defect. ^[a&&b] converts (mark REGEXP '^[a&&b]' on MySQL) where the suite expects
+    invalid-regex: rule 8 is not applied.
