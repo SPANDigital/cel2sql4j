@@ -1,6 +1,7 @@
 package com.spandigital.cel2sql.dialect;
 
 import com.spandigital.cel2sql.error.ConversionException;
+import com.spandigital.cel2sql.error.ErrorMessages;
 
 import java.util.regex.Pattern;
 
@@ -33,6 +34,29 @@ public final class RegexSafety {
     public static final int MAX_NESTING_DEPTH = 10;
 
     private static final Pattern NESTED_QUANTIFIERS = Pattern.compile("[*+][*+]");
+
+    /**
+     * How a dialect's regex engine reads a <code>{</code> that does not open a well-formed counted
+     * repetition, <code>{n}</code>, <code>{n,}</code> or <code>{n,m}</code>: a brace before text
+     * that is not a count, such as <code>{x}</code> or <code>{red,blue}</code>, or with no closing
+     * brace.
+     */
+    public enum BraceMode {
+        /** RE2's reading (DuckDB, BigQuery): such a brace is literal text. */
+        LITERAL,
+        /**
+         * PostgreSQL's ARE reading: a <code>{</code> followed by a character other than a digit
+         * is literal text, and one followed by a digit opens a bound, which must be well formed:
+         * <code>a{x}</code> matches <code>a{x}</code>, and <code>a{2,x}</code> does not compile.
+         */
+        LITERAL_BEFORE_NON_DIGIT,
+        /**
+         * The reading of Java regular expressions (Spark, OpenSearch) and ICU (MySQL): every
+         * <code>{</code> opens a counted repetition, and one that is not well formed does not
+         * compile ("Illegal repetition").
+         */
+        COUNT_ONLY
+    }
 
     private RegexSafety() {
     }
@@ -68,11 +92,40 @@ public final class RegexSafety {
      * is not syntax. Read as syntax it could close a group early and hide a nested quantifier:
      * {@code ([)*a]+)+b} is {@code ([...]+)+b}.</p>
      *
+     * <p>This overload reads a brace that opens no counted repetition as RE2 does,
+     * {@link BraceMode#LITERAL}.</p>
+     *
      * @param re2Pattern the RE2 regex pattern (after any case-insensitivity flag has been stripped)
      * @throws ConversionException if any limit is exceeded or a catastrophic construct is detected
      */
     public static void checkReDoS(String re2Pattern) throws ConversionException {
+        checkReDoS(re2Pattern, BraceMode.LITERAL);
+    }
+
+    /**
+     * Runs the shared structural checks of {@link #checkReDoS(String)}, after refusing the
+     * constructs that regex engines read differently:
+     * <ul>
+     *   <li>extended mode <code>(?x)</code>, alone or with other flags: Java and PostgreSQL
+     *       ignore the space in <code>(a+){1, }</code>, which RE2 reads as literal text;</li>
+     *   <li>a standalone flag group such as <code>(?i)</code> anywhere but at the start of the
+     *       pattern (after a leading <code>(?i)</code>): RE2 attaches a quantifier that follows
+     *       the group to the atom before it, so <code>(a+)(?i)+b</code> is <code>(a+)+b</code>,
+     *       and PostgreSQL, MySQL and Java reject the pattern;</li>
+     *   <li>a count with a space or a leading zero, <code>{01,2}</code> or <code>{1, }</code>:
+     *       RE2 reads it as literal text, the other engines as a count or an error;</li>
+     *   <li>any other brace that opens no count, such as <code>{x}</code>, where {@code braces}
+     *       says the dialect's engine rejects it.</li>
+     * </ul>
+     *
+     * @param re2Pattern the RE2 regex pattern; a leading <code>(?i)</code> may be present
+     * @param braces how the dialect's engine reads a brace that opens no counted repetition
+     * @throws ConversionException if any limit is exceeded or a refused construct is detected
+     */
+    public static void checkReDoS(String re2Pattern, BraceMode braces) throws ConversionException {
         String pattern = maskLiterals(re2Pattern);
+        checkInlineFlags(pattern);
+        checkBraces(pattern, braces);
         if (NESTED_QUANTIFIERS.matcher(pattern).find()) {
             throw new ConversionException(
                     "Invalid pattern in expression",
@@ -101,6 +154,153 @@ public final class RegexSafety {
                     "Invalid pattern in expression",
                     String.format("nesting depth %d exceeds limit of %d", maxDepth, MAX_NESTING_DEPTH));
         }
+    }
+
+    /**
+     * Refuses an inline flag group that the engines read differently: extended mode
+     * <code>(?x)</code> anywhere, the flags <code>m</code>, <code>s</code> and <code>-</code>, and
+     * a standalone flag group anywhere but at the start of the pattern or right after a leading
+     * <code>(?i)</code>. The pattern is the one {@link #maskLiterals(String)} returns.
+     */
+    private static void checkInlineFlags(String pattern) throws ConversionException {
+        int start = pattern.startsWith("(?i)") ? 4 : 0;
+        for (int i = 0; i + 1 < pattern.length(); i++) {
+            if (pattern.charAt(i) != '(' || pattern.charAt(i + 1) != '?') {
+                continue;
+            }
+            int j = i + 2;
+            while (j < pattern.length() && (isAsciiLetter(pattern.charAt(j)) || pattern.charAt(j) == '-')) {
+                j++;
+            }
+            if (j == i + 2 || j == pattern.length() || (pattern.charAt(j) != ')' && pattern.charAt(j) != ':')) {
+                continue; // (?:, (?=, (?P<name>, ... or no flag group
+            }
+            String flags = pattern.substring(i + 2, j);
+            if (flags.indexOf('x') >= 0) {
+                throw invalid("extended mode (?x) is not supported");
+            }
+            if (flags.indexOf('m') >= 0 || flags.indexOf('s') >= 0 || flags.indexOf('-') >= 0) {
+                throw invalid("inline flags other than (?i) are not supported");
+            }
+            if (pattern.charAt(j) == ')' && i != 0 && i != start) {
+                throw invalid("an inline flag group such as (?i) is supported only at the start of the pattern");
+            }
+        }
+    }
+
+    /**
+     * Refuses a <code>{</code> that does not open a well-formed counted repetition where the
+     * engines disagree on it or the dialect's engine rejects it. A well-formed count is
+     * <code>{n}</code>, <code>{n,}</code> or <code>{n,m}</code>, of ASCII digits with no spaces
+     * and no leading zero on a number of more than one digit. A count with a space or such a
+     * leading zero is refused whatever {@code braces} says. The pattern is the one
+     * {@link #maskLiterals(String)} returns, so a brace in a bracket expression or after a
+     * backslash is not seen.
+     */
+    private static void checkBraces(String pattern, BraceMode braces) throws ConversionException {
+        for (int i = 0; i < pattern.length(); i++) {
+            if (pattern.charAt(i) != '{' || countedRepeatEnd(pattern, i) > 0) {
+                continue;
+            }
+            String ambiguous = ambiguousCountAt(pattern, i);
+            if (ambiguous != null) {
+                throw invalid("repetition count " + ambiguous + " has a space or a leading zero, which regex "
+                        + "engines read differently; write it as {n}, {n,} or {n,m}");
+            }
+            switch (braces) {
+                case LITERAL -> {
+                }
+                case LITERAL_BEFORE_NON_DIGIT -> {
+                    if (i + 1 < pattern.length() && isAsciiDigit(pattern.charAt(i + 1))) {
+                        throw invalid("a { followed by a digit must open a repetition count {n}, {n,} or {n,m} "
+                                + "on this dialect");
+                    }
+                }
+                case COUNT_ONLY -> throw invalid("a { must open a repetition count {n}, {n,} or {n,m} on this "
+                        + "dialect; write a literal brace as \\{");
+            }
+        }
+    }
+
+    /**
+     * Returns the brace opening at {@code pattern[i]} if it holds only digits, commas and white
+     * space, at least one digit, and a space or a number of more than one digit with a leading
+     * zero, such as <code>{01,2}</code>, <code>{1, }</code> or <code>{ 3}</code>; otherwise null.
+     */
+    private static String ambiguousCountAt(String pattern, int i) {
+        int end = pattern.indexOf('}', i);
+        if (end < 0) {
+            return null;
+        }
+        String body = pattern.substring(i + 1, end);
+        boolean digits = false;
+        boolean space = false;
+        boolean leadingZero = false;
+        for (int k = 0; k < body.length(); k++) {
+            char c = body.charAt(k);
+            if (isAsciiDigit(c)) {
+                digits = true;
+                if (c == '0' && (k == 0 || !isAsciiDigit(body.charAt(k - 1)))
+                        && k + 1 < body.length() && isAsciiDigit(body.charAt(k + 1))) {
+                    leadingZero = true;
+                }
+            } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\u000B') {
+                space = true;
+            } else if (c != ',') {
+                return null;
+            }
+        }
+        return digits && (space || leadingZero) ? pattern.substring(i, end + 1) : null;
+    }
+
+    /**
+     * Returns the pattern with a backslash before each <code>{</code> that RE2 reads as literal
+     * text, one outside a bracket expression, an escape and quoted text that does not open a
+     * well-formed counted repetition. {@code java.util.regex} rejects such a brace ("Illegal
+     * repetition"), so a dialect whose engine is RE2 checks that a pattern compiles with this
+     * form of it.
+     *
+     * @param pattern the RE2 regex pattern
+     * @return the pattern with its literal braces escaped
+     */
+    public static String escapeLiteralBraces(String pattern) {
+        StringBuilder out = new StringBuilder(pattern.length() + 4);
+        int i = 0;
+        while (i < pattern.length()) {
+            char ch = pattern.charAt(i);
+            int next;
+            if (ch == '\\') {
+                if (i + 1 < pattern.length() && pattern.charAt(i + 1) == 'Q') {
+                    int end = pattern.indexOf("\\E", i + 2);
+                    next = end < 0 ? pattern.length() : end + 2;
+                } else {
+                    next = skipEscape(pattern, i);
+                }
+            } else if (ch == '[') {
+                int end = bracketEnd(pattern, i);
+                next = end < 0 ? pattern.length() : end + 1;
+            } else {
+                if (ch == '{' && countedRepeatEnd(pattern, i) < 0) {
+                    out.append('\\');
+                }
+                next = i + 1;
+            }
+            out.append(pattern, i, next);
+            i = next;
+        }
+        return out.toString();
+    }
+
+    private static boolean isAsciiLetter(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    private static ConversionException invalid(String details) {
+        return new ConversionException(ErrorMessages.INVALID_PATTERN, details);
     }
 
     /**
@@ -252,7 +452,7 @@ public final class RegexSafety {
      * outside every group, as in {@code a|b+}, and an alternation in a group that is not
      * repeated, {@code (?:a|b)c+}, are not refused; nor are {@code {n}} and {@code ?}, which
      * are bounded, and a brace that opens no counted repetition, {@code (a|b){red,blue}}, which
-     * RE2 reads as literal text. The pattern is the one {@link #maskLiterals(String)} returns, so a {@code |}
+     * RE2 reads as literal text ({@link #checkBraces} refuses it where the engine does not). The pattern is the one {@link #maskLiterals(String)} returns, so a {@code |}
      * in a bracket expression or after a backslash is no alternation.
      */
     private static boolean hasQuantifiedAlternation(String pattern) {
@@ -318,30 +518,44 @@ public final class RegexSafety {
     }
 
     /**
-     * Returns the offset of the closing brace of the counted repetition, {@code {n}},
-     * {@code {n,}} or {@code {n,m}}, opening at {@code pattern[i]}, or -1 if none opens there.
-     * RE2 reads any other brace, such as {@code {red,blue}}, {@code {,3}} or {@code {2,x}}, as
-     * literal text.
+     * Returns the offset of the closing brace of the well-formed counted repetition,
+     * {@code {n}}, {@code {n,}} or {@code {n,m}}, opening at {@code pattern[i]}, or -1 if none
+     * opens there. Each number is ASCII digits with no leading zero unless it is 0.
+     * {@link #checkBraces} refuses, or lets through as literal text, every other brace.
      */
     private static int countedRepeatEnd(String pattern, int i) {
         if (i >= pattern.length() || pattern.charAt(i) != '{') {
             return -1;
         }
-        int j = skipDigits(pattern, i + 1);
-        if (j == i + 1) {
+        int j = countNumberEnd(pattern, i + 1);
+        if (j < 0) {
             return -1;
         }
         if (j < pattern.length() && pattern.charAt(j) == ',') {
-            j = skipDigits(pattern, j + 1);
+            j++;
+            if (j < pattern.length() && isAsciiDigit(pattern.charAt(j))) {
+                j = countNumberEnd(pattern, j);
+                if (j < 0) {
+                    return -1;
+                }
+            }
         }
         return j < pattern.length() && pattern.charAt(j) == '}' ? j : -1;
     }
 
-    private static int skipDigits(String pattern, int i) {
-        while (i < pattern.length() && pattern.charAt(i) >= '0' && pattern.charAt(i) <= '9') {
-            i++;
+    /**
+     * Returns the offset just past the number of a count that starts at {@code pattern[i]}, or
+     * -1 if there is none or it has a leading zero.
+     */
+    private static int countNumberEnd(String pattern, int i) {
+        int j = i;
+        while (j < pattern.length() && isAsciiDigit(pattern.charAt(j))) {
+            j++;
         }
-        return i;
+        if (j == i || (pattern.charAt(i) == '0' && j - i > 1)) {
+            return -1;
+        }
+        return j;
     }
 
     /**

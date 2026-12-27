@@ -1,6 +1,7 @@
 package com.spandigital.cel2sql;
 
 import com.spandigital.cel2sql.dialect.Dialect;
+import com.spandigital.cel2sql.dialect.RegexSafety;
 import com.spandigital.cel2sql.dialect.bigquery.BigQueryDialect;
 import com.spandigital.cel2sql.dialect.duckdb.DuckDbDialect;
 import com.spandigital.cel2sql.dialect.mysql.MySqlDialect;
@@ -8,6 +9,7 @@ import com.spandigital.cel2sql.dialect.opensearch.OpenSearchDialect;
 import com.spandigital.cel2sql.dialect.postgres.PostgresDialect;
 import com.spandigital.cel2sql.dialect.spark.SparkDialect;
 import com.spandigital.cel2sql.error.ConversionException;
+import com.spandigital.cel2sql.error.ErrorMessages;
 import com.spandigital.cel2sql.testutil.CelHelper;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -143,20 +145,121 @@ class Cel2SqlRegexTest {
         }
     }
 
+    private static void assertRefused(String pattern, Dialect... dialects) {
+        for (Dialect dialect : dialects) {
+            assertThatThrownBy(() -> Cel2Sql.convert(CelHelper.compile(matches(pattern)),
+                    ConvertOptions.defaults().withDialect(dialect)))
+                .as("%s [%s]", pattern, dialect.name())
+                .isInstanceOf(ConversionException.class)
+                // MySQL and BigQuery word a pattern java.util.regex rejects "Invalid regex pattern".
+                .satisfies(e -> assertThat(e.getMessage()).isIn(ErrorMessages.INVALID_PATTERN, "Invalid regex pattern"));
+        }
+    }
+
+    private static void assertConverts(String pattern, Dialect... dialects) throws Exception {
+        for (Dialect dialect : dialects) {
+            String sql = Cel2Sql.convert(CelHelper.compile(matches(pattern)),
+                ConvertOptions.defaults().withDialect(dialect));
+            assertThat(sql).as("%s [%s]", pattern, dialect.name()).isNotEmpty();
+        }
+    }
+
     /**
-     * A brace that opens no counted repetition ({@code {n}}, {@code {n,}}, {@code {n,m}}) is
-     * literal text in RE2, not a quantifier: no quantified alternation and no nested quantifier.
-     * They convert on PostgreSQL. Every other dialect first compiles the pattern with
-     * java.util.regex, which refuses each of these ("Illegal repetition"), so they are not
-     * converted there.
+     * An inline flag group is allowed only at the start of the pattern: after an atom RE2
+     * attaches a following quantifier to the atom, so {@code (a+)(?i)+b} is {@code (a+)+b}, and
+     * PostgreSQL, MySQL and Java reject the pattern.
      */
     @ParameterizedTest(name = "{0}")
     @org.junit.jupiter.params.provider.ValueSource(strings = {
-        "(a|b){red,blue}", "(a|b){,3}x", "(a|b){x}", "(a|b){2,x}", "(a{x}b)+", "(a+){x}"})
-    void braceThatOpensNoRepetitionIsNoQuantifier(String pattern) throws Exception {
-        com.spandigital.cel2sql.dialect.RegexSafety.checkReDoS(pattern);
-        String sql = Cel2Sql.convert(CelHelper.compile(matches(pattern)),
-            ConvertOptions.defaults().withDialect(PG));
-        assertThat(sql).as(pattern).isNotEmpty();
+        "abc(?i)", "(a+)(?i)+b", "(a|aa)(?i)+b", "a(?U)b", "a(?i)b"})
+    void inlineFlagGroupAfterTheStartIsRefused(String pattern) {
+        assertRefused(pattern, REGEX_DIALECTS);
+    }
+
+    /**
+     * Extended mode {@code (?x)} is refused on every dialect: Java and PostgreSQL ignore the
+     * space in {@code (a+){1, }}, which RE2 reads as literal text, so it would hide a nested
+     * quantifier there.
+     */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+        "(?x)abc", "(?x)(a+){1, }b", "(?ix)abc", "(?x:a b)", "a(?x)"})
+    void extendedModeIsRefused(String pattern) {
+        for (Dialect dialect : REGEX_DIALECTS) {
+            assertThatThrownBy(() -> Cel2Sql.convert(CelHelper.compile(matches(pattern)),
+                    ConvertOptions.defaults().withDialect(dialect)))
+                .as("%s [%s]", pattern, dialect.name())
+                .isInstanceOf(ConversionException.class)
+                .satisfies(e -> assertThat(((ConversionException) e).getInternalDetails())
+                    .contains("extended mode"));
+        }
+    }
+
+    /**
+     * A count with a leading zero or a space is literal text in RE2 and a count or an error in
+     * PostgreSQL, MySQL and Java, so it is refused on every dialect.
+     */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+        "(a|b){01,2}", "a{01}", "a{00}", "a{1,02}", "a{1, }", "a{ 1}"})
+    void countWithLeadingZeroOrSpaceIsRefused(String pattern) {
+        assertRefused(pattern, REGEX_DIALECTS);
+    }
+
+    /** A well-formed count, and a flag group at the start, convert on every dialect. */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+        "(?i)abc", "(?:ab)+", "a{3}", "a{0,10}", "a{10,}", "(a|b){3}"})
+    void wellFormedCountAndLeadingFlagConvert(String pattern) throws Exception {
+        assertConverts(pattern, REGEX_DIALECTS);
+    }
+
+    /**
+     * A brace that opens no counted repetition and is not followed by a digit is literal text
+     * in RE2 (DuckDB, BigQuery) and in PostgreSQL's ARE, and converts there, unchanged. Java
+     * (Spark, OpenSearch) and ICU (MySQL) reject it ("Illegal repetition"), so it is refused.
+     */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+        "(a{x}b)+", "(a+){x}", "(a|b){red,blue}", "(a|b){,3}x", "(a|b){x}", "a{"})
+    void braceBeforeANonDigitIsLiteralOnlyWhereTheEngineReadsItSo(String pattern) throws Exception {
+        assertConverts(pattern, PG, DUCKDB, BQ);
+        assertThat(Cel2Sql.convert(CelHelper.compile(matches(pattern)),
+            ConvertOptions.defaults().withDialect(DUCKDB))).contains(pattern);
+        assertRefused(pattern, MYSQL, SPARK, OPENSEARCH);
+    }
+
+    /**
+     * A brace followed by a digit that opens no well-formed count is literal text in RE2 only:
+     * PostgreSQL reads it as a bound, which does not compile, as do MySQL and Java.
+     */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"(a|b){2,x}", "a{2", "a{1,2,3}"})
+    void braceBeforeADigitIsLiteralOnlyInRe2(String pattern) throws Exception {
+        assertConverts(pattern, DUCKDB, BQ);
+        assertRefused(pattern, PG, MYSQL, SPARK, OPENSEARCH);
+    }
+
+    /** Each brace mode of {@link RegexSafety#checkReDoS(String, RegexSafety.BraceMode)}. */
+    @org.junit.jupiter.api.Test
+    void braceModes() throws Exception {
+        for (String p : new String[] {"(a{x}b)+", "(a+){x}", "(a|b){red,blue}", "a{"}) {
+            RegexSafety.checkReDoS(p, RegexSafety.BraceMode.LITERAL);
+            RegexSafety.checkReDoS(p, RegexSafety.BraceMode.LITERAL_BEFORE_NON_DIGIT);
+            assertThatThrownBy(() -> RegexSafety.checkReDoS(p, RegexSafety.BraceMode.COUNT_ONLY)).as(p)
+                .isInstanceOf(ConversionException.class);
+        }
+        for (String p : new String[] {"(a|b){2,x}", "a{2"}) {
+            RegexSafety.checkReDoS(p, RegexSafety.BraceMode.LITERAL);
+            assertThatThrownBy(() -> RegexSafety.checkReDoS(p, RegexSafety.BraceMode.LITERAL_BEFORE_NON_DIGIT))
+                .as(p).isInstanceOf(ConversionException.class);
+        }
+        for (RegexSafety.BraceMode mode : RegexSafety.BraceMode.values()) {
+            RegexSafety.checkReDoS("a{3}b{0,10}c{2,}", mode);
+            RegexSafety.checkReDoS("a\\{01,2}[{]x", mode); // an escaped brace, a brace in a set
+            assertThatThrownBy(() -> RegexSafety.checkReDoS("(a|b){01,2}", mode)).as("%s", mode)
+                .isInstanceOf(ConversionException.class);
+        }
+        assertThat(RegexSafety.escapeLiteralBraces("(a{x}b)+a{3}\\{[{]")).isEqualTo("(a\\{x}b)+a{3}\\{[{]");
     }
 }

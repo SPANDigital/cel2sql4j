@@ -76,7 +76,7 @@ final class PostgresRegex {
 
         // 4-7. Shared ReDoS safety checks (nested quantifiers, group count,
         //      quantified alternation, nesting depth)
-        RegexSafety.checkReDoS(pattern);
+        RegexSafety.checkReDoS(pattern, RegexSafety.BraceMode.LITERAL_BEFORE_NON_DIGIT);
 
         // 8. Rewrite the class escapes PostgreSQL's ARE reads differently
         String posix = rewriteClassEscapes(pattern);
