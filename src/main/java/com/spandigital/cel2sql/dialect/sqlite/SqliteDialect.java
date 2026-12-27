@@ -191,16 +191,35 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                     "a timestamp literal with a fraction of a second finer than a millisecond is not supported in SQLite");
         }
         w.append("julianday(");
+        int start = w.length();
         operand.write().write();
+        unwrapTimestampCast(w, start);
         for (TimestampMove move : operand.moves()) {
             w.append(", ");
-            int start = w.length();
+            int moveStart = w.length();
             move.write().write();
             if ("-".equals(move.op())) {
-                negateModifier(w, start);
+                negateModifier(w, moveStart);
             }
         }
         w.append(')');
+    }
+
+    private static final String TIMESTAMP_CAST_OPEN = "datetime(";
+
+    /**
+     * Where the SQL from offset {@code start} to the end of {@code w} is one call
+     * {@code datetime(y)} with one argument, {@link #writeTimestampCast} of a string that is not
+     * a literal, replaces it with {@code y}: {@code julianday(y)} reads the string as
+     * {@code datetime(y)} does, but keeps its fraction of a second, which {@code datetime()}
+     * drops, so {@code julianday(datetime(y))} compared {@code '2024-05-01T08:00:07.100Z'} as
+     * 07 (SPEC.md, "Timestamp comparisons on SQLite").
+     */
+    private static void unwrapTimestampCast(StringBuilder w, int start) {
+        if (isSingleCall(w, start, TIMESTAMP_CAST_OPEN, false)) {
+            w.deleteCharAt(w.length() - 1);
+            w.delete(start, start + TIMESTAMP_CAST_OPEN.length());
+        }
     }
 
     /**
@@ -482,7 +501,17 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
      * closes at the end. Parentheses in quoted text do not count.
      */
     private static boolean isFractionalTimestamp(StringBuilder w, int start) {
-        if (!w.substring(start).startsWith(FRACTIONAL_TIMESTAMP_OPEN)) {
+        return isSingleCall(w, start, FRACTIONAL_TIMESTAMP_OPEN, true);
+    }
+
+    /**
+     * Whether the SQL from offset {@code start} to the end of {@code w} is one call that opens
+     * with {@code open}, whose parenthesis closes at the end. Unless {@code anyArguments}, the
+     * call must also have one argument: no comma at its own level. Parentheses and commas in
+     * quoted text do not count.
+     */
+    private static boolean isSingleCall(StringBuilder w, int start, String open, boolean anyArguments) {
+        if (!w.substring(start).startsWith(open)) {
             return false;
         }
         int depth = 0;
@@ -500,6 +529,8 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                 if (depth == 0) {
                     return i == w.length() - 1;
                 }
+            } else if (ch == ',' && depth == 1 && !anyArguments) {
+                return false;
             }
         }
         return false;

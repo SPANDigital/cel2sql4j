@@ -15,6 +15,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MySQLContainer;
@@ -24,6 +25,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -928,6 +930,35 @@ class DialectSemanticsIntegrationTest {
             }
             try {
                 soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(want);
+            } catch (AssertionError e) {
+                soft.fail(e.getMessage());
+            }
+        }
+        soft.assertAll();
+    }
+
+    /**
+     * On SQLite, in a comparison, timestamp(s) of a string that is not a literal was
+     * julianday(datetime(s)), and datetime() dropped the fraction: the first case selected row 3
+     * (07) rather than row 1 (07.1). It is julianday(s). updated_at is 08:00:07.1, .12, 07 and
+     * .123 on rows 1 to 4 and NULL elsewhere. Not on MySQL, where CAST(s AS DATETIME) of such a
+     * string drops the fraction as well: a string that is not a literal keeps that form there.
+     */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', value = {
+        "updated_at == timestamp(\"2024-05-01T08:00:07\" + \".100Z\") | 1",
+        "updated_at < timestamp(\"2024-05-01T08:00:07\" + \".11Z\") + duration(\"10ms\") | 1 3",
+        "timestamp(\"2024-05-01T08:00:07\" + \".123Z\") == updated_at | 4"})
+    void timestampOfAStringKeepsItsFraction(String cel, String want) throws Exception {
+        Set<Long> expected = new TreeSet<>();
+        for (String id : want.split(" ")) {
+            expected.add(Long.parseLong(id));
+        }
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (String engine : List.of("duckdb", "postgresql", "sqlite")) {
+            try {
+                soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(expected);
+                soft.assertThat(idsParameterized(engine, cel)).as("'%s' on %s, bound", cel, engine).isEqualTo(expected);
             } catch (AssertionError e) {
                 soft.fail(e.getMessage());
             }

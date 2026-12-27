@@ -602,7 +602,13 @@ class Cel2SqlDialectSemanticsTest {
                 "julianday(created_at) = julianday('2024-03-08T15:25:07.1+02:00')"),
             c("created_at == timestamp(\"2024-03-08T15:25:07.000000Z\")", "SQLite", SQLITE,
                 "julianday(created_at) = julianday('2024-03-08T15:25:07.000000Z')"),
-            c("created_at == timestamp(name)", "SQLite", SQLITE, "julianday(created_at) = julianday(datetime(name))"),
+            // timestamp(s) of a string that is not a literal is julianday(s): datetime(s) would
+            // drop its fraction of a second.
+            c("created_at == timestamp(name)", "SQLite", SQLITE, "julianday(created_at) = julianday(name)"),
+            c("timestamp(name) - duration(\"1h\") <= timestamp(name + \".1Z\")", "SQLite", SQLITE,
+                "julianday(name, '-1 hours') <= julianday(name || '.1Z')"),
+            c("timestamp(name).getHours() == 1 && created_at > timestamp(name)", "SQLite", SQLITE,
+                "CAST(strftime('%H', datetime(name)) AS INTEGER) = 1 AND julianday(created_at) > julianday(name)"),
             c("timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\") == timestamp(\"2024-03-08T15:25:08.500Z\")",
                 "SQLite", SQLITE,
                 "julianday('2024-03-08T15:25:07.500Z', '+1 seconds') = julianday('2024-03-08T15:25:08.500Z')"),
@@ -616,7 +622,7 @@ class Cel2SqlDialectSemanticsTest {
             c("timestamp(\"2024-01-01T00:20:00Z\") + duration(\"1s\") > created_at", "SQLite", SQLITE,
                 "julianday('2024-01-01T00:20:00Z', '+1 seconds') > julianday(created_at)"),
             c("timestamp(name) + duration(\"1s\") > created_at", "SQLite", SQLITE,
-                "julianday(datetime(name), '+1 seconds') > julianday(created_at)"),
+                "julianday(name, '+1 seconds') > julianday(created_at)"),
             c("created_at != timestamp(\"2024-01-01T00:20:00Z\")", "SQLite", SQLITE,
                 "julianday(created_at) != julianday('2024-01-01T00:20:00Z')"),
             // Outside a comparison the literal keeps its form, and arithmetic on a literal with a
