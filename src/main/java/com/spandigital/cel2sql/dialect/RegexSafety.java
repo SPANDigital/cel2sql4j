@@ -87,9 +87,9 @@ public final class RegexSafety {
      *   <li>group nesting-depth limit</li>
      * </ol>
      *
-     * <p>The checks read the pattern through {@link #maskLiterals(String)}: a {@code (},
-     * {@code )}, {@code |} or quantifier inside a bracket expression, an escape or quoted text
-     * is not syntax. Read as syntax it could close a group early and hide a nested quantifier:
+     * <p>The checks refuse quoted text <code>\Q...\E</code> and then read the pattern through
+     * {@link #maskLiterals(String)}: a {@code (}, {@code )}, {@code |} or quantifier inside a
+     * bracket expression or an escape is not syntax. Read as syntax it could close a group early and hide a nested quantifier:
      * {@code ([)*a]+)+b} is {@code ([...]+)+b}.</p>
      *
      * <p>This overload reads a brace that opens no counted repetition as RE2 does,
@@ -106,8 +106,14 @@ public final class RegexSafety {
      * Runs the shared structural checks of {@link #checkReDoS(String)}, after refusing the
      * constructs that regex engines read differently:
      * <ul>
+     *   <li>quoted text <code>\Q...\E</code>, empty or not, anywhere: read as one character, an
+     *       empty quote hides a quantifier on the group before it, so <code>(a+)\Q\E+b</code>,
+     *       which is <code>(a+)+b</code>, would pass the nested-quantifier check;</li>
      *   <li>extended mode <code>(?x)</code>, alone or with other flags: Java and PostgreSQL
      *       ignore the space in <code>(a+){1, }</code>, which RE2 reads as literal text;</li>
+     *   <li>white space in a flag group, <code>(?x )</code>, <code>(?x :...)</code>,
+     *       <code>(? i)</code> or <code>(?i x)</code>: Java skips the space once {@code x} is on,
+     *       so <code>(?x )(a+) +b</code> is <code>(a+)+b</code> there;</li>
      *   <li>a standalone flag group such as <code>(?i)</code> anywhere but at the start of the
      *       pattern (after a leading <code>(?i)</code>): RE2 attaches a quantifier that follows
      *       the group to the atom before it, so <code>(a+)(?i)+b</code> is <code>(a+)+b</code>,
@@ -123,6 +129,9 @@ public final class RegexSafety {
      * @throws ConversionException if any limit is exceeded or a refused construct is detected
      */
     public static void checkReDoS(String re2Pattern, BraceMode braces) throws ConversionException {
+        if (hasQuotedText(re2Pattern)) {
+            throw invalid("quoted text \\Q...\\E is not supported");
+        }
         String pattern = maskLiterals(re2Pattern);
         checkInlineFlags(pattern);
         checkBraces(pattern, braces);
@@ -157,10 +166,31 @@ public final class RegexSafety {
     }
 
     /**
+     * Reports whether the pattern has a <code>\Q</code> escape anywhere, in a bracket expression
+     * too. An escaped backslash, <code>\\Q</code>, is a backslash and then {@code Q}, and is not
+     * one.
+     */
+    private static boolean hasQuotedText(String pattern) {
+        for (int i = 0; i + 1 < pattern.length(); i++) {
+            if (pattern.charAt(i) == '\\') {
+                if (pattern.charAt(i + 1) == 'Q') {
+                    return true;
+                }
+                i++;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Refuses an inline flag group that the engines read differently: extended mode
-     * <code>(?x)</code> anywhere, the flags <code>m</code>, <code>s</code> and <code>-</code>, and
-     * a standalone flag group anywhere but at the start of the pattern or right after a leading
-     * <code>(?i)</code>. The pattern is the one {@link #maskLiterals(String)} returns.
+     * <code>(?x)</code> anywhere, white space in a flag group, the flags <code>m</code>,
+     * <code>s</code> and <code>-</code>, and a standalone flag group anywhere but at the start of
+     * the pattern or right after a leading <code>(?i)</code>. The flag part of a group is every
+     * letter, {@code -} and white space after the <code>(?</code>, so an {@code x} or a space
+     * anywhere in it is refused whatever follows: Java's flag parser skips white space once
+     * {@code x} is on, so <code>(?x )</code> and <code>(?x :...)</code> are extended mode there.
+     * The pattern is the one {@link #maskLiterals(String)} returns.
      */
     private static void checkInlineFlags(String pattern) throws ConversionException {
         int start = pattern.startsWith("(?i)") ? 4 : 0;
@@ -169,15 +199,19 @@ public final class RegexSafety {
                 continue;
             }
             int j = i + 2;
-            while (j < pattern.length() && (isAsciiLetter(pattern.charAt(j)) || pattern.charAt(j) == '-')) {
+            while (j < pattern.length()
+                    && (isAsciiLetter(pattern.charAt(j)) || pattern.charAt(j) == '-' || isAsciiSpace(pattern.charAt(j)))) {
                 j++;
-            }
-            if (j == i + 2 || j == pattern.length() || (pattern.charAt(j) != ')' && pattern.charAt(j) != ':')) {
-                continue; // (?:, (?=, (?P<name>, ... or no flag group
             }
             String flags = pattern.substring(i + 2, j);
             if (flags.indexOf('x') >= 0) {
                 throw invalid("extended mode (?x) is not supported");
+            }
+            if (flags.chars().anyMatch(c -> isAsciiSpace((char) c))) {
+                throw invalid("white space in an inline flag group is not supported");
+            }
+            if (j == i + 2 || j == pattern.length() || (pattern.charAt(j) != ')' && pattern.charAt(j) != ':')) {
+                continue; // (?:, (?=, (?P<name>, ... or no flag group
             }
             if (flags.indexOf('m') >= 0 || flags.indexOf('s') >= 0 || flags.indexOf('-') >= 0) {
                 throw invalid("inline flags other than (?i) are not supported");
@@ -293,6 +327,10 @@ public final class RegexSafety {
 
     private static boolean isAsciiLetter(char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    private static boolean isAsciiSpace(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\u000B';
     }
 
     private static boolean isAsciiDigit(char c) {

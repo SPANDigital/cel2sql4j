@@ -50,8 +50,8 @@ class Cel2SqlRegexTest {
             Arguments.of("function_style_in_condition", "age > 1 && matches(name, \"a\")", "DuckDB", DUCKDB,
                 "age > 1 AND regexp_matches(name, 'a')"),
 
-            // PostgreSQL rewrites a class escape only outside bracket expressions, other escapes
-            // and \Q...\E (conformance SPEC.md, "Rewriting regular expressions"); the suite covers
+            // PostgreSQL rewrites a class escape only outside bracket expressions and other
+            // escapes (conformance SPEC.md, "Rewriting regular expressions"); the suite covers
             // [\d-], [(?:] and \(?:. A ] first in the set and a [:class:] are members.
             Arguments.of("class_escape_after_bracket_first", "name.matches(\"[]\\\\d]\\\\d\")", "PostgreSQL", PG,
                 "name ~ '[]\\d][[:digit:]]'"),
@@ -59,8 +59,6 @@ class Cel2SqlRegexTest {
                 "name ~ '[^]\\s][[:space:]]'"),
             Arguments.of("posix_class_in_bracket", "name.matches(\"[[:alpha:]\\\\w]+\\\\w\")", "PostgreSQL", PG,
                 "name ~ '[[:alpha:]\\w]+[[:alnum:]_]'"),
-            Arguments.of("quoted_text", "name.matches(\"\\\\Q\\\\d\\\\E\\\\d\")", "PostgreSQL", PG,
-                "name ~ '\\Q\\d\\E[[:digit:]]'"),
             Arguments.of("escaped_backslash", "name.matches(\"\\\\\\\\d\")", "PostgreSQL", PG,
                 "name ~ '\\\\d'"),
             Arguments.of("word_boundaries", "name.matches(\"\\\\ba\\\\B\")", "PostgreSQL", PG,
@@ -193,6 +191,46 @@ class Cel2SqlRegexTest {
                 .satisfies(e -> assertThat(((ConversionException) e).getInternalDetails())
                     .contains("extended mode"));
         }
+    }
+
+    /**
+     * A flag group with white space in it, {@code (?x )}, {@code (?x :...)}, {@code (? i)} or
+     * {@code (?i x)}, is refused on every dialect: Java skips the space once {@code x} is on, so
+     * {@code (?x )(a+) +b} is {@code (a+)+b} on Spark and OpenSearch.
+     */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+        "(?x )(a+) +b", "(?x :(a+) +b)", "(?ix)a", "(? i)a", "(?i x)a", "(?i :a)", "(?i\t)a"})
+    void whiteSpaceOrXInAFlagGroupIsRefused(String pattern) {
+        assertRefused(pattern, REGEX_DIALECTS);
+    }
+
+    /**
+     * Quoted text {@code \Q...\E}, empty or not, is refused on every dialect: read as one
+     * character, an empty quote hid the quantifier on the group before it, so
+     * {@code (a+)\Q\E+b}, which is {@code (a+)+b}, passed.
+     */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+        "(a+)\\Q\\E+b", "(a|aa)\\Q\\E+b", "a\\Qb\\Ec", "\\Q[\\E(a+)+]", "\\Q\\d\\E\\d", "a\\Qb", "[\\Q]\\E]"})
+    void quotedTextIsRefused(String pattern) {
+        for (Dialect dialect : REGEX_DIALECTS) {
+            assertThatThrownBy(() -> Cel2Sql.convert(CelHelper.compile(matches(pattern)),
+                    ConvertOptions.defaults().withDialect(dialect)))
+                .as("%s [%s]", pattern, dialect.name())
+                .isInstanceOf(ConversionException.class)
+                .satisfies(e -> assertThat(e.getMessage()).isIn(ErrorMessages.INVALID_PATTERN, "Invalid regex pattern"));
+        }
+        assertThatThrownBy(() -> RegexSafety.checkReDoS(pattern, RegexSafety.BraceMode.LITERAL)).as(pattern)
+            .isInstanceOf(ConversionException.class)
+            .satisfies(e -> assertThat(((ConversionException) e).getInternalDetails()).contains("quoted text"));
+    }
+
+    /** An escaped backslash before Q is no quoted text, and a space in a group is no flag. */
+    @org.junit.jupiter.api.Test
+    void escapedBackslashBeforeQAndSpaceInAGroupConvert() throws Exception {
+        assertConverts("\\\\Q", REGEX_DIALECTS);
+        assertConverts("(?:a b)", REGEX_DIALECTS);
     }
 
     /**
