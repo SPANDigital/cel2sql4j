@@ -40,7 +40,7 @@ final class OpenSearchRegex {
         if (masked.contains("(?m") || masked.contains("(?s") || masked.contains("(?-")) {
             throw invalid("inline flags other than (?i) are not supported");
         }
-        RegexSafety.checkReDoS(toValidate);
+        RegexSafety.checkReDoS(toValidate, RegexSafety.BraceMode.COUNT_ONLY);
         try {
             Pattern.compile(toValidate);
         } catch (PatternSyntaxException e) {

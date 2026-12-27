@@ -51,7 +51,9 @@ final class BigQueryRegex {
 
         // 2. Validate pattern compiles
         try {
-            Pattern.compile(re2Pattern);
+            // RE2 reads a brace that opens no counted repetition as literal text, which
+            // java.util.regex rejects: compile the pattern with such braces escaped.
+            Pattern.compile(RegexSafety.escapeLiteralBraces(re2Pattern));
         } catch (PatternSyntaxException e) {
             throw ConversionException.of(
                     "Invalid regex pattern",
@@ -79,7 +81,7 @@ final class BigQueryRegex {
 
         // 4-8. Shared ReDoS safety checks (nested quantifiers, group count,
         //      quantified alternation, nesting depth)
-        RegexSafety.checkReDoS(re2Pattern);
+        RegexSafety.checkReDoS(re2Pattern, RegexSafety.BraceMode.LITERAL);
 
         // 9. Handle (?i) flag -> set caseInsensitive=true, strip prefix
         boolean caseInsensitive = false;
