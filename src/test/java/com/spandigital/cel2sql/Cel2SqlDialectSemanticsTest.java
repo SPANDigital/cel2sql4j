@@ -577,9 +577,10 @@ class Cel2SqlDialectSemanticsTest {
 
     /**
      * A timestamp literal's fraction of a second decides its form on MySQL and SQLite; trailing
-     * zeros do not count. The suite covers .123, .500, .000 and .2504; these are the other
-     * lengths, an offset, the parameterized form, and a string that is not a literal, which keeps
-     * the old form.
+     * zeros do not count; in a comparison of two timestamps on SQLite each side is julianday().
+     * The suite covers .123, .500, .000 and .2504; these are the other lengths, an offset, the
+     * parameterized form, a string that is not a literal, which keeps the old form, !=,
+     * the forms outside a comparison, and durations under a second.
      */
     static Stream<Arguments> timestampLiterals() {
         return Stream.of(
@@ -589,35 +590,55 @@ class Cel2SqlDialectSemanticsTest {
                 "created_at = CAST('2024-03-08T15:25:07.123456Z' AS DATETIME(6))"),
             c("created_at == timestamp(\"2024-03-08T15:25:07Z\")", "MySQL", MYSQL,
                 "created_at = CAST('2024-03-08T15:25:07Z' AS DATETIME)"),
-            c("created_at == timestamp(\"2024-03-08T15:25:07.120Z\")", "SQLite", SQLITE,
-                "created_at = strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.120Z')"),
-            c("created_at == timestamp(\"2024-03-08T15:25:07.1+02:00\")", "SQLite", SQLITE,
-                "created_at = strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.1+02:00')"),
-            c("created_at == timestamp(\"2024-03-08T15:25:07.000000Z\")", "SQLite", SQLITE,
-                "created_at = datetime('2024-03-08T15:25:07.000000Z')"),
             c("created_at == timestamp(\"2024-03-08T15:25:07.123Z\")", "PostgreSQL", PG,
                 "created_at = CAST('2024-03-08T15:25:07.123Z' AS TIMESTAMP WITH TIME ZONE)"),
             c("created_at == timestamp(name)", "MySQL", MYSQL, "created_at = CAST(name AS DATETIME)"),
-            c("created_at == timestamp(name)", "SQLite", SQLITE, "created_at = datetime(name)"),
-            // On SQLite arithmetic on a literal with a fraction keeps it, where datetime() would
-            // drop it; arithmetic on anything else keeps datetime() (SPEC.md, "Intervals").
+            // On SQLite a comparison of two timestamps compares julianday() of each side, a
+            // literal written as it is and arithmetic as julianday(x, m1, m2, ...) (SPEC.md,
+            // "Timestamp comparisons on SQLite").
+            c("created_at == timestamp(\"2024-03-08T15:25:07.120Z\")", "SQLite", SQLITE,
+                "julianday(created_at) = julianday('2024-03-08T15:25:07.120Z')"),
+            c("created_at == timestamp(\"2024-03-08T15:25:07.1+02:00\")", "SQLite", SQLITE,
+                "julianday(created_at) = julianday('2024-03-08T15:25:07.1+02:00')"),
+            c("created_at == timestamp(\"2024-03-08T15:25:07.000000Z\")", "SQLite", SQLITE,
+                "julianday(created_at) = julianday('2024-03-08T15:25:07.000000Z')"),
+            c("created_at == timestamp(name)", "SQLite", SQLITE, "julianday(created_at) = julianday(datetime(name))"),
             c("timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\") == timestamp(\"2024-03-08T15:25:08.500Z\")",
                 "SQLite", SQLITE,
-                "strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.500Z'), '+1 seconds')"
-                    + " = strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:08.500Z')"),
+                "julianday('2024-03-08T15:25:07.500Z', '+1 seconds') = julianday('2024-03-08T15:25:08.500Z')"),
             c("created_at < timestamp(\"2024-01-01T00:19:59.600Z\") - duration(\"1h\") - duration(\"-1h\")",
                 "SQLite", SQLITE,
-                "created_at < strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f',"
-                    + " strftime('%Y-%m-%d %H:%M:%f', '2024-01-01T00:19:59.600Z'), '-1 hours'), '+1 hours')"),
+                "julianday(created_at) < julianday('2024-01-01T00:19:59.600Z', '-1 hours', '+1 hours')"),
             c("duration(\"1s\") + timestamp(\"2024-03-08T15:25:07.5Z\") > created_at", "SQLite", SQLITE,
-                "strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.5Z'), '+1 seconds')"
-                    + " > created_at"),
+                "julianday('2024-03-08T15:25:07.5Z', '+1 seconds') > julianday(created_at)"),
             c("created_at + duration(\"1s\") < timestamp(\"2024-01-01T00:20:00.600Z\")", "SQLite", SQLITE,
-                "datetime(created_at, '+1 seconds') < strftime('%Y-%m-%d %H:%M:%f', '2024-01-01T00:20:00.600Z')"),
+                "julianday(created_at, '+1 seconds') < julianday('2024-01-01T00:20:00.600Z')"),
             c("timestamp(\"2024-01-01T00:20:00Z\") + duration(\"1s\") > created_at", "SQLite", SQLITE,
-                "datetime(datetime('2024-01-01T00:20:00Z'), '+1 seconds') > created_at"),
+                "julianday('2024-01-01T00:20:00Z', '+1 seconds') > julianday(created_at)"),
             c("timestamp(name) + duration(\"1s\") > created_at", "SQLite", SQLITE,
-                "datetime(datetime(name), '+1 seconds') > created_at"));
+                "julianday(datetime(name), '+1 seconds') > julianday(created_at)"),
+            c("created_at != timestamp(\"2024-01-01T00:20:00Z\")", "SQLite", SQLITE,
+                "julianday(created_at) != julianday('2024-01-01T00:20:00Z')"),
+            // Outside a comparison the literal keeps its form, and arithmetic on a literal with a
+            // fraction keeps the fraction, where datetime() would drop it; arithmetic on anything
+            // else keeps datetime() (SPEC.md, "Timestamp literals", "Intervals").
+            c("timestamp(\"2024-03-08T15:25:07.500Z\").getMilliseconds() == 500", "SQLite", SQLITE,
+                "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', '2024-03-08T15:25:07.500Z')), 4) AS INTEGER)"
+                    + " = 500"),
+            c("(timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\")).getMilliseconds() == 500", "SQLite", SQLITE,
+                "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f',"
+                    + " '2024-03-08T15:25:07.500Z'), '+1 seconds')), 4) AS INTEGER) = 500"),
+            // Durations under a second (SPEC.md, "Durations").
+            c("created_at + duration(\"1500ms\") < timestamp(\"2024-01-01T00:20:00Z\")", "SQLite", SQLITE,
+                "julianday(created_at, '+1.5 seconds') < julianday('2024-01-01T00:20:00Z')"),
+            c("created_at - duration(\"2us\") < timestamp(\"2024-01-01T00:20:00Z\")", "SQLite", SQLITE,
+                "julianday(created_at, '-0.000002 seconds') < julianday('2024-01-01T00:20:00Z')"),
+            c("created_at - duration(\"-250ms\") < timestamp(\"2024-01-01T00:20:00Z\")", "SQLite", SQLITE,
+                "julianday(created_at, '+0.25 seconds') < julianday('2024-01-01T00:20:00Z')"),
+            c("created_at + duration(\"1500ms\") < timestamp(\"2024-01-01T00:20:00Z\")", "MySQL", MYSQL,
+                "created_at + INTERVAL 1500000 MICROSECOND < CAST('2024-01-01T00:20:00Z' AS DATETIME)"),
+            c("created_at + duration(\"2us\") < timestamp(\"2024-01-01T00:20:00Z\")", "MySQL", MYSQL,
+                "created_at + INTERVAL 2 MICROSECOND < CAST('2024-01-01T00:20:00Z' AS DATETIME)"));
     }
 
     @ParameterizedTest(name = "{0} [{1}]")
@@ -629,12 +650,11 @@ class Cel2SqlDialectSemanticsTest {
     @Test
     void timestampLiteralsParameterized() throws Exception {
         String cel = "created_at == timestamp(\"2024-03-08T15:25:07.5Z\")";
-        assertThat(convertParameterized(cel, SQLITE).sql()).isEqualTo("created_at = strftime('%Y-%m-%d %H:%M:%f', ?)");
+        assertThat(convertParameterized(cel, SQLITE).sql()).isEqualTo("julianday(created_at) = julianday(?)");
         assertThat(convertParameterized(cel, MYSQL).sql()).isEqualTo("created_at = CAST(? AS DATETIME(6))");
         assertThat(convertParameterized("timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\")"
                 + " == timestamp(\"2024-03-08T15:25:08.500Z\")", SQLITE).sql())
-            .isEqualTo("strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', ?), '+1 seconds')"
-                + " = strftime('%Y-%m-%d %H:%M:%f', ?)");
+            .isEqualTo("julianday(?, '+1 seconds') = julianday(?)");
         assertThatThrownBy(() -> convert("created_at == timestamp(\"2024-03-08T15:25:07.123456Z\")", SQLITE))
             .isInstanceOf(ConversionException.class)
             .hasMessage("Unsupported dialect feature");

@@ -300,4 +300,49 @@ class Cel2SqlRegexTest {
         }
         assertThat(RegexSafety.escapeLiteralBraces("(a{x}b)+a{3}\\{[{]")).isEqualTo("(a\\{x}b)+a{3}\\{[{]");
     }
+
+    /**
+     * A pattern that does not compile as RE2 is refused on every dialect, whatever its engine
+     * (SPEC.md, "Regular expression safety", rule 9): constructs that java.util.regex, ICU or
+     * PostgreSQL have and RE2 does not, beyond the suite's backreference and nested class. A
+     * backslash and a digit 1 to 9 is refused even where RE2 reads an octal escape, \12.
+     */
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+        "a\\12", "[\\1]", "a++b", "a?+b", "a{2}+b", "a{2}{3}", "a**", "(?>ab)c", "a\\Z", "\\Gab",
+        "(?<n>a)\\k<n>", "a\\R", "[[:foo:]]", "a{1001}", "\\p{Klingon}", "a\\C", "[z-a]", "(?d)ab",
+        "(?U)ab", "(?#c)ab", "a)", "(a"})
+    void patternThatIsNotRe2IsRefused(String pattern) {
+        assertRefused(pattern, REGEX_DIALECTS);
+    }
+
+    /**
+     * RE2 constructs that java.util.regex reads otherwise, or not at all, convert where nothing
+     * else refuses them: a [ and && in a set are members on PostgreSQL, DuckDB and BigQuery,
+     * \\p{Greek} and \\pL are classes, and an octal escape \\0 is NUL.
+     */
+    @org.junit.jupiter.api.Test
+    void re2ConstructsConvert() throws Exception {
+        assertConverts("^[[(]", PG, DUCKDB, BQ);
+        assertConverts("^[a&&b]", PG, DUCKDB, BQ);
+        assertConverts("^[[:alpha:][:^digit:]]", PG, DUCKDB, BQ);
+        assertConverts("\\p{Greek}\\pL", DUCKDB, BQ);
+        assertConverts("a\\0b", DUCKDB, BQ);
+        assertConverts("a*?b{2,3}?", REGEX_DIALECTS);
+    }
+
+    /**
+     * On MySQL, Spark and OpenSearch a [ in a set, a POSIX class among them, or && is refused,
+     * as ICU and Java read a nested class or an intersection (rule 8); an escaped \\[ or a single
+     * & converts.
+     */
+    @org.junit.jupiter.api.Test
+    void nestedSetSyntaxIsRefusedWhereTheEngineNestsSets() throws Exception {
+        for (String p : new String[] {"^[[(]", "[^a[]", "[[:alpha:]]", "[a&&b]", "[]&&]"}) {
+            assertRefused(p, MYSQL, SPARK, OPENSEARCH);
+        }
+        assertConverts("^[\\[(]", REGEX_DIALECTS);
+        assertConverts("^[a&b]", REGEX_DIALECTS);
+        assertConverts("^[a\\&&b]", PG, DUCKDB, BQ);
+    }
 }

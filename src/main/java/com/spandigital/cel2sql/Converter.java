@@ -248,6 +248,10 @@ class Converter {
     // The ids of the conditions of the conditionals being written. On OpenSearch == of a column
     // is null-safe there only (Dialect.nullSafeEqualsInConditionalOnly).
     private final Set<Long> conditionalConditions = new java.util.HashSet<>();
+    // The operands, by id, of the comparisons of two timestamps on a dialect that compares
+    // timestamps by value (Dialect.comparesTimestampsByValue); visit writes such an operand
+    // through Dialect.writeTimestampComparisonOperand.
+    private final Set<Long> timestampComparisonOperands = new java.util.HashSet<>();
     // How many of the expressions being written, where the dialect writes exists() as a field
     // predicate (OpenSearch), have their value taken rather than run as a query: a conditional,
     // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
@@ -431,6 +435,10 @@ class Converter {
                 throw new ConversionException(
                         ErrorMessages.CONVERSION_FAILED,
                         "output length exceeds maximum of " + maxOutputLength + " characters");
+            }
+            if (timestampComparisonOperands.contains(expr.id())) {
+                writeTimestampComparisonOperand(expr);
+                return;
             }
             Kind kind = expr.getKind();
             switch (kind) {
@@ -976,6 +984,7 @@ class Converter {
         CelExpr lhs = call.args().get(0);
         CelExpr rhs = call.args().get(1);
         boolean isEquals = EQUALS.equals(fun);
+        markTimestampComparisonOperands(lhs, rhs);
 
         // Handle NULL comparisons: IS NULL / IS NOT NULL
         if (isNullLiteral(rhs)) {
@@ -1235,6 +1244,7 @@ class Converter {
         CelExpr lhs = call.args().get(0);
         CelExpr rhs = call.args().get(1);
         String sqlOp = REVERSE_BINARY_OP_MAP.get(fun);
+        markTimestampComparisonOperands(lhs, rhs);
 
         // Handle JSON field comparison with numeric cast
         if (isJSONFieldRequiringCast(lhs, rhs) || isJSONFieldRequiringCast(rhs, lhs)) {
@@ -3015,6 +3025,68 @@ class Converter {
         dialect.writeTimestampArithmetic(str, op,
                 () -> visit(timestamp),
                 () -> visit(duration));
+    }
+
+    /**
+     * Marks {@code lhs} and {@code rhs}, the operands of a comparison, to be written through
+     * {@link Dialect#writeTimestampComparisonOperand} where both are timestamps and the dialect
+     * compares timestamps by value (cel2sql-conformance SPEC.md, "Timestamp comparisons on
+     * SQLite"). {@link #visit} writes a marked operand wherever the comparison writes it.
+     */
+    private void markTimestampComparisonOperands(CelExpr lhs, CelExpr rhs) {
+        if (dialect.comparesTimestampsByValue() && isTimestampType(getType(lhs)) && isTimestampType(getType(rhs))) {
+            timestampComparisonOperands.add(lhs.id());
+            timestampComparisonOperands.add(rhs.id());
+        }
+    }
+
+    /**
+     * Writes {@code expr}, a marked operand of a comparison of two timestamps, through
+     * {@link Dialect#writeTimestampComparisonOperand}: a literal, {@code timestamp(s)} of a string
+     * literal, as {@code s} alone; timestamp arithmetic, {@code x + d}, {@code x - d} or
+     * {@code d + x} ({@code x} itself possibly arithmetic or a literal), as its base and the
+     * durations it is moved by; anything else as it is otherwise written. The mark is lifted
+     * while {@code expr} is written, so that writing it as it otherwise is does not come back
+     * here, and put back after, as an operand may be written more than once.
+     */
+    private void writeTimestampComparisonOperand(CelExpr expr) throws ConversionException {
+        timestampComparisonOperands.remove(expr.id());
+        try {
+            List<Dialect.TimestampMove> moves = new ArrayList<>();
+            CelExpr ts = expr;
+            while (ts.getKind() == Kind.CALL && ts.call().args().size() == 2
+                    && (ADD.equals(ts.call().function()) || SUBTRACT.equals(ts.call().function()))) {
+                String fun = ts.call().function();
+                CelExpr lhs = ts.call().args().get(0);
+                CelExpr rhs = ts.call().args().get(1);
+                CelExpr base;
+                CelExpr duration;
+                if (isTimestampType(getType(lhs)) && isDurationType(getType(rhs))) {
+                    base = lhs;
+                    duration = rhs;
+                } else if (ADD.equals(fun) && isDurationType(getType(lhs)) && isTimestampType(getType(rhs))) {
+                    base = rhs;
+                    duration = lhs;
+                } else {
+                    break;
+                }
+                moves.add(0, new Dialect.TimestampMove(ADD.equals(fun) ? "+" : "-", () -> visit(duration)));
+                ts = base;
+            }
+            CelExpr timestamp = ts;
+            Dialect.TimestampOperand operand;
+            if (timestamp.getKind() == Kind.CALL && TYPE_CONVERT_TIMESTAMP.equals(timestamp.call().function())
+                    && timestamp.call().target().isEmpty() && timestamp.call().args().size() == 1
+                    && isStringLiteral(timestamp.call().args().get(0))) {
+                CelExpr arg = timestamp.call().args().get(0);
+                operand = new Dialect.TimestampOperand(() -> visit(arg), arg.constant().stringValue(), moves);
+            } else {
+                operand = new Dialect.TimestampOperand(() -> visit(timestamp), null, moves);
+            }
+            dialect.writeTimestampComparisonOperand(str, operand);
+        } finally {
+            timestampComparisonOperands.add(expr.id());
+        }
     }
 
     /**
