@@ -628,6 +628,20 @@ class Cel2SqlDialectSemanticsTest {
             c("(timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\")).getMilliseconds() == 500", "SQLite", SQLITE,
                 "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f',"
                     + " '2024-03-08T15:25:07.500Z'), '+1 seconds')), 4) AS INTEGER) = 500"),
+            // Outside a comparison, arithmetic by a duration with a fraction of a second keeps
+            // the fraction, where datetime() would add it and drop it; a whole duration on a
+            // column keeps datetime() (SPEC.md, "Durations", "Intervals").
+            c("(timestamp(\"2024-03-08T15:25:07Z\") + duration(\"100ms\")).getMilliseconds() == 100", "SQLite", SQLITE,
+                "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', datetime('2024-03-08T15:25:07Z'),"
+                    + " '+0.1 seconds')), 4) AS INTEGER) = 100"),
+            c("(created_at - duration(\"1500ms\")).getMilliseconds() == 500", "SQLite", SQLITE,
+                "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', created_at, '-1.5 seconds')), 4) AS INTEGER)"
+                    + " = 500"),
+            c("(created_at - duration(\"-250ms\") + duration(\"1h\")).getHours() == 1", "SQLite", SQLITE,
+                "CAST(strftime('%H', strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', created_at,"
+                    + " '+0.25 seconds'), '+1 hours')) AS INTEGER) = 1"),
+            c("(created_at + duration(\"1h\")).getMilliseconds() == 0", "SQLite", SQLITE,
+                "CAST(substr(strftime('%f', datetime(created_at, '+1 hours')), 4) AS INTEGER) = 0"),
             // Durations under a second (SPEC.md, "Durations").
             c("created_at + duration(\"1500ms\") < timestamp(\"2024-01-01T00:20:00Z\")", "SQLite", SQLITE,
                 "julianday(created_at, '+1.5 seconds') < julianday('2024-01-01T00:20:00Z')"),
@@ -655,6 +669,10 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convertParameterized("timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\")"
                 + " == timestamp(\"2024-03-08T15:25:08.500Z\")", SQLITE).sql())
             .isEqualTo("julianday(?, '+1 seconds') = julianday(?)");
+        assertThat(convertParameterized("(timestamp(\"2024-03-08T15:25:07Z\") + duration(\"100ms\"))"
+                + ".getMilliseconds() == 100", SQLITE).sql())
+            .isEqualTo("CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', datetime(?), '+0.1 seconds')), 4)"
+                + " AS INTEGER) = ?");
         assertThatThrownBy(() -> convert("created_at == timestamp(\"2024-03-08T15:25:07.123456Z\")", SQLITE))
             .isInstanceOf(ConversionException.class)
             .hasMessage("Unsupported dialect feature");

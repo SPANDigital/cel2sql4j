@@ -434,12 +434,16 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     /**
      * Writes {@code function(x, m)}, the value {@code x} moved by the modifier {@code m}, with
      * the sign of {@code m} flipped for {@code -}. {@code datetime()} drops a fraction of a
-     * second, so where {@code x} is itself written in {@link #FRACTIONAL_TIMESTAMP_OPEN} form (a
-     * timestamp literal with a fraction, or arithmetic on one), {@code datetime(x, m)} is
-     * {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}. A duration or interval SQLite takes is a
-     * whole number of seconds or more, so the result keeps the literal's fraction, and its text
-     * compares as a literal with that fraction does (conformance SPEC.md, "Timestamp literals").
-     * Any other {@code x} keeps {@code datetime()}, as the suite asserts (SPEC.md, "Intervals").
+     * second, so where the result has one, {@code datetime(x, m)} is
+     * {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}: where {@code x} is itself written in
+     * {@link #FRACTIONAL_TIMESTAMP_OPEN} form (a timestamp literal with a fraction, or arithmetic
+     * on one; conformance SPEC.md, "Timestamp literals"), and where {@code m} is a duration with
+     * a fraction of a second such as {@code '+0.1 seconds'} ({@link #writeDuration}), which
+     * {@code datetime()} would add and then drop (SPEC.md, "Durations"). Any other {@code x} and
+     * {@code m} keep {@code datetime()}, as the suite asserts (SPEC.md, "Intervals"). This is the
+     * form of arithmetic outside a comparison, such as the operand of an accessor; in a
+     * comparison of two timestamps each side is {@code julianday(x, m)} instead (SPEC.md,
+     * "Timestamp comparisons on SQLite").
      */
     private static void writeModified(StringBuilder w, String function, String op, SqlWriter writeValue,
                                       SqlWriter writeModifier) throws ConversionException {
@@ -447,17 +451,30 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(function).append('(');
         int valueStart = w.length();
         writeValue.write();
-        if ("datetime".equals(function) && isFractionalTimestamp(w, valueStart)) {
-            w.replace(open, valueStart, FRACTIONAL_TIMESTAMP_OPEN);
-        }
+        boolean fractional = isFractionalTimestamp(w, valueStart);
         w.append(", ");
         int start = w.length();
         writeModifier.write();
         if ("-".equals(op)) {
             negateModifier(w, start);
         }
+        fractional |= isFractionalSecondsModifier(w.substring(start));
         w.append(')');
+        if ("datetime".equals(function) && fractional) {
+            w.replace(open, valueStart, FRACTIONAL_TIMESTAMP_OPEN);
+        }
     }
+
+    /**
+     * Whether {@code modifier} is one {@link #writeDuration} writes with a fraction of a second,
+     * such as {@code '+0.1 seconds'} or {@code '-1.5 seconds'}.
+     */
+    private static boolean isFractionalSecondsModifier(String modifier) {
+        return FRACTIONAL_SECONDS_MODIFIER.matcher(modifier).matches();
+    }
+
+    private static final java.util.regex.Pattern FRACTIONAL_SECONDS_MODIFIER =
+        java.util.regex.Pattern.compile("'[+-][0-9]+\\.[0-9]+ seconds'");
 
     /**
      * Whether the SQL from offset {@code start} to the end of {@code w} is one call in

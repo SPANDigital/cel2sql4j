@@ -936,6 +936,46 @@ class DialectSemanticsIntegrationTest {
     }
 
     /**
+     * Arithmetic by a duration with a fraction of a second, outside a comparison, keeps the
+     * fraction (conformance SPEC.md, "Durations"): on SQLite datetime(x, '+0.1 seconds') added
+     * it and dropped it, so getMilliseconds() of the sum was 0; it is now
+     * strftime('%Y-%m-%d %H:%M:%f', x, m). updated_at is 08:00:07.1, .12, 07 and .123 on rows 1
+     * to 4 and NULL elsewhere; created_at is a whole second on every row but 23 (.123) and
+     * 26 (.2504). A null want is every row, and {@code except} is removed from it.
+     */
+    static Stream<Arguments> subSecondArithmetic() {
+        return Stream.of(
+            Arguments.of("(updated_at + duration(\"100ms\")).getMilliseconds() == 200", Set.of(1L), Set.of()),
+            Arguments.of("(updated_at + duration(\"100ms\")).getMilliseconds() == 100", Set.of(3L), Set.of()),
+            Arguments.of("(updated_at - duration(\"-250ms\") + duration(\"1h\")).getMilliseconds() == 350",
+                Set.of(1L), Set.of()),
+            Arguments.of("(updated_at - duration(\"1500ms\")).getSeconds() == 5", Set.of(1L, 2L, 3L, 4L), Set.of()),
+            Arguments.of("(created_at - duration(\"1500ms\")).getMilliseconds() == 500", null, Set.of(23L, 26L)),
+            Arguments.of("(timestamp(\"2024-03-08T15:25:07Z\") + duration(\"100ms\")).getMilliseconds() == 100",
+                null, Set.of()));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("subSecondArithmetic")
+    void subSecondArithmetic(String cel, Set<Long> want, Set<Long> except) throws Exception {
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (String engine : new TreeSet<>(DIALECTS.keySet())) {
+            Set<Long> expected = want;
+            if (expected == null) {
+                expected = new TreeSet<>(everyone(engine));
+                expected.removeAll(except);
+            }
+            try {
+                soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(expected);
+                soft.assertThat(idsParameterized(engine, cel)).as("'%s' on %s, bound", cel, engine).isEqualTo(expected);
+            } catch (AssertionError e) {
+                soft.fail(e.getMessage());
+            }
+        }
+        soft.assertAll();
+    }
+
+    /**
      * PostgreSQL rewrites a class escape only outside bracket expressions (conformance SPEC.md,
      * "Rewriting regular expressions"): with a ] first in the set, a [:class:] in it, and class
      * escapes outside, it selects what DuckDB's RE2 selects from the pattern as written.
