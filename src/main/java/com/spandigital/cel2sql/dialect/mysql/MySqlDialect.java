@@ -407,8 +407,17 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     // --- Timestamps ---
 
+    /**
+     * {@code INTERVAL n UNIT}. MySQL has no {@code MILLISECOND} unit ({@code INTERVAL 100
+     * MILLISECOND} is a syntax error on 8.0 and 8.4), so a duration in milliseconds is written in
+     * microseconds, {@code INTERVAL 100000 MICROSECOND} (cel2sql-conformance SPEC.md, "Durations").
+     */
     @Override
     public void writeDuration(StringBuilder w, long value, String unit) {
+        if ("MILLISECOND".equals(unit)) {
+            w.append("INTERVAL ").append(value * 1000).append(" MICROSECOND");
+            return;
+        }
         w.append("INTERVAL ").append(value).append(' ').append(unit);
     }
 

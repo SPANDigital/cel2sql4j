@@ -4,8 +4,6 @@ import com.spandigital.cel2sql.dialect.RegexResult;
 import com.spandigital.cel2sql.dialect.RegexSafety;
 import com.spandigital.cel2sql.error.ConversionException;
 
-import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * Converts RE2 regex patterns to BigQuery regex format.
@@ -49,16 +47,8 @@ final class BigQueryRegex {
         // 1. Check pattern length
         RegexSafety.checkLength(re2Pattern);
 
-        // 2. Validate pattern compiles
-        try {
-            // RE2 reads a brace that opens no counted repetition as literal text, which
-            // java.util.regex rejects: compile the pattern with such braces escaped.
-            Pattern.compile(RegexSafety.escapeLiteralBraces(re2Pattern));
-        } catch (PatternSyntaxException e) {
-            throw ConversionException.of(
-                    "Invalid regex pattern",
-                    "regex pattern does not compile: " + e.getDescription());
-        }
+        // 2. The pattern must compile as RE2, the engine of BigQuery: checkReDoS checks it
+        //    (RegexSafety.checkCompilesAsRe2), as java.util.regex reads some patterns otherwise.
 
         // 3. Reject lookahead, lookbehind, and named groups
         // A (?= inside a bracket expression, an escape or \Q...\E is not a lookahead.
@@ -81,7 +71,7 @@ final class BigQueryRegex {
 
         // 4-8. Shared ReDoS safety checks (nested quantifiers, group count,
         //      quantified alternation, nesting depth)
-        RegexSafety.checkReDoS(re2Pattern, RegexSafety.BraceMode.LITERAL);
+        RegexSafety.checkReDoS(re2Pattern, RegexSafety.BraceMode.LITERAL, RegexSafety.SetMode.FLAT);
 
         // 9. Handle (?i) flag -> set caseInsensitive=true, strip prefix
         boolean caseInsensitive = false;

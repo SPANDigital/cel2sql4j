@@ -58,6 +58,27 @@ public final class RegexSafety {
         COUNT_ONLY
     }
 
+    /**
+     * How a dialect's regex engine reads a <code>[</code> inside a bracket expression, and the two
+     * characters <code>&amp;&amp;</code> there (suite SPEC.md, "Regular expression safety", rule 8).
+     */
+    public enum SetMode {
+        /**
+         * The reading of RE2 (DuckDB, BigQuery) and PostgreSQL's ARE: such a <code>[</code> is a
+         * member of the set, unless it opens a class such as <code>[:alpha:]</code>, and
+         * <code>&amp;&amp;</code> is two members.
+         */
+        FLAT,
+        /**
+         * The reading of ICU (MySQL) and Java (Spark, OpenSearch): such a <code>[</code> opens a
+         * nested class and <code>&amp;&amp;</code> is an intersection, so <code>^[[(]</code> does
+         * not compile, <code>[[:alpha:]]</code> is the set of {@code :}, {@code a}, {@code l},
+         * {@code p} and {@code h} in Java, and <code>[a&amp;&amp;b]</code> matches nothing. A
+         * bracket expression holding either is refused.
+         */
+        NESTED
+    }
+
     private RegexSafety() {
     }
 
@@ -129,8 +150,35 @@ public final class RegexSafety {
      * @throws ConversionException if any limit is exceeded or a refused construct is detected
      */
     public static void checkReDoS(String re2Pattern, BraceMode braces) throws ConversionException {
+        checkReDoS(re2Pattern, braces, SetMode.FLAT);
+    }
+
+    /**
+     * Runs the checks of {@link #checkReDoS(String, BraceMode)}, and also refuses:
+     * <ul>
+     *   <li>where {@code sets} is {@link SetMode#NESTED}, a bracket expression that holds a
+     *       <code>[</code> other than an escaped <code>\[</code>, a POSIX class such as
+     *       <code>[:alpha:]</code> among them, or the two characters <code>&amp;&amp;</code>, so
+     *       that every bracket expression of a pattern that passes ends where RE2 ends it;</li>
+     *   <li>a pattern that does not compile as RE2 ({@link #checkCompilesAsRe2(String)}), whatever
+     *       the dialect's engine.</li>
+     * </ul>
+     *
+     * <p>Suite SPEC.md, "Regular expression safety", rules 8 and 9.</p>
+     *
+     * @param re2Pattern the RE2 regex pattern; a leading <code>(?i)</code> may be present
+     * @param braces how the dialect's engine reads a brace that opens no counted repetition
+     * @param sets how the dialect's engine reads a <code>[</code> or <code>&amp;&amp;</code> in a
+     *        bracket expression
+     * @throws ConversionException if any limit is exceeded or a refused construct is detected
+     */
+    public static void checkReDoS(String re2Pattern, BraceMode braces, SetMode sets) throws ConversionException {
         if (hasQuotedText(re2Pattern)) {
             throw invalid("quoted text \\Q...\\E is not supported");
+        }
+        if (sets == SetMode.NESTED && hasNestedSetSyntax(re2Pattern)) {
+            throw invalid("a [ (other than an escaped \\[) or && in a bracket expression is read as a nested "
+                    + "class or an intersection on this dialect; it is not supported");
         }
         String pattern = maskLiterals(re2Pattern);
         checkInlineFlags(pattern);
@@ -163,6 +211,8 @@ public final class RegexSafety {
                     "Invalid pattern in expression",
                     String.format("nesting depth %d exceeds limit of %d", maxDepth, MAX_NESTING_DEPTH));
         }
+
+        checkCompilesAsRe2(re2Pattern);
     }
 
     /**
@@ -184,12 +234,13 @@ public final class RegexSafety {
 
     /**
      * Refuses an inline flag group that the engines read differently: extended mode
-     * <code>(?x)</code> anywhere, white space in a flag group, the flags <code>m</code>,
-     * <code>s</code> and <code>-</code>, and a standalone flag group anywhere but at the start of
+     * <code>(?x)</code> anywhere, white space in a flag group, every flag but <code>i</code>, and a standalone flag group anywhere but at the start of
      * the pattern or right after a leading <code>(?i)</code>. The flag part of a group is every
      * letter, {@code -} and white space after the <code>(?</code>, so an {@code x} or a space
      * anywhere in it is refused whatever follows: Java's flag parser skips white space once
      * {@code x} is on, so <code>(?x )</code> and <code>(?x :...)</code> are extended mode there.
+     * Any flag other than {@code i} is refused: {@code m}, {@code s}, {@code U}, {@code -}, and
+     * the flags only Java has, such as {@code d} and {@code u}.
      * The pattern is the one {@link #maskLiterals(String)} returns.
      */
     private static void checkInlineFlags(String pattern) throws ConversionException {
@@ -213,7 +264,7 @@ public final class RegexSafety {
             if (j == i + 2 || j == pattern.length() || (pattern.charAt(j) != ')' && pattern.charAt(j) != ':')) {
                 continue; // (?:, (?=, (?P<name>, ... or no flag group
             }
-            if (flags.indexOf('m') >= 0 || flags.indexOf('s') >= 0 || flags.indexOf('-') >= 0) {
+            if (flags.chars().anyMatch(c -> c != 'i')) {
                 throw invalid("inline flags other than (?i) are not supported");
             }
             if (pattern.charAt(j) == ')' && i != 0 && i != start) {
@@ -323,6 +374,85 @@ public final class RegexSafety {
             i = next;
         }
         return out.toString();
+    }
+
+    /**
+     * Reports whether a bracket expression of the pattern holds a <code>[</code> that is not
+     * escaped, a POSIX class such as <code>[:alpha:]</code> among them, or the two characters
+     * <code>&amp;&amp;</code>. RE2 reads such a <code>[</code> as a member and
+     * <code>&amp;&amp;</code> as two members; ICU and Java read a nested class and an
+     * intersection. An escape, in a bracket expression or out of one, is one character:
+     * <code>\[</code> and <code>\&amp;</code> are members. An unterminated bracket expression
+     * is left to {@link #checkCompilesAsRe2(String)}.
+     */
+    private static boolean hasNestedSetSyntax(String pattern) {
+        int i = 0;
+        while (i < pattern.length()) {
+            char ch = pattern.charAt(i);
+            if (ch == '\\') {
+                i = skipEscape(pattern, i);
+            } else if (ch == '[') {
+                int end = bracketEnd(pattern, i);
+                if (end < 0) {
+                    return false;
+                }
+                int j = i + 1;
+                if (j < end && pattern.charAt(j) == '^') {
+                    j++;
+                }
+                while (j < end) {
+                    char c = pattern.charAt(j);
+                    if (c == '\\') {
+                        j = skipEscape(pattern, j);
+                    } else if (c == '[' || (c == '&' && j + 1 < end && pattern.charAt(j + 1) == '&')) {
+                        return true;
+                    } else {
+                        j++;
+                    }
+                }
+                i = end + 1;
+            } else {
+                i++;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Refuses a pattern that does not compile as RE2 (suite SPEC.md, "Regular expression
+     * safety", rule 9), whatever the engine of the dialect, and a backreference anywhere.
+     *
+     * <p>Java has no RE2, and {@code java.util.regex} reads many patterns RE2 rejects, so the
+     * pattern is parsed by {@code Re2Syntax}, a port of the checks of Go's {@code regexp/syntax}
+     * (the Perl flags RE2's syntax uses): an escape RE2 does not know, a backreference,
+     * lookaround, atomic groups, a possessive or doubled quantifier, an unknown Unicode or POSIX
+     * class, a count above 1000 and unbalanced parentheses or brackets are refused. A
+     * <code>[</code> in a bracket expression is a member there, so
+     * <code>([a[b]c)]+)+b</code>, an unbalanced parenthesis in RE2, is refused, and
+     * <code>^[[(]</code> compiles.</p>
+     *
+     * <p>A backslash and a digit 1 to 9 is refused anywhere, a bracket expression included: a
+     * single digit is a backreference RE2 does not compile, and <code>\12</code>, an octal escape
+     * in RE2, is a backreference in PostgreSQL, ICU and Java. An escaped backslash,
+     * <code>\\1</code>, is a backslash and then {@code 1}.</p>
+     *
+     * @param pattern the RE2 regex pattern
+     * @throws ConversionException if the pattern does not compile as RE2 or has a backreference
+     */
+    public static void checkCompilesAsRe2(String pattern) throws ConversionException {
+        for (int i = 0; i + 1 < pattern.length(); i++) {
+            if (pattern.charAt(i) == '\\') {
+                char next = pattern.charAt(i + 1);
+                if (next >= '1' && next <= '9') {
+                    throw invalid("a backreference \\" + next + " is not supported");
+                }
+                i++;
+            }
+        }
+        String error = Re2Syntax.error(pattern);
+        if (error != null) {
+            throw invalid("regex pattern does not compile as RE2: " + error);
+        }
     }
 
     private static boolean isAsciiLetter(char c) {

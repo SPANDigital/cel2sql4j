@@ -520,6 +520,61 @@ public interface Dialect {
     }
 
     /**
+     * One side of a comparison of two timestamps, as the converter hands it to
+     * {@link #writeTimestampComparisonOperand}.
+     *
+     * @param write   writes the timestamp: for a literal, {@code timestamp(s)} of a string literal
+     *                {@code s}, it writes {@code s} alone, inline or as a bound parameter; for any
+     *                other timestamp, the expression as the dialect otherwise writes it
+     * @param literal the text of {@code s} for a literal, null otherwise
+     * @param moves   the durations the timestamp is moved by, in order ({@code x + d1 - d2} has
+     *                two); empty for an operand that is not timestamp arithmetic
+     */
+    record TimestampOperand(SqlWriter write, String literal, java.util.List<TimestampMove> moves) {
+    }
+
+    /**
+     * A duration added to or subtracted from a timestamp in a {@link TimestampOperand}.
+     *
+     * @param op    {@code "+"} or {@code "-"}
+     * @param write writes the duration, as {@link #writeDuration} does
+     */
+    record TimestampMove(String op, SqlWriter write) {
+    }
+
+    /**
+     * Whether a comparison of two timestamps ({@code ==}, {@code !=}, {@code <}, {@code <=},
+     * {@code >}, {@code >=}, the null-safe forms included) writes each side through
+     * {@link #writeTimestampComparisonOperand}, comparing a value computed from each side rather
+     * than the sides as they are written. The default is false. SQLite answers true: it holds a
+     * timestamp as text, which compares as time only when both sides have as many digits in
+     * their fraction of a second (cel2sql-conformance SPEC.md, "Timestamp comparisons on
+     * SQLite").
+     */
+    default boolean comparesTimestampsByValue() {
+        return false;
+    }
+
+    /**
+     * Writes one side of a comparison of two timestamps, where
+     * {@link #comparesTimestampsByValue()}. The default writes it as it is written elsewhere:
+     * {@link #writeTimestampLiteralCast} for a literal, then {@link #writeTimestampArithmetic}
+     * for each move. SQLite writes {@code julianday(x, m1, m2, ...)}.
+     *
+     * @throws ConversionException for a literal the dialect cannot hold
+     */
+    default void writeTimestampComparisonOperand(StringBuilder w, TimestampOperand operand)
+            throws ConversionException {
+        SqlWriter timestamp = operand.literal() == null ? operand.write()
+                : () -> writeTimestampLiteralCast(w, operand.literal(), operand.write());
+        for (TimestampMove move : operand.moves()) {
+            SqlWriter base = timestamp;
+            timestamp = () -> writeTimestampArithmetic(w, move.op(), base, move.write());
+        }
+        timestamp.write();
+    }
+
+    /**
      * Writes the conversion of a boolean expression to an integer: CEL {@code int(bool)}.
      * The default is {@code CAST(expr AS <int type>)}. A dialect overrides it when its
      * integer type cannot be cast from a boolean.

@@ -167,6 +167,42 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /** True: SQLite compares two timestamps by their {@code julianday()}. */
+    @Override
+    public boolean comparesTimestampsByValue() {
+        return true;
+    }
+
+    /**
+     * Writes one side of a comparison of two timestamps as its {@code julianday()}:
+     * {@code julianday(x)} for a column or another timestamp expression, {@code julianday(s)}
+     * for a literal {@code timestamp(s)}, written as it is, and {@code julianday(x, m1, m2, ...)}
+     * for {@code x} moved by durations whose modifiers are {@code m1, m2, ...}. SQLite holds a
+     * timestamp as text, which compares as time only when both sides have as many digits in
+     * their fraction, and {@code julianday()} reads either to the millisecond
+     * (cel2sql-conformance SPEC.md, "Timestamp comparisons on SQLite"). A literal with a
+     * fraction finer than a millisecond fails, as in {@link #writeTimestampLiteralCast}.
+     */
+    @Override
+    public void writeTimestampComparisonOperand(StringBuilder w, TimestampOperand operand)
+            throws ConversionException {
+        if (operand.literal() != null && SqlEmitters.timestampFractionDigits(operand.literal()) > 3) {
+            throw ConversionException.of("Unsupported dialect feature",
+                    "a timestamp literal with a fraction of a second finer than a millisecond is not supported in SQLite");
+        }
+        w.append("julianday(");
+        operand.write().write();
+        for (TimestampMove move : operand.moves()) {
+            w.append(", ");
+            int start = w.length();
+            move.write().write();
+            if ("-".equals(move.op())) {
+                negateModifier(w, start);
+            }
+        }
+        w.append(')');
+    }
+
     /**
      * Opens the form of a timestamp with a fraction of a second: a timestamp literal with one
      * ({@link #writeTimestampLiteralCast}), and arithmetic on such a value
@@ -286,9 +322,26 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
 
     // --- Timestamps ---
 
+    /**
+     * A modifier such as {@code '+90 seconds'} or {@code '-1 hours'}. SQLite has no millisecond
+     * or microsecond modifier ({@code '+100 milliseconds'} makes {@code datetime()} and
+     * {@code julianday()} NULL), so a duration in milliseconds or microseconds is a number of
+     * seconds with its fraction, in the fewest digits: {@code '+0.1 seconds'},
+     * {@code '-1.5 seconds'} (cel2sql-conformance SPEC.md, "Durations").
+     */
     @Override
     public void writeDuration(StringBuilder w, long value, String unit) {
-        w.append(String.format("'%+d %ss'", value, unit.toLowerCase()));
+        int digits = switch (unit) {
+            case "MILLISECOND" -> 3;
+            case "MICROSECOND" -> 6;
+            default -> 0;
+        };
+        if (digits == 0) {
+            w.append(String.format("'%+d %ss'", value, unit.toLowerCase()));
+            return;
+        }
+        java.math.BigDecimal seconds = java.math.BigDecimal.valueOf(value, digits).stripTrailingZeros();
+        w.append('\'').append(value < 0 ? "" : "+").append(seconds.toPlainString()).append(" seconds'");
     }
 
     /**
