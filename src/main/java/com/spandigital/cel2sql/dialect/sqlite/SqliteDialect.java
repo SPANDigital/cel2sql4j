@@ -191,16 +191,35 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                     "a timestamp literal with a fraction of a second finer than a millisecond is not supported in SQLite");
         }
         w.append("julianday(");
+        int start = w.length();
         operand.write().write();
+        unwrapTimestampCast(w, start);
         for (TimestampMove move : operand.moves()) {
             w.append(", ");
-            int start = w.length();
+            int moveStart = w.length();
             move.write().write();
             if ("-".equals(move.op())) {
-                negateModifier(w, start);
+                negateModifier(w, moveStart);
             }
         }
         w.append(')');
+    }
+
+    private static final String TIMESTAMP_CAST_OPEN = "datetime(";
+
+    /**
+     * Where the SQL from offset {@code start} to the end of {@code w} is one call
+     * {@code datetime(y)} with one argument, {@link #writeTimestampCast} of a string that is not
+     * a literal, replaces it with {@code y}: {@code julianday(y)} reads the string as
+     * {@code datetime(y)} does, but keeps its fraction of a second, which {@code datetime()}
+     * drops, so {@code julianday(datetime(y))} compared {@code '2024-05-01T08:00:07.100Z'} as
+     * 07 (SPEC.md, "Timestamp comparisons on SQLite").
+     */
+    private static void unwrapTimestampCast(StringBuilder w, int start) {
+        if (isSingleCall(w, start, TIMESTAMP_CAST_OPEN, false)) {
+            w.deleteCharAt(w.length() - 1);
+            w.delete(start, start + TIMESTAMP_CAST_OPEN.length());
+        }
     }
 
     /**
@@ -434,12 +453,16 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     /**
      * Writes {@code function(x, m)}, the value {@code x} moved by the modifier {@code m}, with
      * the sign of {@code m} flipped for {@code -}. {@code datetime()} drops a fraction of a
-     * second, so where {@code x} is itself written in {@link #FRACTIONAL_TIMESTAMP_OPEN} form (a
-     * timestamp literal with a fraction, or arithmetic on one), {@code datetime(x, m)} is
-     * {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}. A duration or interval SQLite takes is a
-     * whole number of seconds or more, so the result keeps the literal's fraction, and its text
-     * compares as a literal with that fraction does (conformance SPEC.md, "Timestamp literals").
-     * Any other {@code x} keeps {@code datetime()}, as the suite asserts (SPEC.md, "Intervals").
+     * second, so where the result has one, {@code datetime(x, m)} is
+     * {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}: where {@code x} is itself written in
+     * {@link #FRACTIONAL_TIMESTAMP_OPEN} form (a timestamp literal with a fraction, or arithmetic
+     * on one; conformance SPEC.md, "Timestamp literals"), and where {@code m} is a duration with
+     * a fraction of a second such as {@code '+0.1 seconds'} ({@link #writeDuration}), which
+     * {@code datetime()} would add and then drop (SPEC.md, "Durations"). Any other {@code x} and
+     * {@code m} keep {@code datetime()}, as the suite asserts (SPEC.md, "Intervals"). This is the
+     * form of arithmetic outside a comparison, such as the operand of an accessor; in a
+     * comparison of two timestamps each side is {@code julianday(x, m)} instead (SPEC.md,
+     * "Timestamp comparisons on SQLite").
      */
     private static void writeModified(StringBuilder w, String function, String op, SqlWriter writeValue,
                                       SqlWriter writeModifier) throws ConversionException {
@@ -447,17 +470,30 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(function).append('(');
         int valueStart = w.length();
         writeValue.write();
-        if ("datetime".equals(function) && isFractionalTimestamp(w, valueStart)) {
-            w.replace(open, valueStart, FRACTIONAL_TIMESTAMP_OPEN);
-        }
+        boolean fractional = isFractionalTimestamp(w, valueStart);
         w.append(", ");
         int start = w.length();
         writeModifier.write();
         if ("-".equals(op)) {
             negateModifier(w, start);
         }
+        fractional |= isFractionalSecondsModifier(w.substring(start));
         w.append(')');
+        if ("datetime".equals(function) && fractional) {
+            w.replace(open, valueStart, FRACTIONAL_TIMESTAMP_OPEN);
+        }
     }
+
+    /**
+     * Whether {@code modifier} is one {@link #writeDuration} writes with a fraction of a second,
+     * such as {@code '+0.1 seconds'} or {@code '-1.5 seconds'}.
+     */
+    private static boolean isFractionalSecondsModifier(String modifier) {
+        return FRACTIONAL_SECONDS_MODIFIER.matcher(modifier).matches();
+    }
+
+    private static final java.util.regex.Pattern FRACTIONAL_SECONDS_MODIFIER =
+        java.util.regex.Pattern.compile("'[+-][0-9]+\\.[0-9]+ seconds'");
 
     /**
      * Whether the SQL from offset {@code start} to the end of {@code w} is one call in
@@ -465,7 +501,17 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
      * closes at the end. Parentheses in quoted text do not count.
      */
     private static boolean isFractionalTimestamp(StringBuilder w, int start) {
-        if (!w.substring(start).startsWith(FRACTIONAL_TIMESTAMP_OPEN)) {
+        return isSingleCall(w, start, FRACTIONAL_TIMESTAMP_OPEN, true);
+    }
+
+    /**
+     * Whether the SQL from offset {@code start} to the end of {@code w} is one call that opens
+     * with {@code open}, whose parenthesis closes at the end. Unless {@code anyArguments}, the
+     * call must also have one argument: no comma at its own level. Parentheses and commas in
+     * quoted text do not count.
+     */
+    private static boolean isSingleCall(StringBuilder w, int start, String open, boolean anyArguments) {
+        if (!w.substring(start).startsWith(open)) {
             return false;
         }
         int depth = 0;
@@ -483,6 +529,8 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                 if (depth == 0) {
                     return i == w.length() - 1;
                 }
+            } else if (ch == ',' && depth == 1 && !anyArguments) {
+                return false;
             }
         }
         return false;

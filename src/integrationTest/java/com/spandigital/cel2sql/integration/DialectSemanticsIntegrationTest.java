@@ -15,6 +15,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MySQLContainer;
@@ -24,6 +25,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -928,6 +930,75 @@ class DialectSemanticsIntegrationTest {
             }
             try {
                 soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(want);
+            } catch (AssertionError e) {
+                soft.fail(e.getMessage());
+            }
+        }
+        soft.assertAll();
+    }
+
+    /**
+     * On SQLite, in a comparison, timestamp(s) of a string that is not a literal was
+     * julianday(datetime(s)), and datetime() dropped the fraction: the first case selected row 3
+     * (07) rather than row 1 (07.1). It is julianday(s). updated_at is 08:00:07.1, .12, 07 and
+     * .123 on rows 1 to 4 and NULL elsewhere. Not on MySQL, where CAST(s AS DATETIME) of such a
+     * string drops the fraction as well: a string that is not a literal keeps that form there.
+     */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', value = {
+        "updated_at == timestamp(\"2024-05-01T08:00:07\" + \".100Z\") | 1",
+        "updated_at < timestamp(\"2024-05-01T08:00:07\" + \".11Z\") + duration(\"10ms\") | 1 3",
+        "timestamp(\"2024-05-01T08:00:07\" + \".123Z\") == updated_at | 4"})
+    void timestampOfAStringKeepsItsFraction(String cel, String want) throws Exception {
+        Set<Long> expected = new TreeSet<>();
+        for (String id : want.split(" ")) {
+            expected.add(Long.parseLong(id));
+        }
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (String engine : List.of("duckdb", "postgresql", "sqlite")) {
+            try {
+                soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(expected);
+                soft.assertThat(idsParameterized(engine, cel)).as("'%s' on %s, bound", cel, engine).isEqualTo(expected);
+            } catch (AssertionError e) {
+                soft.fail(e.getMessage());
+            }
+        }
+        soft.assertAll();
+    }
+
+    /**
+     * Arithmetic by a duration with a fraction of a second, outside a comparison, keeps the
+     * fraction (conformance SPEC.md, "Durations"): on SQLite datetime(x, '+0.1 seconds') added
+     * it and dropped it, so getMilliseconds() of the sum was 0; it is now
+     * strftime('%Y-%m-%d %H:%M:%f', x, m). updated_at is 08:00:07.1, .12, 07 and .123 on rows 1
+     * to 4 and NULL elsewhere; created_at is a whole second on every row but 23 (.123) and
+     * 26 (.2504). A null want is every row, and {@code except} is removed from it.
+     */
+    static Stream<Arguments> subSecondArithmetic() {
+        return Stream.of(
+            Arguments.of("(updated_at + duration(\"100ms\")).getMilliseconds() == 200", Set.of(1L), Set.of()),
+            Arguments.of("(updated_at + duration(\"100ms\")).getMilliseconds() == 100", Set.of(3L), Set.of()),
+            Arguments.of("(updated_at - duration(\"-250ms\") + duration(\"1h\")).getMilliseconds() == 350",
+                Set.of(1L), Set.of()),
+            Arguments.of("(updated_at - duration(\"1500ms\")).getSeconds() == 5", Set.of(1L, 2L, 3L, 4L), Set.of()),
+            Arguments.of("(created_at - duration(\"1500ms\")).getMilliseconds() == 500", null, Set.of(23L, 26L)),
+            Arguments.of("(timestamp(\"2024-03-08T15:25:07Z\") + duration(\"100ms\")).getMilliseconds() == 100",
+                null, Set.of()));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("subSecondArithmetic")
+    void subSecondArithmetic(String cel, Set<Long> want, Set<Long> except) throws Exception {
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (String engine : new TreeSet<>(DIALECTS.keySet())) {
+            Set<Long> expected = want;
+            if (expected == null) {
+                expected = new TreeSet<>(everyone(engine));
+                expected.removeAll(except);
+            }
+            try {
+                soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(expected);
+                soft.assertThat(idsParameterized(engine, cel)).as("'%s' on %s, bound", cel, engine).isEqualTo(expected);
             } catch (AssertionError e) {
                 soft.fail(e.getMessage());
             }
