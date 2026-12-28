@@ -92,7 +92,7 @@ public final class RegexSafety {
         if (pattern.length() > MAX_PATTERN_LENGTH) {
             throw new ConversionException(
                     "Invalid pattern in expression",
-                    String.format("pattern length %d exceeds limit of %d characters",
+                    String.format(java.util.Locale.ROOT, "pattern length %d exceeds limit of %d characters",
                             pattern.length(), MAX_PATTERN_LENGTH));
         }
     }
@@ -195,7 +195,7 @@ public final class RegexSafety {
         if (groupCount > MAX_GROUPS) {
             throw new ConversionException(
                     "Invalid pattern in expression",
-                    String.format("regex contains %d capture groups, exceeds limit of %d",
+                    String.format(java.util.Locale.ROOT, "regex contains %d capture groups, exceeds limit of %d",
                             groupCount, MAX_GROUPS));
         }
 
@@ -209,7 +209,7 @@ public final class RegexSafety {
         if (maxDepth > MAX_NESTING_DEPTH) {
             throw new ConversionException(
                     "Invalid pattern in expression",
-                    String.format("nesting depth %d exceeds limit of %d", maxDepth, MAX_NESTING_DEPTH));
+                    String.format(java.util.Locale.ROOT, "nesting depth %d exceeds limit of %d", maxDepth, MAX_NESTING_DEPTH));
         }
 
         checkCompilesAsRe2(re2Pattern);

@@ -54,6 +54,12 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         return DialectName.OPENSEARCH;
     }
 
+    /** No interval value compares by length here (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). */
+    @Override
+    public boolean supportsDurationValues() {
+        return false;
+    }
+
     private static ConversionException unsupported(String feature) {
         return ConversionException.of(UNSUPPORTED, "unsupported dialect feature: " + feature + " (OpenSearch SQL)");
     }
@@ -327,7 +333,7 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
             case "double" -> w.append("DOUBLE");
             case "int", "uint" -> w.append("LONG");
             case "string" -> w.append("STRING");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -344,6 +350,14 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         w.append("CAST(");
         writeExpr.write();
         w.append(" AS TIMESTAMP)");
+    }
+
+    /** {@code FROM_UNIXTIME(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("FROM_UNIXTIME(");
+        writeExpr.write();
+        w.append(')');
     }
 
     // --- Arrays ---
@@ -531,6 +545,13 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         w.append(", ");
         writeDur.write();
         w.append(')');
+    }
+
+    /** A CEL timestamp moved by an interval: {@code DATE_ADD(x, i)} and {@code DATE_SUB(x, i)}, as for a duration (cel2sql-conformance SPEC.md, "Intervals"). */
+    @Override
+    public void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                 SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeInterval);
     }
 
     // --- String Functions ---

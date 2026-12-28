@@ -319,7 +319,7 @@ final class MySqlValidation {
                     name);
             throw ConversionException.of("Invalid field name", detail);
         }
-        if (RESERVED_SQL_KEYWORDS.contains(name.toLowerCase())) {
+        if (RESERVED_SQL_KEYWORDS.contains(name.toLowerCase(java.util.Locale.ROOT))) {
             String detail = String.format(
                     "field name \"%s\" is a reserved SQL keyword and cannot be used without quoting",
                     name);

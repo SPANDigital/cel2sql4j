@@ -57,7 +57,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     public void writeBytesLiteral(StringBuilder w, byte[] value) {
         w.append("b\"");
         for (byte b : value) {
-            w.append(String.format("\\%03o", b & 0xFF));
+            w.append(String.format(java.util.Locale.ROOT, "\\%03o", b & 0xFF));
         }
         w.append('"');
     }
@@ -148,7 +148,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("INT64");
             case "string" -> w.append("STRING");
             case "uint" -> w.append("INT64");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -164,6 +164,14 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append("CAST(");
         writeExpr.write();
         w.append(" AS TIMESTAMP)");
+    }
+
+    /** {@code TIMESTAMP_SECONDS(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("TIMESTAMP_SECONDS(");
+        writeExpr.write();
+        w.append(')');
     }
 
     // --- Arrays ---
@@ -535,13 +543,13 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     }
 
     private static String bigqueryTypeName(String typeName) {
-        return switch (typeName.toLowerCase()) {
+        return switch (typeName.toLowerCase(java.util.Locale.ROOT)) {
             case "text", "string", "varchar" -> "STRING";
             case "int", "integer", "bigint", "int64" -> "INT64";
             case "double", "float", "real", "float64" -> "FLOAT64";
             case "boolean", "bool" -> "BOOL";
             case "bytes", "bytea", "blob" -> "BYTES";
-            default -> typeName.toUpperCase();
+            default -> typeName.toUpperCase(java.util.Locale.ROOT);
         };
     }
 

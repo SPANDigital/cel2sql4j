@@ -31,6 +31,12 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         return DialectName.SQLITE;
     }
 
+    /** No interval value compares by length here (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). */
+    @Override
+    public boolean supportsDurationValues() {
+        return false;
+    }
+
     // --- Literals ---
 
     @Override
@@ -120,7 +126,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("INTEGER");
             case "string" -> w.append("TEXT");
             case "uint" -> w.append("INTEGER");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -143,6 +149,17 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append("datetime(");
         writeExpr.write();
         w.append(')');
+    }
+
+    /**
+     * {@code datetime(n, 'unixepoch')}: {@code timestamp(n)} of an int. {@code datetime(n)} reads
+     * {@code n} as a Julian day number (cel2sql-conformance SPEC.md, "Timestamps from numbers").
+     */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("datetime(");
+        writeExpr.write();
+        w.append(", 'unixepoch')");
     }
 
     /**
@@ -192,6 +209,10 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         }
         w.append("julianday(");
         operand.write().write();
+        if (operand.unixSeconds()) {
+            // julianday(n) reads n as a Julian day number (SPEC.md, "Timestamps from numbers").
+            w.append(", 'unixepoch'");
+        }
         for (TimestampMove move : operand.moves()) {
             w.append(", ");
             int moveStart = w.length();
@@ -348,7 +369,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             default -> 0;
         };
         if (digits == 0) {
-            w.append(String.format("'%+d %ss'", value, unit.toLowerCase()));
+            w.append(String.format(java.util.Locale.ROOT, "'%+d %ss'", value, unit.toLowerCase(java.util.Locale.ROOT)));
             return;
         }
         java.math.BigDecimal seconds = java.math.BigDecimal.valueOf(value, digits).stripTrailingZeros();
@@ -375,7 +396,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         } else {
             w.append('(').append(quantity).append(')');
         }
-        w.append("||' ").append(unit.toLowerCase()).append("s'");
+        w.append("||' ").append(unit.toLowerCase(java.util.Locale.ROOT)).append("s'");
     }
 
     private static final java.util.regex.Pattern UNSIGNED_INTEGER = java.util.regex.Pattern.compile("[0-9]+");
@@ -444,6 +465,13 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             negateModifier(w, start);
         }
         w.append(')');
+    }
+
+    /** A CEL timestamp moved by an interval: {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}, as for a duration: {@code datetime()} would drop a fraction of a second (cel2sql-conformance SPEC.md, "Intervals"). */
+    @Override
+    public void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                 SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeInterval);
     }
 
     /**
@@ -547,22 +575,45 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
      * becomes {@code '-'||1||' months'}. One whose quantity is in parentheses,
      * {@code (-2)||' days'}, has the quantity negated, {@code -(-2)||' days'}, as flipping a sign
      * in front of it would give {@code '--2 days'}.
+     *
+     * <p>Any other modifier, such as the {@code CASE} of a conditional
+     * ({@code x - (c ? interval(1, HOUR) : interval(2, HOUR))}) or a duration column, has no sign
+     * this can flip: it is refused, as it would otherwise move the timestamp the wrong way, or,
+     * negated as a whole, make it NULL.</p>
+     *
+     * @throws ConversionException for a modifier that is not one of those forms
      */
-    private static void negateModifier(StringBuilder w, int start) {
-        if (w.length() > start && w.charAt(start) == '(') {
-            w.insert(start, '-');
+    private static void negateModifier(StringBuilder w, int start) throws ConversionException {
+        String modifier = w.substring(start);
+        if (DURATION_MODIFIER.matcher(modifier).matches() || LITERAL_INTERVAL_MODIFIER.matcher(modifier).matches()) {
+            char sign = w.charAt(start + 1);
+            w.setCharAt(start + 1, sign == '+' ? '-' : '+');
             return;
         }
-        if (w.length() < start + 2 || w.charAt(start) != '\'') {
-            return;
+        java.util.regex.Matcher m = INTERVAL_SUFFIX.matcher(modifier);
+        if (m.find() && m.start() > 0) {
+            StringBuilder quantity = new StringBuilder(modifier.substring(0, m.start()));
+            if (isSingleCall(quantity, 0, "(", true)) {
+                w.insert(start, '-');
+                return;
+            }
         }
-        char sign = w.charAt(start + 1);
-        if (sign == '+') {
-            w.setCharAt(start + 1, '-');
-        } else if (sign == '-') {
-            w.setCharAt(start + 1, '+');
-        }
+        throw ConversionException.of("Unsupported dialect feature",
+                "subtracting a duration or an interval that is not a literal duration() or an interval() is not "
+                        + "supported in SQLite, which cannot negate its modifier");
     }
+
+    /** A modifier of {@link #writeDuration}: one quoted string with its sign, {@code '+1 hours'}. */
+    private static final java.util.regex.Pattern DURATION_MODIFIER =
+            java.util.regex.Pattern.compile("'[+-][^']*'");
+
+    /** A modifier of {@link #writeInterval} for an unsigned integer literal, {@code '+'||1||' hours'}. */
+    private static final java.util.regex.Pattern LITERAL_INTERVAL_MODIFIER =
+            java.util.regex.Pattern.compile("'\\+'\\|\\|[0-9]+\\|\\|' [a-z]+s'");
+
+    /** The unit {@link #writeInterval} writes after a quantity in parentheses, {@code ||' days'}. */
+    private static final java.util.regex.Pattern INTERVAL_SUFFIX =
+            java.util.regex.Pattern.compile("\\|\\|' [a-z]+s'$");
 
     // --- String Functions ---
 

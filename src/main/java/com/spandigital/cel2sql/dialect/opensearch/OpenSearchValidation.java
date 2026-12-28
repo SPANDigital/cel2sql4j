@@ -56,7 +56,7 @@ final class OpenSearchValidation {
                     String.format("field name '%s' must start with a letter or underscore "
                             + "and contain only alphanumeric characters and underscores", name));
         }
-        if (RESERVED_SQL_KEYWORDS.contains(name.toLowerCase())) {
+        if (RESERVED_SQL_KEYWORDS.contains(name.toLowerCase(java.util.Locale.ROOT))) {
             throw new ConversionException(
                     "Invalid field name",
                     String.format("field name '%s' is a reserved SQL keyword and cannot be used "

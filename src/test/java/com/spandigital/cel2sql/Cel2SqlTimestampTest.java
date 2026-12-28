@@ -126,6 +126,24 @@ class Cel2SqlTimestampTest {
                     "EXTRACT(DOY FROM created_at) - 1"),
                 Arguments.of("timestamp_getDayOfYear", "created_at.getDayOfYear()", "BigQuery", BQ,
                     "EXTRACT(DAYOFYEAR FROM created_at) - 1")
+            ),
+            // timestamp(n) of an int is n seconds after the Unix epoch (suite SPEC.md, "Timestamps
+            // from numbers"); on SQLite a comparison reads julianday(n, 'unixepoch').
+            Stream.of(
+                Arguments.of("timestamp_of_int", "created_at > timestamp(age * 60)", "PostgreSQL", PG,
+                    "created_at > to_timestamp(age * 60)"),
+                Arguments.of("timestamp_of_int", "created_at > timestamp(age * 60)", "MySQL", MYSQL,
+                    "created_at > FROM_UNIXTIME(age * 60)"),
+                Arguments.of("timestamp_of_int", "created_at > timestamp(age * 60)", "SQLite", SQLITE,
+                    "julianday(created_at) > julianday(age * 60, 'unixepoch')"),
+                Arguments.of("timestamp_of_int", "created_at > timestamp(age * 60)", "DuckDB", DUCKDB,
+                    "created_at > to_timestamp(age * 60)"),
+                Arguments.of("timestamp_of_int", "created_at > timestamp(age * 60)", "BigQuery", BQ,
+                    "created_at > TIMESTAMP_SECONDS(age * 60)"),
+                Arguments.of("timestamp_of_int_moved", "timestamp(1704067200) + duration(\"1h\") < created_at",
+                    "SQLite", SQLITE, "julianday(1704067200, 'unixepoch', '+1 hours') < julianday(created_at)"),
+                Arguments.of("timestamp_of_int_accessor", "timestamp(age).getHours() == 1", "SQLite", SQLITE,
+                    "CAST(strftime('%H', datetime(age, 'unixepoch')) AS INTEGER) = 1")
             )
         ).flatMap(s -> s);
     }

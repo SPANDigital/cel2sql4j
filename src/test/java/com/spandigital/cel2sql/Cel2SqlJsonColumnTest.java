@@ -179,7 +179,7 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(filter, BQ,
                 "ARRAY_LENGTH(ARRAY(SELECT t FROM UNNEST(JSON_VALUE_ARRAY(product.tags)) AS t WHERE t IS DISTINCT FROM 'x')) > 0"),
             Arguments.of(filter, SPARK,
-                "size(filter(from_json(product.tags, 'ARRAY<STRING>'), t -> NOT (t <=> 'x'))) > 0"));
+                "array_size(filter(from_json(product.tags, 'ARRAY<STRING>'), t -> NOT (t <=> 'x'))) > 0"));
     }
 
     @ParameterizedTest(name = "{0} [{1}]")

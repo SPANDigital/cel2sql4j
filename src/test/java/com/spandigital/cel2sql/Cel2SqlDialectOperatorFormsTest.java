@@ -162,19 +162,19 @@ class Cel2SqlDialectOperatorFormsTest {
             Arguments.of("name.split(\" \").size() == 3", "BigQuery", BQ,
                 "ARRAY_LENGTH(SPLIT(name, ' ')) = 3"),
             Arguments.of("name.split(\" \").size() == 3", "Spark", SPARK,
-                "size(split(name, ' ')) = 3"),
+                "array_size(split(name, ' ')) = 3"),
             Arguments.of("size(name.split(\" \")) == 3", "PostgreSQL", PG,
                 "CARDINALITY(regexp_split_to_array(name, '***=' || ' ')) = 3"),
             Arguments.of("name.split(\" \", 2).size() == 2", "PostgreSQL", PG,
                 "CARDINALITY(CASE WHEN CARDINALITY(regexp_split_to_array(name, '***=' || ' ')) > 2 THEN (regexp_split_to_array(name, '***=' || ' '))[1:1]"
                     + " || ARRAY_TO_STRING((regexp_split_to_array(name, '***=' || ' '))[2:], ' ') ELSE regexp_split_to_array(name, '***=' || ' ') END) = 2"),
             Arguments.of("name.split(\" \", 2).size() == 2", "Spark", SPARK,
-                "size(split(name, ' ', 2)) = 2"),
+                "array_size(split(name, ' ', 2)) = 2"),
             Arguments.of("size(string_list) == 3", "PostgreSQL", PG,
                 "CARDINALITY(string_list) = 3"),
             Arguments.of("size(string_list) == 3", "DuckDB", DUCKDB, "array_length(string_list) = 3"),
             Arguments.of("size(string_list) == 3", "BigQuery", BQ, "ARRAY_LENGTH(string_list) = 3"),
-            Arguments.of("size(string_list) == 3", "Spark", SPARK, "size(string_list) = 3")
+            Arguments.of("size(string_list) == 3", "Spark", SPARK, "array_size(string_list) = 3")
         );
     }
 

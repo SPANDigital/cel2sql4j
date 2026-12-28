@@ -31,6 +31,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         return DialectName.MYSQL;
     }
 
+    /** No interval value compares by length here (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). */
+    @Override
+    public boolean supportsDurationValues() {
+        return false;
+    }
+
     // --- Literals ---
 
     @Override
@@ -176,7 +182,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("SIGNED");
             case "string" -> w.append("CHAR");
             case "uint" -> w.append("UNSIGNED");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -213,6 +219,14 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
         SqlEmitters.writeCast(w, writeExpr, "DATETIME(6)");
+    }
+
+    /** {@code FROM_UNIXTIME(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("FROM_UNIXTIME(");
+        writeExpr.write();
+        w.append(')');
     }
 
     /**
@@ -481,7 +495,38 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     public void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException {
         writeTS.write();
         w.append(' ').append(op).append(' ');
-        writeDur.write();
+        writeShift(w, writeDur);
+    }
+
+    /** {@code x + INTERVAL 1 HOUR}, the shift checked by {@link #writeShift}. */
+    @Override
+    public void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                 SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeInterval);
+    }
+
+    /** {@code birthday + INTERVAL 1 DAY}, the shift checked by {@link #writeShift}. */
+    @Override
+    public void writeDateIntervalArithmetic(StringBuilder w, String op, String sqlType, SqlWriter writeValue,
+                                            SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeValue, writeInterval);
+    }
+
+    /**
+     * Writes the duration or interval a value is moved by, which must be an {@code INTERVAL n
+     * UNIT} literal form: MySQL has no interval value, so {@code INTERVAL} is part of the
+     * {@code +} and {@code -} syntax and cannot be a branch of a {@code CASE}
+     * ({@code x + (CASE c WHEN TRUE THEN INTERVAL 1 HOUR ... END)} is a syntax error on 8.0 and
+     * 8.4), and a duration column would be added as a number. Anything else is refused.
+     */
+    private static void writeShift(StringBuilder w, SqlWriter writeShift) throws ConversionException {
+        int start = w.length();
+        writeShift.write();
+        if (!w.substring(start).startsWith("INTERVAL ")) {
+            throw ConversionException.of("Unsupported dialect feature",
+                    "moving a value by a duration or an interval that is not a literal duration() or an interval() "
+                            + "is not supported in MySQL, which has no interval value");
+        }
     }
 
     // --- String Functions ---
