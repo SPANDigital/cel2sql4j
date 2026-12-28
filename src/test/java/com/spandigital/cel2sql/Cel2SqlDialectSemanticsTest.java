@@ -966,4 +966,55 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convert("size(tags.map(x, x).filter(y, y != \"a\").map(z, z)) == 0", PG))
             .startsWith("CASE WHEN tags IS NOT NULL THEN ").endsWith(" END = 0");
     }
+
+    /**
+     * Spark: the null-safe flag of an exists() away from the top belongs to its lambda's binding
+     * and holds only while its body is written: not in its list, where a column of the same name
+     * may appear, and not in a nested lambda that reuses the name.
+     */
+    @Test
+    void sparkBelowTopExistsFlagIsScopedToItsLambdaBody() throws Exception {
+        assertThat(convert("!tags.exists(x, [1].all(x, x == age + 1))", SPARK))
+            .isEqualTo("NOT exists(tags, x -> forall(array(1), x -> x = age + 1))");
+        assertThat(convert("!tags.filter(t, !(name == t + \"!\")).exists(name, name == \"a\")", SPARK))
+            .isEqualTo("NOT exists(filter(tags, t -> NOT (name = concat(t, '!'))), name -> name <=> 'a')");
+    }
+
+    /** Spark: array_size(...) = 1 of exists_one() is parenthesized wherever it is an operand. */
+    @Test
+    void sparkExistsOneIsParenthesizedAsAnOperand() throws Exception {
+        assertThat(convert("adult == tags.exists_one(x, x == \"a\")", SPARK))
+            .isEqualTo("adult = (array_size(filter(tags, x -> x = 'a')) = 1)");
+        assertThat(convert("!tags.exists_one(x, x == \"a\")", SPARK))
+            .isEqualTo("NOT (array_size(filter(tags, x -> x = 'a')) = 1)");
+        assertThat(convert("tags.exists_one(x, x == \"a\") || adult", SPARK))
+            .isEqualTo("array_size(filter(tags, x -> x = 'a')) = 1 OR adult");
+    }
+
+    /** Spark: the length of a computed list is array_size() with no COALESCE: NULL for a NULL list. */
+    @Test
+    void sparkLengthOfAComputedListIsNotCoalesced() throws Exception {
+        assertThat(convert("size(adult ? tags : [\"a\"]) == 0", SPARK))
+            .isEqualTo("array_size(CASE adult WHEN TRUE THEN tags WHEN FALSE THEN array('a') END) = 0");
+    }
+
+    /**
+     * SQLite: a subtracted duration or interval is negated by flipping the sign of its modifier,
+     * which a conditional has none of; it is refused, in a comparison and outside one, where it
+     * moved the timestamp the wrong way or gave NULL. Addition and literal forms still convert.
+     */
+    @Test
+    void sqliteRefusesSubtractingAModifierItCannotNegate() throws Exception {
+        for (String cel : List.of("created_at - (active ? duration(\"1h\") : duration(\"2h\")) < created_at",
+                "(created_at - (active ? duration(\"1h\") : duration(\"2h\"))).getHours() == 1")) {
+            assertThatThrownBy(() -> convert(cel, SQLITE)).as(cel)
+                .isInstanceOf(ConversionException.class)
+                .hasMessage("Unsupported dialect feature");
+        }
+        assertThat(convert("created_at + (active ? duration(\"1h\") : duration(\"2h\")) < created_at", SQLITE))
+            .isEqualTo("julianday(created_at, CASE active WHEN TRUE THEN '+1 hours' WHEN FALSE THEN '+2 hours' END)"
+                + " < julianday(created_at)");
+        assertThat(convert("created_at - duration(\"-90m\") < created_at", SQLITE))
+            .isEqualTo("julianday(created_at, '+90 minutes') < julianday(created_at)");
+    }
 }

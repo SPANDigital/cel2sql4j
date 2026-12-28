@@ -175,11 +175,12 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             throw ConversionException.of("Unsupported feature",
                     "Spark dialect does not support multi-dimensional array length (dimension=" + dimension + ")");
         }
-        // array_size(NULL) is NULL whatever the settings (size(NULL) is -1 without ANSI mode);
-        // COALESCE collapses it to 0.
-        w.append("COALESCE(array_size(");
+        // array_size(NULL) is NULL whatever the settings (size(NULL) is -1 without ANSI mode),
+        // as CEL fails on size(null): no COALESCE, as on the other Spark length paths. The
+        // list here is computed (a conditional, a literal), and may be NULL.
+        w.append("array_size(");
         writeExpr.write();
-        w.append("), 0)");
+        w.append(')');
     }
 
     /**

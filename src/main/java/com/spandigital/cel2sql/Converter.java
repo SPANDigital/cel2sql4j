@@ -226,10 +226,12 @@ class Converter {
     // JSON whose fields the comprehension reads), to whether they are jsonb. A field of one is
     // read as a JSON access, as from a JSON column.
     private final Map<String, Boolean> jsonElementVars = new HashMap<>();
-    // The element variables of the higher-order exists() functions being written away from the
-    // top (Dialect.writesComprehensionsAsHigherOrderFunctions). An element compared with any
-    // expression there is null-safe (see nullSafeOperands).
-    private final Set<String> belowTopExistsVars = new java.util.HashSet<>();
+    // The lambda variables of the higher-order functions whose bodies are being written
+    // (Dialect.writesComprehensionsAsHigherOrderFunctions), innermost first, each with whether its
+    // lambda is that of an exists() away from the top. An element of such an exists() compared
+    // with any expression is null-safe (see nullSafeOperands); the nearest binding of a name
+    // decides, so a nested lambda that reuses the name shadows it.
+    private final Deque<Map.Entry<String, Boolean>> lambdaBindings = new ArrayDeque<>();
     private int paramCount;
     // The ids of the operands of AND being written: a disjunction that a negation pushed down to
     // the leaves gives there is parenthesized (Dialect.pushesNegationDown).
@@ -1185,10 +1187,38 @@ class Converter {
                 || (rhsColumn && isBelowTopExistsElement(rhs) && !isNullLiteral(lhs) && !isBoolLiteral(lhs));
     }
 
-    /** Whether {@code expr} is the element of a higher-order {@code exists()} written away from the top. */
+    /**
+     * Whether {@code expr} is the element of a higher-order {@code exists()} written away from the
+     * top: its name's nearest lambda binding ({@link #lambdaBindings}) is that of such an
+     * {@code exists()}, whose body is being written.
+     */
     private boolean isBelowTopExistsElement(CelExpr expr) {
-        return !belowTopExistsVars.isEmpty() && expr.getKind() == Kind.IDENT
-                && belowTopExistsVars.contains(expr.ident().name());
+        if (lambdaBindings.isEmpty() || expr.getKind() != Kind.IDENT) {
+            return false;
+        }
+        String name = expr.ident().name();
+        for (Map.Entry<String, Boolean> binding : lambdaBindings) {
+            if (binding.getKey().equals(name)) {
+                return binding.getValue();
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Writes the body of a higher-order function's lambda with {@code iterVar} bound
+     * ({@link #lambdaBindings}) while it is written, and only then: the function's list is written
+     * outside the binding.
+     */
+    private SqlWriter lambdaBody(String iterVar, boolean belowTopExists, SqlWriter body) {
+        return () -> {
+            lambdaBindings.push(Map.entry(iterVar, belowTopExists));
+            try {
+                body.write();
+            } finally {
+                lambdaBindings.pop();
+            }
+        };
     }
 
     /** Whether {@code expr} is a literal other than {@code null} or a boolean. */
@@ -4162,8 +4192,8 @@ class Converter {
      *
      * <p>{@code exists()}, {@code forall()}, {@code filter()} and {@code transform()} of a NULL
      * array are NULL, so neither a list read from a JSON key nor a list column is guarded for
-     * them. Only a {@code CASE} form and {@code array_size(...) = 1} are parenthesized as the operand
-     * of {@code NOT}.</p>
+     * them. A {@code CASE} form is parenthesized as the operand of {@code NOT}, and
+     * {@code array_size(...) = 1} wherever it is not at the top or a whole expression.</p>
      */
     private void writeHigherOrderComprehension(CelComprehension comp, ComprehensionKind kind, long id)
             throws ConversionException {
@@ -4174,25 +4204,13 @@ class Converter {
             case EXISTS -> {
                 CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
                 boolean top = topExprs.contains(id);
-                if (top) {
-                    dialect.writeHigherOrderFunction(str, "exists", writeList, iterVar,
-                            () -> visitConditionWithElement(iterVar, predicate, true));
-                    return;
-                }
-                boolean added = belowTopExistsVars.add(iterVar);
-                try {
-                    dialect.writeHigherOrderFunction(str, "exists", writeList, iterVar,
-                            () -> visitConditionWithElement(iterVar, predicate, false));
-                } finally {
-                    if (added) {
-                        belowTopExistsVars.remove(iterVar);
-                    }
-                }
+                dialect.writeHigherOrderFunction(str, "exists", writeList, iterVar,
+                        lambdaBody(iterVar, !top, () -> visitConditionWithElement(iterVar, predicate, top)));
             }
             case ALL -> {
                 CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
                 dialect.writeHigherOrderFunction(str, "forall", writeList, iterVar,
-                        () -> visitConditionWithElement(iterVar, predicate, false));
+                        lambdaBody(iterVar, false, () -> visitConditionWithElement(iterVar, predicate, false)));
             }
             case EXISTS_ONE -> {
                 CelExpr predicate = extractExistsOnePredicate(comp.loopStep());
@@ -4202,27 +4220,30 @@ class Converter {
                         str.append('(');
                     }
                     str.append("CASE WHEN ");
-                    dialect.writeHigherOrderFunction(str, "forall", writeList, iterVar, () -> {
+                    dialect.writeHigherOrderFunction(str, "forall", writeList, iterVar, lambdaBody(iterVar, false, () -> {
                         str.append('(');
                         visitSelectedPredicate(iterVar, predicate);
                         str.append(") IS NOT NULL");
-                    });
+                    }));
                     str.append(" THEN array_size(");
                     dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
-                            () -> visitSelectedPredicate(iterVar, predicate));
+                            lambdaBody(iterVar, false, () -> visitSelectedPredicate(iterVar, predicate)));
                     str.append(") = 1 END");
                     if (parens) {
                         str.append(')');
                     }
                     return;
                 }
-                boolean parens = notOperands.contains(id);
+                // array_size(...) = 1 is a comparison: parenthesized wherever it is an operand,
+                // as of NOT or of another comparison (active = (array_size(...) = 1)), and bare
+                // only at the top or as a whole expression.
+                boolean parens = !topExprs.contains(id) && (wholeExpr == null || wholeExpr.id() != id);
                 if (parens) {
                     str.append('(');
                 }
                 str.append("array_size(");
                 dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
-                        () -> visitConditionWithElement(iterVar, predicate, true));
+                        lambdaBody(iterVar, false, () -> visitConditionWithElement(iterVar, predicate, true)));
                 str.append(") = 1");
                 if (parens) {
                     str.append(')');
@@ -4231,12 +4252,12 @@ class Converter {
             case MAP -> {
                 CelExpr transform = extractMapTransform(comp.loopStep(), comp.accuVar());
                 dialect.writeHigherOrderFunction(str, "transform", writeList, iterVar,
-                        () -> visitWithElement(iterVar, transform));
+                        lambdaBody(iterVar, false, () -> visitWithElement(iterVar, transform)));
             }
             case FILTER -> {
                 CelExpr predicate = extractFilterPredicate(comp.loopStep());
                 dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
-                        () -> visitConditionWithElement(iterVar, predicate, true));
+                        lambdaBody(iterVar, false, () -> visitConditionWithElement(iterVar, predicate, true)));
             }
             default -> throw new ConversionException(
                     ErrorMessages.UNSUPPORTED_COMPREHENSION, "unsupported comprehension pattern");

@@ -156,6 +156,22 @@ class SqlTypesTest {
         assertThat(convert(cel, dialect)).isEqualTo(sql);
     }
 
+    /**
+     * SQLite cannot negate the modifier of a conditional interval, so subtracting one is refused,
+     * in a comparison and outside one, for a timestamp as for a date.
+     */
+    @Test
+    void sqliteRefusesSubtractingAConditionalInterval() {
+        for (String cel : List.of(
+                "created_at - (age > 1 ? interval(1, HOUR) : interval(2, HOUR)) < created_at",
+                "(created_at - (age > 1 ? interval(1, HOUR) : interval(2, HOUR))).getHours() == 1",
+                "birthday - (age > 1 ? interval(1, DAY) : interval(2, DAY)) < birthday")) {
+            assertThatThrownBy(() -> convert(cel, SQLITE)).as(cel)
+                .isInstanceOf(com.spandigital.cel2sql.error.ConversionException.class)
+                .hasMessage("Unsupported dialect feature");
+        }
+    }
+
     @Test
     void intervalAloneMatchesTheSuite() throws Exception {
         assertThat(convert("interval(1, MONTH)", PG)).isEqualTo("INTERVAL '1 MONTH'");
