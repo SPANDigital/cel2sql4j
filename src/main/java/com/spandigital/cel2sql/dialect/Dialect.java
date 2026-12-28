@@ -524,8 +524,11 @@ public interface Dialect {
      * {@link #writeTimestampComparisonOperand}.
      *
      * @param write   writes the timestamp: for a literal, {@code timestamp(s)} of a string literal
-     *                {@code s}, it writes {@code s} alone, inline or as a bound parameter; for any
-     *                other timestamp, the expression as the dialect otherwise writes it
+     *                {@code s}, it writes {@code s} alone, inline or as a bound parameter; for
+     *                {@code timestamp(x)} of a value that is not a timestamp, such as a string
+     *                that is not a literal or a {@code dyn} JSON value, {@code x} alone; for any
+     *                other timestamp, the expression as the dialect otherwise writes it, an
+     *                identity cast {@code timestamp(ts)} stepped through
      * @param literal the text of {@code s} for a literal, null otherwise
      * @param moves   the durations the timestamp is moved by, in order ({@code x + d1 - d2} has
      *                two); empty for an operand that is not timestamp arithmetic
@@ -886,6 +889,17 @@ public interface Dialect {
     /** Writes a duration/interval literal. */
     void writeDuration(StringBuilder w, long value, String unit);
 
+    /**
+     * The finest duration the dialect adds exactly, in nanoseconds: {@code duration()} of a value
+     * that is not a whole number of it fails with "Unsupported dialect feature"
+     * (cel2sql-conformance SPEC.md, "Durations finer than a dialect keeps"). The default is a
+     * microsecond, which no dialect goes below; SQLite, which computes a time to the millisecond,
+     * answers a millisecond.
+     */
+    default long durationResolutionNanos() {
+        return 1_000L;
+    }
+
     /** Writes an INTERVAL expression from a variable. */
     void writeInterval(StringBuilder w, SqlWriter writeValue, String unit) throws ConversionException;
 
@@ -1071,6 +1085,38 @@ public interface Dialect {
     void writeFormat(StringBuilder w, String formatSpec, java.util.List<SqlWriter> writeArgs) throws ConversionException;
 
     // --- Comprehensions ---
+
+    /**
+     * Whether a comprehension is written as a higher-order function of the list rather than as a
+     * subquery over its elements (cel2sql-conformance SPEC.md, "Comprehensions on Spark"):
+     * {@code exists(L, x -> p)}, {@code forall(L, x -> p)}, {@code size(filter(L, x -> p)) = 1},
+     * {@code transform(L, x -> e)} and {@code filter(L, x -> p)}, each by
+     * {@link #writeHigherOrderFunction}. The default is false; Spark answers true, as a subquery
+     * over {@code EXPLODE} does not run there.
+     */
+    default boolean writesComprehensionsAsHigherOrderFunctions() {
+        return false;
+    }
+
+    /**
+     * Writes the higher-order function {@code function(L, iterVar -> body)} for a dialect that
+     * {@link #writesComprehensionsAsHigherOrderFunctions}. The default fails.
+     */
+    default void writeHigherOrderFunction(StringBuilder w, String function, SqlWriter writeList, String iterVar,
+                                          SqlWriter writeBody) throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no higher-order function " + function + "()");
+    }
+
+    /**
+     * Writes an array held in JSON as an array value, the list of a higher-order function
+     * ({@link #writesComprehensionsAsHigherOrderFunctions}): Spark
+     * {@code from_json(x, 'ARRAY<STRING>')}. The default fails.
+     */
+    default void writeJSONArrayValue(StringBuilder w, SqlWriter writeArray) throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no array value of a JSON array");
+    }
 
     /** Writes the UNNEST source for comprehensions. */
     void writeUnnest(StringBuilder w, SqlWriter writeSource) throws ConversionException;

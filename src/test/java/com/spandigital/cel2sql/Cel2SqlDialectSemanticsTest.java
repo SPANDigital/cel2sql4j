@@ -11,6 +11,7 @@ import com.spandigital.cel2sql.error.ConversionException;
 import dev.cel.common.CelFunctionDecl;
 import dev.cel.common.CelOverloadDecl;
 import dev.cel.common.types.ListType;
+import dev.cel.common.types.MapType;
 import dev.cel.common.types.SimpleType;
 import dev.cel.compiler.CelCompiler;
 import dev.cel.compiler.CelCompilerFactory;
@@ -592,7 +593,9 @@ class Cel2SqlDialectSemanticsTest {
                 "created_at = CAST('2024-03-08T15:25:07Z' AS DATETIME)"),
             c("created_at == timestamp(\"2024-03-08T15:25:07.123Z\")", "PostgreSQL", PG,
                 "created_at = CAST('2024-03-08T15:25:07.123Z' AS TIMESTAMP WITH TIME ZONE)"),
-            c("created_at == timestamp(name)", "MySQL", MYSQL, "created_at = CAST(name AS DATETIME)"),
+            // A string that is not a literal may hold a fraction: DATETIME(6), which DATETIME would
+            // round (SPEC.md, "Timestamp literals").
+            c("created_at == timestamp(name)", "MySQL", MYSQL, "created_at = CAST(name AS DATETIME(6))"),
             // On SQLite a comparison of two timestamps compares julianday() of each side, a
             // literal written as it is and arithmetic as julianday(x, m1, m2, ...) (SPEC.md,
             // "Timestamp comparisons on SQLite").
@@ -634,9 +637,9 @@ class Cel2SqlDialectSemanticsTest {
             c("(timestamp(\"2024-03-08T15:25:07.500Z\") + duration(\"1s\")).getMilliseconds() == 500", "SQLite", SQLITE,
                 "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f',"
                     + " '2024-03-08T15:25:07.500Z'), '+1 seconds')), 4) AS INTEGER) = 500"),
-            // Outside a comparison, arithmetic by a duration with a fraction of a second keeps
-            // the fraction, where datetime() would add it and drop it; a whole duration on a
-            // column keeps datetime() (SPEC.md, "Durations", "Intervals").
+            // Outside a comparison, arithmetic on a timestamp is always
+            // strftime('%Y-%m-%d %H:%M:%f', x, m), one call per move: datetime() would drop the
+            // fraction of x as well as one the duration adds (SPEC.md, "Durations").
             c("(timestamp(\"2024-03-08T15:25:07Z\") + duration(\"100ms\")).getMilliseconds() == 100", "SQLite", SQLITE,
                 "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', datetime('2024-03-08T15:25:07Z'),"
                     + " '+0.1 seconds')), 4) AS INTEGER) = 100"),
@@ -647,12 +650,13 @@ class Cel2SqlDialectSemanticsTest {
                 "CAST(strftime('%H', strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', created_at,"
                     + " '+0.25 seconds'), '+1 hours')) AS INTEGER) = 1"),
             c("(created_at + duration(\"1h\")).getMilliseconds() == 0", "SQLite", SQLITE,
-                "CAST(substr(strftime('%f', datetime(created_at, '+1 hours')), 4) AS INTEGER) = 0"),
+                "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', created_at, '+1 hours')), 4) AS INTEGER) = 0"),
+            c("(created_at - duration(\"1h\") + duration(\"30m\")).getHours() == 1", "SQLite", SQLITE,
+                "CAST(strftime('%H', strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', created_at,"
+                    + " '-1 hours'), '+30 minutes')) AS INTEGER) = 1"),
             // Durations under a second (SPEC.md, "Durations").
             c("created_at + duration(\"1500ms\") < timestamp(\"2024-01-01T00:20:00Z\")", "SQLite", SQLITE,
                 "julianday(created_at, '+1.5 seconds') < julianday('2024-01-01T00:20:00Z')"),
-            c("created_at - duration(\"2us\") < timestamp(\"2024-01-01T00:20:00Z\")", "SQLite", SQLITE,
-                "julianday(created_at, '-0.000002 seconds') < julianday('2024-01-01T00:20:00Z')"),
             c("created_at - duration(\"-250ms\") < timestamp(\"2024-01-01T00:20:00Z\")", "SQLite", SQLITE,
                 "julianday(created_at, '+0.25 seconds') < julianday('2024-01-01T00:20:00Z')"),
             c("created_at + duration(\"1500ms\") < timestamp(\"2024-01-01T00:20:00Z\")", "MySQL", MYSQL,
@@ -665,6 +669,151 @@ class Cel2SqlDialectSemanticsTest {
     @MethodSource("timestampLiterals")
     void timestampLiterals(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
         assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    // ===== Suite v0.19.0: timestamp(ts), durations finer than a dialect keeps =====
+
+    /** Two timestamps and a map with dyn values, written as a JSON column. */
+    private static final CelCompiler DYN_COMPILER = CelCompilerFactory.standardCelCompilerBuilder()
+        .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
+        .addVar("created_at", SimpleType.TIMESTAMP)
+        .addVar("updated_at", SimpleType.TIMESTAMP)
+        .addVar("page", MapType.create(SimpleType.STRING, SimpleType.DYN))
+        .build();
+
+    private static String convertDyn(String cel, Dialect dialect) throws Exception {
+        return Cel2Sql.convert(DYN_COMPILER.compile(cel).getAst(),
+            ConvertOptions.defaults().withDialect(dialect).withJsonVariables("page"));
+    }
+
+    static Stream<Arguments> timestampOfTimestamp() {
+        return Stream.of(
+            // timestamp(ts) of a timestamp is ts alone on every dialect (SPEC.md, "Timestamp
+            // literals"): MySQL's CAST(x AS DATETIME) rounded the fraction.
+            c("timestamp(created_at) == created_at", "PostgreSQL", PG, "created_at = created_at"),
+            c("timestamp(created_at) == created_at", "MySQL", MYSQL, "created_at = created_at"),
+            c("timestamp(created_at) == created_at", "SQLite", SQLITE, "julianday(created_at) = julianday(created_at)"),
+            c("timestamp(created_at) == created_at", "DuckDB", DUCKDB, "created_at = created_at"),
+            c("timestamp(created_at) == created_at", "BigQuery", BQ, "created_at = created_at"),
+            c("timestamp(created_at) == created_at", "Spark", SPARK, "created_at = created_at"),
+            c("timestamp(created_at).getHours() == 1", "MySQL", MYSQL, "EXTRACT(HOUR FROM created_at) = 1"),
+            c("timestamp(created_at + duration(\"1h\")).getHours() == 1", "PostgreSQL", PG,
+                "EXTRACT(HOUR FROM created_at + INTERVAL '1 HOUR') = 1"),
+            // On SQLite, in a comparison, an identity cast around or between moves is stepped
+            // through while the moves are collected: it was julianday(datetime(created_at,
+            // '+1 seconds')), which dropped the fraction.
+            c("timestamp(created_at + duration(\"1s\")) == timestamp(\"2024-01-01T00:20:01.100Z\")", "SQLite", SQLITE,
+                "julianday(created_at, '+1 seconds') = julianday('2024-01-01T00:20:01.100Z')"),
+            c("timestamp(timestamp(created_at - duration(\"1h\")) + duration(\"2h\")) - duration(\"1s\") > created_at",
+                "SQLite", SQLITE, "julianday(created_at, '-1 hours', '+2 hours', '-1 seconds') > julianday(created_at)"),
+            c("timestamp(timestamp(\"2024-01-01T00:20:00.1Z\")) < created_at", "SQLite", SQLITE,
+                "julianday('2024-01-01T00:20:00.1Z') < julianday(created_at)"),
+            // Outside a comparison the identity cast is its argument alone too.
+            c("timestamp(created_at + duration(\"1s\")).getMilliseconds() == 100", "SQLite", SQLITE,
+                "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', created_at, '+1 seconds')), 4) AS INTEGER)"
+                    + " = 100"));
+    }
+
+    @ParameterizedTest(name = "{0} [{1}]")
+    @MethodSource("timestampOfTimestamp")
+    void timestampOfTimestamp(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
+        assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    /**
+     * On SQLite, in a comparison, timestamp(x) of a dyn JSON value is julianday(x):
+     * julianday(datetime(x)) would drop its fraction of a second (SPEC.md, "Timestamp comparisons
+     * on SQLite"). Outside a comparison it keeps datetime(x).
+     */
+    @Test
+    void timestampOfDynValueOnSqlite() throws Exception {
+        assertThat(convertDyn("timestamp(page.seen) == created_at", SQLITE))
+            .isEqualTo("julianday(json_extract(page, '$.seen')) = julianday(created_at)");
+        assertThat(convertDyn("timestamp(page.seen) + duration(\"1h\") < created_at", SQLITE))
+            .isEqualTo("julianday(json_extract(page, '$.seen'), '+1 hours') < julianday(created_at)");
+        assertThat(convertDyn("timestamp(page.seen).getHours() == 1", SQLITE))
+            .isEqualTo("CAST(strftime('%H', datetime(json_extract(page, '$.seen'))) AS INTEGER) = 1");
+    }
+
+    /**
+     * The comparison writer counts each node toward the depth limit once, as on PostgreSQL: a
+     * comparison of two columns is depth 2, and each identity cast or move it steps through is one
+     * level more, as visiting it would be.
+     */
+    @Test
+    void timestampComparisonDepth() throws Exception {
+        String nested = "created_at";
+        for (int i = 0; i < 20; i++) {
+            nested = "timestamp(" + nested + ")";
+        }
+        String deep = nested + " == updated_at";
+        StringBuilder moved = new StringBuilder("created_at");
+        for (int i = 0; i < 20; i++) {
+            moved.append(" + duration(\"1s\")");
+        }
+        String deepMoves = moved + " == updated_at";
+        for (Dialect dialect : List.of(SQLITE, PG)) {
+            assertThat(convertWithDepth("created_at == updated_at", dialect, 2)).as("%s", dialect.name()).isNotEmpty();
+            assertDepthExceeded("created_at == updated_at", dialect, 1);
+            assertThat(convertWithDepth("created_at + duration(\"1s\") == updated_at", dialect, 3))
+                .as("%s", dialect.name()).isNotEmpty();
+            assertDepthExceeded("created_at + duration(\"1s\") == updated_at", dialect, 2);
+            assertDepthExceeded(deep, dialect, 10);
+            assertThat(convertWithDepth(deep, dialect, 22)).as("%s", dialect.name()).isNotEmpty();
+            assertDepthExceeded(deepMoves, dialect, 10);
+            assertThat(convertWithDepth(deepMoves, dialect, 22)).as("%s", dialect.name()).isNotEmpty();
+        }
+    }
+
+    /** Both forms with the maximum depth {@code maxDepth}; the inline SQL. */
+    private static String convertWithDepth(String cel, Dialect dialect, int maxDepth) throws Exception {
+        var ast = DYN_COMPILER.compile(cel).getAst();
+        ConvertOptions options = ConvertOptions.defaults().withDialect(dialect).withMaxDepth(maxDepth);
+        String sql = Cel2Sql.convert(ast, options);
+        Cel2Sql.convertParameterized(ast, options);
+        return sql;
+    }
+
+    private static void assertDepthExceeded(String cel, Dialect dialect, int maxDepth) {
+        assertThatThrownBy(() -> convertWithDepth(cel, dialect, maxDepth))
+            .as("'%s' on %s with max depth %d", cel, dialect.name(), maxDepth)
+            .isInstanceOfSatisfying(ConversionException.class,
+                e -> assertThat(e.getInternalDetails()).contains("maximum recursion depth"));
+    }
+
+    /**
+     * A duration that is not a whole number of microseconds fails on every dialect, and on SQLite
+     * also one that is not a whole number of milliseconds, in a comparison or outside one (SPEC.md,
+     * "Durations finer than a dialect keeps"): INTERVAL 0 MICROSECOND added nothing, and SQLite
+     * adds '+0.0015 seconds' as 2 milliseconds.
+     */
+    @Test
+    void durationsFinerThanADialectKeeps() throws Exception {
+        for (Dialect dialect : List.of(PG, MYSQL, SQLITE, DUCKDB, BQ, SPARK)) {
+            for (String cel : List.of(
+                    "created_at + duration(\"1ns\") > created_at",
+                    "created_at - duration(\"1500ns\") > created_at",
+                    "(created_at + duration(\"1us1ns\")).getHours() == 1")) {
+                assertUnsupported(cel, dialect);
+            }
+        }
+        for (String cel : List.of(
+                "created_at + duration(\"1500us\") > created_at",
+                "created_at - duration(\"2us\") < timestamp(\"2024-01-01T00:20:00Z\")",
+                "(created_at + duration(\"1500us\")).getMilliseconds() == 101")) {
+            assertUnsupported(cel, SQLITE);
+        }
+        assertThat(convert("created_at + duration(\"1500us\") > created_at", PG))
+            .isEqualTo("created_at + INTERVAL '1500 MICROSECOND' > created_at");
+        assertThat(convert("created_at + duration(\"1500ms\") > created_at", SQLITE))
+            .isEqualTo("julianday(created_at, '+1.5 seconds') > julianday(created_at)");
+    }
+
+    private static void assertUnsupported(String cel, Dialect dialect) {
+        assertThatThrownBy(() -> convert(cel, dialect))
+            .as("'%s' on %s", cel, dialect.name())
+            .isInstanceOf(ConversionException.class)
+            .hasMessage("Unsupported dialect feature");
     }
 
     @Test

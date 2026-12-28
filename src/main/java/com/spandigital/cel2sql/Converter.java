@@ -421,41 +421,56 @@ class Converter {
     // ========================================================================
 
     /**
-     * Main visitor dispatch. Routes to the appropriate visitXxx method based on expression kind.
+     * Main visitor dispatch. Counts {@code expr} toward the depth limit, runs the checks of
+     * {@link #checkLimits}, and writes it: a marked operand of a comparison of two timestamps by
+     * {@link #writeTimestampComparisonOperand}, anything else by {@link #visitKind}.
      */
     private void visit(CelExpr expr) throws ConversionException {
         depth++;
         try {
-            if (depth > maxDepth) {
-                throw new ConversionException(
-                        ErrorMessages.CONVERSION_FAILED,
-                        "maximum recursion depth " + maxDepth + " exceeded");
-            }
-            if (str.length() > maxOutputLength) {
-                throw new ConversionException(
-                        ErrorMessages.CONVERSION_FAILED,
-                        "output length exceeds maximum of " + maxOutputLength + " characters");
-            }
+            checkLimits();
             if (timestampComparisonOperands.contains(expr.id())) {
                 writeTimestampComparisonOperand(expr);
                 return;
             }
-            Kind kind = expr.getKind();
-            switch (kind) {
-                case CALL -> visitCall(expr);
-                case COMPREHENSION -> visitComprehension(expr);
-                case CONSTANT -> visitConst(expr);
-                case IDENT -> visitIdent(expr);
-                case LIST -> visitList(expr);
-                case SELECT -> visitSelect(expr);
-                case STRUCT -> visitStruct(expr);
-                case MAP -> visitStructMap(expr);
-                default -> throw new ConversionException(
-                        ErrorMessages.UNSUPPORTED_EXPRESSION,
-                        "unsupported expression kind: " + kind);
-            }
+            visitKind(expr);
         } finally {
             depth--;
+        }
+    }
+
+    /** The checks of {@link #visit} at the current depth: the depth limit and the output length limit. */
+    private void checkLimits() throws ConversionException {
+        if (depth > maxDepth) {
+            throw new ConversionException(
+                    ErrorMessages.CONVERSION_FAILED,
+                    "maximum recursion depth " + maxDepth + " exceeded");
+        }
+        if (str.length() > maxOutputLength) {
+            throw new ConversionException(
+                    ErrorMessages.CONVERSION_FAILED,
+                    "output length exceeds maximum of " + maxOutputLength + " characters");
+        }
+    }
+
+    /**
+     * Writes {@code expr}, which {@link #visit} has entered (counted toward the depth limit and
+     * checked), by its kind.
+     */
+    private void visitKind(CelExpr expr) throws ConversionException {
+        Kind kind = expr.getKind();
+        switch (kind) {
+            case CALL -> visitCall(expr);
+            case COMPREHENSION -> visitComprehension(expr);
+            case CONSTANT -> visitConst(expr);
+            case IDENT -> visitIdent(expr);
+            case LIST -> visitList(expr);
+            case SELECT -> visitSelect(expr);
+            case STRUCT -> visitStruct(expr);
+            case MAP -> visitStructMap(expr);
+            default -> throw new ConversionException(
+                    ErrorMessages.UNSUPPORTED_EXPRESSION,
+                    "unsupported expression kind: " + kind);
         }
     }
 
@@ -2291,6 +2306,12 @@ class Converter {
         }
 
         // Array size
+        if (target.getKind() == Kind.COMPREHENSION && dialect.writesComprehensionsAsHigherOrderFunctions()) {
+            // transform() or filter() of a NULL list is NULL, and so is its size, as CEL fails
+            // (SPEC.md, "Comprehensions on Spark"): no COALESCE.
+            dialect.writeSplitLength(str, () -> visit(target));
+            return;
+        }
         if (isListType(targetType) && target.getKind() == Kind.CALL && SPLIT.equals(target.call().function())) {
             dialect.writeSplitLength(str, () -> visit(target));
             return;
@@ -2862,14 +2883,22 @@ class Converter {
 
         String durStr = arg.constant().stringValue();
         DurationComponents dc = parseDurationString(durStr);
+        if (dc.nanos() % dialect.durationResolutionNanos() != 0) {
+            // INTERVAL '0 MICROSECOND' would add nothing, and SQLite adds '+0.0015 seconds' as
+            // 2 milliseconds (SPEC.md, "Durations finer than a dialect keeps").
+            throw unsupportedFeature("duration(\"" + durStr + "\") is finer than the "
+                    + dialect.name() + " dialect keeps: it must be a whole number of "
+                    + (dialect.durationResolutionNanos() == 1_000L ? "microseconds" : "milliseconds"));
+        }
 
         dialect.writeDuration(str, dc.value, dc.unit);
     }
 
     /**
-     * Represents parsed duration components.
+     * Represents parsed duration components: {@code value} in the largest {@code unit} that
+     * divides the duration, of {@code nanos} nanoseconds, evenly.
      */
-    private record DurationComponents(long value, String unit) {}
+    private record DurationComponents(long value, String unit, long nanos) {}
 
     /**
      * Parses a Go-style duration string like "10s", "1h30m", "500ms".
@@ -2918,24 +2947,19 @@ class Converter {
 
         // Find the best unit
         if (totalNanos % 3_600_000_000_000L == 0) {
-            return new DurationComponents(totalNanos / 3_600_000_000_000L, "HOUR");
+            return new DurationComponents(totalNanos / 3_600_000_000_000L, "HOUR", totalNanos);
         }
         if (totalNanos % 60_000_000_000L == 0) {
-            return new DurationComponents(totalNanos / 60_000_000_000L, "MINUTE");
+            return new DurationComponents(totalNanos / 60_000_000_000L, "MINUTE", totalNanos);
         }
         if (totalNanos % 1_000_000_000L == 0) {
-            return new DurationComponents(totalNanos / 1_000_000_000L, "SECOND");
+            return new DurationComponents(totalNanos / 1_000_000_000L, "SECOND", totalNanos);
         }
         if (totalNanos % 1_000_000L == 0) {
-            return new DurationComponents(totalNanos / 1_000_000L, "MILLISECOND");
+            return new DurationComponents(totalNanos / 1_000_000L, "MILLISECOND", totalNanos);
         }
-        if (totalNanos % 1_000L == 0) {
-            return new DurationComponents(totalNanos / 1_000L, "MICROSECOND");
-        }
-
-        // Fallback to seconds with fractional
-        double seconds = totalNanos / 1_000_000_000.0;
-        return new DurationComponents((long) seconds, "SECOND");
+        // Not a whole number of microseconds: callDuration refuses it on every dialect.
+        return new DurationComponents(totalNanos / 1_000L, "MICROSECOND", totalNanos);
     }
 
     // ========================================================================
@@ -2956,6 +2980,13 @@ class Converter {
 
         if (isStringLiteral(arg)) {
             dialect.writeTimestampLiteralCast(str, arg.constant().stringValue(), () -> visit(arg));
+            return;
+        }
+        if (isTimestampType(getType(arg))) {
+            // timestamp(ts) of a timestamp is ts, written alone on every dialect: a cast is not the
+            // identity everywhere, as MySQL's CAST(x AS DATETIME) rounds the fraction and SQLite's
+            // datetime(x) drops it (SPEC.md, "Timestamp literals").
+            visit(arg);
             return;
         }
         dialect.writeTimestampCast(str, () -> visit(arg));
@@ -3042,51 +3073,136 @@ class Converter {
 
     /**
      * Writes {@code expr}, a marked operand of a comparison of two timestamps, through
-     * {@link Dialect#writeTimestampComparisonOperand}: a literal, {@code timestamp(s)} of a string
-     * literal, as {@code s} alone; timestamp arithmetic, {@code x + d}, {@code x - d} or
-     * {@code d + x} ({@code x} itself possibly arithmetic or a literal), as its base and the
-     * durations it is moved by; anything else as it is otherwise written. The mark is lifted
-     * while {@code expr} is written, so that writing it as it otherwise is does not come back
-     * here, and put back after, as an operand may be written more than once.
+     * {@link Dialect#writeTimestampComparisonOperand}. {@link #visit} has entered {@code expr}.
+     *
+     * <p>The operand is normalized from the top down: a timestamp moved by a duration,
+     * {@code x + d}, {@code x - d} or {@code d + x}, gives a move and goes on with {@code x}, and
+     * {@code timestamp(ts)} of a timestamp, an identity cast, goes on with {@code ts}, in any
+     * order ({@code timestamp(created_at + d) - e}). Each step enters a child of the node before
+     * it, so it counts one level toward the depth limit and runs the checks of {@link #visit}
+     * ({@link #checkLimits}), as visiting that child would; a duration is written at the depth of
+     * its own parent. What is left is described by {@link #timestampOperand}.</p>
+     *
+     * <p>The mark is lifted while {@code expr} is written, so that writing it as it otherwise is
+     * does not come back here, and put back after, as an operand may be written more than
+     * once.</p>
      */
     private void writeTimestampComparisonOperand(CelExpr expr) throws ConversionException {
         timestampComparisonOperands.remove(expr.id());
+        int start = depth;
         try {
             List<Dialect.TimestampMove> moves = new ArrayList<>();
             CelExpr ts = expr;
-            while (ts.getKind() == Kind.CALL && ts.call().args().size() == 2
-                    && (ADD.equals(ts.call().function()) || SUBTRACT.equals(ts.call().function()))) {
-                String fun = ts.call().function();
-                CelExpr lhs = ts.call().args().get(0);
-                CelExpr rhs = ts.call().args().get(1);
-                CelExpr base;
-                CelExpr duration;
-                if (isTimestampType(getType(lhs)) && isDurationType(getType(rhs))) {
-                    base = lhs;
-                    duration = rhs;
-                } else if (ADD.equals(fun) && isDurationType(getType(lhs)) && isTimestampType(getType(rhs))) {
-                    base = rhs;
-                    duration = lhs;
+            while (true) {
+                CelExpr next = timestampMoveBase(ts);
+                if (next != null) {
+                    moves.add(0, timestampMove(ts, next));
                 } else {
-                    break;
+                    next = identityTimestampCastArg(ts);
+                    if (next == null) {
+                        break;
+                    }
                 }
-                moves.add(0, new Dialect.TimestampMove(ADD.equals(fun) ? "+" : "-", () -> visit(duration)));
-                ts = base;
+                ts = next;
+                depth++;
+                checkLimits();
             }
-            CelExpr timestamp = ts;
-            Dialect.TimestampOperand operand;
-            if (timestamp.getKind() == Kind.CALL && TYPE_CONVERT_TIMESTAMP.equals(timestamp.call().function())
-                    && timestamp.call().target().isEmpty() && timestamp.call().args().size() == 1
-                    && isStringLiteral(timestamp.call().args().get(0))) {
-                CelExpr arg = timestamp.call().args().get(0);
-                operand = new Dialect.TimestampOperand(() -> visit(arg), arg.constant().stringValue(), moves);
-            } else {
-                operand = new Dialect.TimestampOperand(() -> visit(timestamp), null, moves);
-            }
-            dialect.writeTimestampComparisonOperand(str, operand);
+            dialect.writeTimestampComparisonOperand(str, timestampOperand(ts, moves));
         } finally {
+            depth = start;
             timestampComparisonOperands.add(expr.id());
         }
+    }
+
+    /**
+     * The timestamp {@code x} that {@code expr} moves, where it is a timestamp plus or minus a
+     * duration, {@code x + d}, {@code x - d} or {@code d + x}; null otherwise.
+     */
+    private CelExpr timestampMoveBase(CelExpr expr) {
+        if (expr.getKind() != Kind.CALL || expr.call().args().size() != 2) {
+            return null;
+        }
+        String fun = expr.call().function();
+        if (!ADD.equals(fun) && !SUBTRACT.equals(fun)) {
+            return null;
+        }
+        CelExpr lhs = expr.call().args().get(0);
+        CelExpr rhs = expr.call().args().get(1);
+        if (isTimestampType(getType(lhs)) && isDurationType(getType(rhs))) {
+            return lhs;
+        }
+        if (ADD.equals(fun) && isDurationType(getType(lhs)) && isTimestampType(getType(rhs))) {
+            return rhs;
+        }
+        return null;
+    }
+
+    /**
+     * The move of {@code expr}, the timestamp {@code base} plus or minus a duration
+     * ({@link #timestampMoveBase}). The duration is a child of {@code expr}, and is visited at the
+     * depth of {@code expr}, whatever depth the normalization has reached when it is written.
+     */
+    private Dialect.TimestampMove timestampMove(CelExpr expr, CelExpr base) {
+        CelExpr lhs = expr.call().args().get(0);
+        CelExpr duration = lhs == base ? expr.call().args().get(1) : lhs;
+        int at = depth;
+        return new Dialect.TimestampMove(ADD.equals(expr.call().function()) ? "+" : "-", () -> {
+            int saved = depth;
+            depth = at;
+            try {
+                visit(duration);
+            } finally {
+                depth = saved;
+            }
+        });
+    }
+
+    /** The argument {@code ts} of {@code expr}, where it is {@code timestamp(ts)} of a timestamp; null otherwise. */
+    private CelExpr identityTimestampCastArg(CelExpr expr) {
+        if (!isTimestampCall(expr)) {
+            return null;
+        }
+        CelExpr arg = expr.call().args().get(0);
+        return isTimestampType(getType(arg)) ? arg : null;
+    }
+
+    /** Whether {@code expr} is {@code timestamp(x)}, one argument and no target. */
+    private static boolean isTimestampCall(CelExpr expr) {
+        return expr.getKind() == Kind.CALL && TYPE_CONVERT_TIMESTAMP.equals(expr.call().function())
+                && expr.call().target().isEmpty() && expr.call().args().size() == 1;
+    }
+
+    /**
+     * Describes the timestamp {@code expr}, moved by {@code moves}, for
+     * {@link Dialect#writeTimestampComparisonOperand}. {@code timestamp(x)} that is not of a
+     * timestamp is written as {@code x} alone: a literal, with its text, and any other value, a
+     * string that is not a literal or a {@code dyn} JSON value such as {@code page.seen}, since
+     * the dialect's cast of one, SQLite's {@code datetime(x)}, drops its fraction of a second
+     * before the comparison reads it (cel2sql-conformance SPEC.md, "Timestamp comparisons on
+     * SQLite"). Anything else, entered already by {@link #visit} or by
+     * {@link #writeTimestampComparisonOperand}, is written by {@link #visitKind} at its own depth,
+     * without being counted again.
+     */
+    private Dialect.TimestampOperand timestampOperand(CelExpr expr, List<Dialect.TimestampMove> moves) {
+        if (isTimestampCall(expr)) {
+            CelExpr arg = expr.call().args().get(0);
+            if (isStringLiteral(arg)) {
+                return new Dialect.TimestampOperand(() -> visit(arg), arg.constant().stringValue(), moves);
+            }
+            if (!isTimestampType(getType(arg))) {
+                return new Dialect.TimestampOperand(() -> visit(arg), null, moves);
+            }
+        }
+        int at = depth;
+        return new Dialect.TimestampOperand(() -> {
+            int saved = depth;
+            depth = at;
+            try {
+                visitKind(expr);
+            } finally {
+                depth = saved;
+            }
+        }, null, moves);
     }
 
     /**
@@ -3312,6 +3428,10 @@ class Converter {
             }
             if (negated) {
                 throw unsupportedComprehension("a negated comprehension");
+            }
+            if (dialect.writesComprehensionsAsHigherOrderFunctions()) {
+                withElementMode(comp, () -> writeHigherOrderComprehension(comp, kind, expr.id()));
+                return;
             }
 
             withElementMode(comp, () -> {
@@ -3913,6 +4033,125 @@ class Converter {
         if (parens) {
             str.append(')');
         }
+    }
+
+    /**
+     * Writes a comprehension as a higher-order function of its list, for a dialect that
+     * {@link Dialect#writesComprehensionsAsHigherOrderFunctions} (cel2sql-conformance SPEC.md,
+     * "Comprehensions on Spark"); {@code id} is the comprehension's.
+     *
+     * <ul>
+     *   <li>{@code exists(L, x -> p)}: {@code p} is at the top ({@link #topExprs}) when the
+     *       {@code exists()} is. Away from it {@code exists()} is NULL where {@code p} is NULL on an
+     *       element and true on none, as CEL fails there, so {@code x == v} is null-safe.</li>
+     *   <li>{@code forall(L, x -> p)}: {@code p} is never at the top.</li>
+     *   <li>{@code size(filter(L, x -> p)) = 1} for {@code exists_one()}. {@code size()} of a NULL
+     *       array is -1 (NULL in ANSI mode), so away from the top a list that may be NULL is guarded
+     *       as on the other dialects. Over a list of objects whose predicate reads a field of the
+     *       element ({@link #jsonElementsOf}) it is, wherever it is,
+     *       {@code CASE WHEN forall(L, x -> (p) IS NOT NULL) THEN size(filter(L, x -> p)) = 1 END},
+     *       NULL unless {@code p} is not NULL on every element; the {@code forall()} is NULL for a
+     *       NULL list, so it takes no guard.</li>
+     *   <li>{@code transform(L, x -> e)} and {@code filter(L, x -> p)}.</li>
+     * </ul>
+     *
+     * <p>{@code exists()}, {@code forall()}, {@code filter()} and {@code transform()} of a NULL
+     * array are NULL, so neither a list read from a JSON key nor a list column is guarded for
+     * them. Only a guarded or {@code CASE} form is parenthesized as the operand of {@code NOT}.</p>
+     */
+    private void writeHigherOrderComprehension(CelComprehension comp, ComprehensionKind kind, long id)
+            throws ConversionException {
+        CelExpr range = comp.iterRange();
+        String iterVar = comp.iterVar();
+        SqlWriter writeList = () -> writeHigherOrderFunctionList(range);
+        switch (kind) {
+            case EXISTS -> {
+                CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
+                boolean top = topExprs.contains(id);
+                dialect.writeHigherOrderFunction(str, "exists", writeList, iterVar,
+                        () -> visitConditionWithElement(iterVar, predicate, top));
+            }
+            case ALL -> {
+                CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
+                dialect.writeHigherOrderFunction(str, "forall", writeList, iterVar,
+                        () -> visitConditionWithElement(iterVar, predicate, false));
+            }
+            case EXISTS_ONE -> {
+                CelExpr predicate = extractExistsOnePredicate(comp.loopStep());
+                if (jsonElementsOf(comp) != null) {
+                    boolean parens = notOperands.contains(id);
+                    if (parens) {
+                        str.append('(');
+                    }
+                    str.append("CASE WHEN ");
+                    dialect.writeHigherOrderFunction(str, "forall", writeList, iterVar, () -> {
+                        str.append('(');
+                        visitSelectedPredicate(iterVar, predicate);
+                        str.append(") IS NOT NULL");
+                    });
+                    str.append(" THEN size(");
+                    dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
+                            () -> visitSelectedPredicate(iterVar, predicate));
+                    str.append(") = 1 END");
+                    if (parens) {
+                        str.append(')');
+                    }
+                    return;
+                }
+                boolean guard = !topExprs.contains(id) && isNullableList(range);
+                boolean parens = guard && notOperands.contains(id);
+                if (parens) {
+                    str.append('(');
+                }
+                if (guard) {
+                    str.append("CASE WHEN ");
+                    writeNullableListGuard(range);
+                    str.append(" THEN ");
+                }
+                str.append("size(");
+                dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
+                        () -> visitConditionWithElement(iterVar, predicate, true));
+                str.append(") = 1");
+                if (guard) {
+                    str.append(" END");
+                }
+                if (parens) {
+                    str.append(')');
+                }
+            }
+            case MAP -> {
+                CelExpr transform = extractMapTransform(comp.loopStep(), comp.accuVar());
+                dialect.writeHigherOrderFunction(str, "transform", writeList, iterVar,
+                        () -> visitWithElement(iterVar, transform));
+            }
+            case FILTER -> {
+                CelExpr predicate = extractFilterPredicate(comp.loopStep());
+                dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
+                        () -> visitConditionWithElement(iterVar, predicate, true));
+            }
+            default -> throw new ConversionException(
+                    ErrorMessages.UNSUPPORTED_COMPREHENSION, "unsupported comprehension pattern");
+        }
+    }
+
+    /**
+     * Writes the list of a higher-order function ({@link #writeHigherOrderComprehension}) as
+     * membership reads it: an array held in JSON ({@link #isJSONArrayRange}) by
+     * {@link Dialect#writeJSONArrayValue}, anything else (a column, a literal, another
+     * comprehension) as itself.
+     */
+    private void writeHigherOrderFunctionList(CelExpr range) throws ConversionException {
+        if (isJSONArrayRange(range)) {
+            dialect.writeJSONArrayValue(str, () -> {
+                if (range.getKind() == Kind.SELECT && shouldUseJSONPath(range)) {
+                    visitJSONSelect(range, dialect.readsJSONArrayComprehensionRangeAsText());
+                } else {
+                    visit(range);
+                }
+            });
+            return;
+        }
+        visit(range);
     }
 
     /**

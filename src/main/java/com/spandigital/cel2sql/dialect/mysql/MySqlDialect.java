@@ -202,11 +202,17 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /**
+     * {@code CAST(x AS DATETIME(6))}: the form of a value known only when the query runs, such as
+     * a string that is not a literal, keeps up to six digits of a fraction of a second, which
+     * {@code DATETIME}, {@code DATETIME(0)}, would round, and compares by value with a whole second
+     * (cel2sql-conformance SPEC.md, "Timestamp literals"). MySQL reads the {@code T} and the
+     * {@code Z} of an ISO 8601 string, with warning 1292 for the {@code Z}, which strict mode makes
+     * an error in {@code UPDATE}, {@code DELETE} and {@code INSERT ... SELECT}.
+     */
     @Override
     public void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("CAST(");
-        writeExpr.write();
-        w.append(" AS DATETIME)");
+        SqlEmitters.writeCast(w, writeExpr, "DATETIME(6)");
     }
 
     /**
@@ -216,11 +222,8 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeTimestampLiteralCast(StringBuilder w, String literal, SqlWriter writeExpr)
             throws ConversionException {
-        if (SqlEmitters.timestampFractionDigits(literal) == 0) {
-            writeTimestampCast(w, writeExpr);
-        } else {
-            SqlEmitters.writeCast(w, writeExpr, "DATETIME(6)");
-        }
+        SqlEmitters.writeCast(w, writeExpr,
+                SqlEmitters.timestampFractionDigits(literal) == 0 ? "DATETIME" : "DATETIME(6)");
     }
 
     // --- Arrays ---

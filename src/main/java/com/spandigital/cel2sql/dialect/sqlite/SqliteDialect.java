@@ -191,9 +191,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                     "a timestamp literal with a fraction of a second finer than a millisecond is not supported in SQLite");
         }
         w.append("julianday(");
-        int start = w.length();
         operand.write().write();
-        unwrapTimestampCast(w, start);
         for (TimestampMove move : operand.moves()) {
             w.append(", ");
             int moveStart = w.length();
@@ -205,27 +203,10 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
-    private static final String TIMESTAMP_CAST_OPEN = "datetime(";
-
-    /**
-     * Where the SQL from offset {@code start} to the end of {@code w} is one call
-     * {@code datetime(y)} with one argument, {@link #writeTimestampCast} of a string that is not
-     * a literal, replaces it with {@code y}: {@code julianday(y)} reads the string as
-     * {@code datetime(y)} does, but keeps its fraction of a second, which {@code datetime()}
-     * drops, so {@code julianday(datetime(y))} compared {@code '2024-05-01T08:00:07.100Z'} as
-     * 07 (SPEC.md, "Timestamp comparisons on SQLite").
-     */
-    private static void unwrapTimestampCast(StringBuilder w, int start) {
-        if (isSingleCall(w, start, TIMESTAMP_CAST_OPEN, false)) {
-            w.deleteCharAt(w.length() - 1);
-            w.delete(start, start + TIMESTAMP_CAST_OPEN.length());
-        }
-    }
-
     /**
      * Opens the form of a timestamp with a fraction of a second: a timestamp literal with one
-     * ({@link #writeTimestampLiteralCast}), and arithmetic on such a value
-     * ({@link #writeModified}).
+     * ({@link #writeTimestampLiteralCast}), and arithmetic on a timestamp
+     * ({@link #writeTimestampArithmetic}).
      */
     private static final String FRACTIONAL_TIMESTAMP_OPEN = "strftime('%Y-%m-%d %H:%M:%f', ";
 
@@ -348,6 +329,17 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
      * seconds with its fraction, in the fewest digits: {@code '+0.1 seconds'},
      * {@code '-1.5 seconds'} (cel2sql-conformance SPEC.md, "Durations").
      */
+    /**
+     * A millisecond: SQLite computes a time to the millisecond, so
+     * {@code strftime('%Y-%m-%d %H:%M:%f', '2024-05-01 08:00:07.1', '+0.0015 seconds')} is
+     * {@code 07.102}, and a duration that is not a whole number of milliseconds fails
+     * (cel2sql-conformance SPEC.md, "Durations finer than a dialect keeps").
+     */
+    @Override
+    public long durationResolutionNanos() {
+        return 1_000_000L;
+    }
+
     @Override
     public void writeDuration(StringBuilder w, long value, String unit) {
         int digits = switch (unit) {
@@ -430,12 +422,28 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
      * SQLite has no interval type: a duration is a {@code datetime()} modifier such as
      * {@code '+1 hours'}, and subtracting one means writing the modifier with the opposite sign.
      * Prefixing the modifier with another sign does not work, because {@code '-+1 hours'} is not
-     * a valid modifier and makes {@code datetime()} return NULL. A timestamp with a fraction of a
-     * second keeps it (see {@code writeModified}).
+     * a valid modifier and makes {@code datetime()} return NULL.
+     *
+     * <p>The timestamp moved is always {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}, whatever
+     * {@code x} and {@code m} are, and each move is one call, so moves nest:
+     * {@code datetime(x, m)} drops any fraction of a second, the one {@code x} holds as well as
+     * one {@code m} adds, and {@code (updated_at + duration("1h")).getMilliseconds()} would be 0
+     * (cel2sql-conformance SPEC.md, "Durations", "Outside a comparison on SQLite"). This is the
+     * form outside a comparison, such as the operand of an accessor; in a comparison of two
+     * timestamps each side is {@code julianday(x, m)} instead (SPEC.md, "Timestamp comparisons
+     * on SQLite").</p>
      */
     @Override
     public void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException {
-        writeModified(w, "datetime", op, writeTS, writeDur);
+        w.append(FRACTIONAL_TIMESTAMP_OPEN);
+        writeTS.write();
+        w.append(", ");
+        int start = w.length();
+        writeDur.write();
+        if ("-".equals(op)) {
+            negateModifier(w, start);
+        }
+        w.append(')');
     }
 
     /**
@@ -451,18 +459,14 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     }
 
     /**
-     * Writes {@code function(x, m)}, the value {@code x} moved by the modifier {@code m}, with
-     * the sign of {@code m} flipped for {@code -}. {@code datetime()} drops a fraction of a
-     * second, so where the result has one, {@code datetime(x, m)} is
+     * Writes {@code function(x, m)}, a date, time or datetime of the {@code sql-datetime}
+     * environment moved by the modifier {@code m}, with the sign of {@code m} flipped for
+     * {@code -} (cel2sql-conformance SPEC.md, "Intervals"). {@code datetime()} drops a fraction
+     * of a second, so where the result has one, {@code datetime(x, m)} is
      * {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}: where {@code x} is itself written in
-     * {@link #FRACTIONAL_TIMESTAMP_OPEN} form (a timestamp literal with a fraction, or arithmetic
-     * on one; conformance SPEC.md, "Timestamp literals"), and where {@code m} is a duration with
-     * a fraction of a second such as {@code '+0.1 seconds'} ({@link #writeDuration}), which
-     * {@code datetime()} would add and then drop (SPEC.md, "Durations"). Any other {@code x} and
-     * {@code m} keep {@code datetime()}, as the suite asserts (SPEC.md, "Intervals"). This is the
-     * form of arithmetic outside a comparison, such as the operand of an accessor; in a
-     * comparison of two timestamps each side is {@code julianday(x, m)} instead (SPEC.md,
-     * "Timestamp comparisons on SQLite").
+     * {@link #FRACTIONAL_TIMESTAMP_OPEN} form, and where {@code m} is a duration with a fraction
+     * of a second such as {@code '+0.1 seconds'} ({@link #writeDuration}). A CEL timestamp is
+     * moved by {@link #writeTimestampArithmetic} instead.
      */
     private static void writeModified(StringBuilder w, String function, String op, SqlWriter writeValue,
                                       SqlWriter writeModifier) throws ConversionException {

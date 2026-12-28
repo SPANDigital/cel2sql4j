@@ -16,8 +16,9 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.18.0 on every
-# dialect. The gaps that the sync to v0.18.0 found (SQLite timestamp comparisons,
-# durations under a second on MySQL and SQLite, and regular expression rules 8
-# and 9: backreferences, nested classes and intersections) are fixed.
+# There are no entries: cel2sql4j passes every case of suite v0.19.0 on every
+# dialect. The gaps that the sync to v0.19.0 found (comprehensions on Spark as
+# higher-order functions, durations finer than a dialect keeps, SQLite timestamp
+# arithmetic outside a comparison, timestamp(x) of a timestamp, and MySQL
+# timestamp(x) of a string that is not a literal) are fixed.
 []
