@@ -22,7 +22,8 @@ import java.util.Set;
  * runs on the JVM and uses {@code java.util.regex.Pattern}, so the regex
  * translator is mostly a passthrough. Spark has no separate JSONB type — JSON
  * fields are accessed via {@code get_json_object}; arrays use the native
- * {@code ARRAY<T>} type with {@code array_contains} / {@code size} / {@code EXPLODE}.</p>
+ * {@code ARRAY<T>} type with {@code array_contains} / {@code size}, and comprehensions are
+ * the higher-order functions {@code exists} / {@code forall} / {@code filter} / {@code transform}.</p>
  *
  * <p>Spark implements {@link IndexAdvisor} but always returns {@code null}: indexing
  * on Spark is storage-layer-specific (Delta Z-order vs Iceberg sort vs plain Parquet)
@@ -234,9 +235,17 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException {
         // Element type is fixed to STRING; numeric comparisons coerce via writeCastToNumeric.
-        w.append("EXPLODE(from_json(");
-        writeExpr.write();
-        w.append(", 'ARRAY<STRING>'))");
+        w.append("EXPLODE(");
+        writeJSONArrayValue(w, writeExpr);
+        w.append(')');
+    }
+
+    /** {@code from_json(x, 'ARRAY<STRING>')}: the elements as text, NULL for a NULL or missing list. */
+    @Override
+    public void writeJSONArrayValue(StringBuilder w, SqlWriter writeArray) throws ConversionException {
+        w.append("from_json(");
+        writeArray.write();
+        w.append(", 'ARRAY<STRING>')");
     }
 
     @Override
@@ -468,6 +477,28 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     }
 
     // --- Comprehensions ---
+
+    /**
+     * True: a comprehension is {@code exists()}, {@code forall()}, {@code filter()} or
+     * {@code transform()} of the list (cel2sql-conformance SPEC.md, "Comprehensions on Spark").
+     * A subquery over {@code EXPLODE(L) AS x} does not run: {@code x} names the table, whose
+     * column is {@code col}, and {@code L} may not be a column of the outer row.
+     */
+    @Override
+    public boolean writesComprehensionsAsHigherOrderFunctions() {
+        return true;
+    }
+
+    /** {@code function(L, x -> body)}; the lambda sees the outer row and the lambdas around it. */
+    @Override
+    public void writeHigherOrderFunction(StringBuilder w, String function, SqlWriter writeList, String iterVar,
+                                         SqlWriter writeBody) throws ConversionException {
+        w.append(function).append('(');
+        writeList.write();
+        w.append(", ").append(iterVar).append(" -> ");
+        writeBody.write();
+        w.append(')');
+    }
 
     @Override
     public void writeUnnest(StringBuilder w, SqlWriter writeSource) throws ConversionException {

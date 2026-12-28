@@ -154,4 +154,51 @@ class Cel2SqlSparkTest {
         String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(SPARK));
         assertThat(sql).as("%s: CEL '%s'", name, celExpr).isEqualTo(expectedSql);
     }
+
+    // Comprehensions are higher-order functions of the list (conformance SPEC.md, "Comprehensions
+    // on Spark"): a subquery over EXPLODE does not run there. The suite covers each form; these
+    // are chains, bound parameters, and the depth limit.
+    static Stream<Arguments> sparkComprehensionTests() {
+        return Stream.of(
+            Arguments.of("exists_one_under_or",
+                    "name == \"a\" || string_list.exists_one(x, x == \"b\")",
+                    "name = 'a' OR size(filter(string_list, x -> x = 'b')) = 1"),
+            Arguments.of("map_filter_exists",
+                    "string_list.map(x, x + \"!\").filter(y, y != \"a!\").exists(z, z == name)",
+                    "exists(filter(transform(string_list, x -> concat(x, '!')), y -> NOT (y <=> 'a!')), z -> z = name)"),
+            Arguments.of("filter_map_all",
+                    "scores.filter(s, s > 50).map(s, s * 2).all(t, t < age)",
+                    "forall(transform(filter(scores, s -> s > 50), s -> s * 2), t -> t < age)"),
+            Arguments.of("negated_all",
+                    "tags.exists(t, t == name) && !scores.all(s, s > 10)",
+                    "exists(tags, t -> t = name) AND NOT forall(scores, s -> s > 10)"),
+            Arguments.of("size_of_map",
+                    "size(scores.map(s, s + 1)) == 3",
+                    "size(transform(scores, s -> s + 1)) = 3")
+        );
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("sparkComprehensionTests")
+    void testSparkComprehension(String name, String celExpr, String expectedSql) throws Exception {
+        var ast = CelHelper.compile(celExpr);
+        String sql = Cel2Sql.convert(ast, opts -> opts.withDialect(SPARK));
+        assertThat(sql).as("%s: CEL '%s'", name, celExpr).isEqualTo(expectedSql);
+    }
+
+    @Test
+    void comprehensionBindsParametersInOrder() throws Exception {
+        var ast = CelHelper.compile("scores.filter(s, s > 50).map(s, s * 2).all(t, t < age)");
+        ConvertResult res = Cel2Sql.convertParameterized(ast, opts -> opts.withDialect(SPARK));
+        assertThat(res.sql()).isEqualTo("forall(transform(filter(scores, s -> s > ?), s -> s * ?), t -> t < age)");
+        assertThat(res.parameters()).containsExactly(50L, 2L);
+    }
+
+    @Test
+    void comprehensionNestingLimit() {
+        var ast = CelHelper.compile(
+                "string_list.exists(a, string_list.exists(b, string_list.exists(c, string_list.exists(d, a == d))))");
+        assertThatThrownBy(() -> Cel2Sql.convert(ast, opts -> opts.withDialect(SPARK)))
+                .isInstanceOf(ConversionException.class);
+    }
 }

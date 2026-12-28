@@ -941,8 +941,9 @@ class DialectSemanticsIntegrationTest {
      * On SQLite, in a comparison, timestamp(s) of a string that is not a literal was
      * julianday(datetime(s)), and datetime() dropped the fraction: the first case selected row 3
      * (07) rather than row 1 (07.1). It is julianday(s). updated_at is 08:00:07.1, .12, 07 and
-     * .123 on rows 1 to 4 and NULL elsewhere. Not on MySQL, where CAST(s AS DATETIME) of such a
-     * string drops the fraction as well: a string that is not a literal keeps that form there.
+     * .123 on rows 1 to 4 and NULL elsewhere. On MySQL CAST(s AS DATETIME) of such a string
+     * rounded the fraction as well; it is CAST(s AS DATETIME(6)) (conformance SPEC.md, "Timestamp
+     * literals").
      */
     @ParameterizedTest(name = "{0}")
     @CsvSource(delimiter = '|', value = {
@@ -955,7 +956,38 @@ class DialectSemanticsIntegrationTest {
             expected.add(Long.parseLong(id));
         }
         org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
-        for (String engine : List.of("duckdb", "postgresql", "sqlite")) {
+        for (String engine : List.of("duckdb", "mysql", "postgresql", "sqlite")) {
+            try {
+                soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(expected);
+                soft.assertThat(idsParameterized(engine, cel)).as("'%s' on %s, bound", cel, engine).isEqualTo(expected);
+            } catch (AssertionError e) {
+                soft.fail(e.getMessage());
+            }
+        }
+        soft.assertAll();
+    }
+
+    /**
+     * timestamp(ts) of a timestamp is ts alone (conformance SPEC.md, "Timestamp literals"): MySQL's
+     * CAST(x AS DATETIME) rounded the fraction, and on SQLite, in a comparison, an identity cast
+     * around or between moves was julianday(datetime(x, m)), which dropped it; the moves are now
+     * collected through it, julianday(x, m1, m2). updated_at is 08:00:07.1, .12, 07 and .123 on
+     * rows 1 to 4 and NULL elsewhere.
+     */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', value = {
+        "timestamp(updated_at) == updated_at | 1 2 3 4",
+        "timestamp(updated_at + duration(\"1s\")) == timestamp(\"2024-05-01T08:00:08.100Z\") | 1",
+        "timestamp(updated_at + duration(\"1s\")) - duration(\"1s\") == updated_at | 1 2 3 4",
+        "timestamp(timestamp(updated_at - duration(\"1h\")) + duration(\"2h\")) > timestamp(\"2024-05-01T09:00:07.110Z\") | 2 4",
+        "(timestamp(updated_at) + duration(\"1h\")).getMilliseconds() == 120 | 2"})
+    void identityTimestampCastKeepsItsFraction(String cel, String want) throws Exception {
+        Set<Long> expected = new TreeSet<>();
+        for (String id : want.split(" ")) {
+            expected.add(Long.parseLong(id));
+        }
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (String engine : new TreeSet<>(DIALECTS.keySet())) {
             try {
                 soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(expected);
                 soft.assertThat(idsParameterized(engine, cel)).as("'%s' on %s, bound", cel, engine).isEqualTo(expected);
@@ -983,7 +1015,12 @@ class DialectSemanticsIntegrationTest {
             Arguments.of("(updated_at - duration(\"1500ms\")).getSeconds() == 5", Set.of(1L, 2L, 3L, 4L), Set.of()),
             Arguments.of("(created_at - duration(\"1500ms\")).getMilliseconds() == 500", null, Set.of(23L, 26L)),
             Arguments.of("(timestamp(\"2024-03-08T15:25:07Z\") + duration(\"100ms\")).getMilliseconds() == 100",
-                null, Set.of()));
+                null, Set.of()),
+            // A whole-unit move keeps the column's fraction too: datetime(updated_at, '+1 hours')
+            // dropped it (SPEC.md, "Durations", "Outside a comparison on SQLite").
+            Arguments.of("(updated_at - duration(\"30m\")).getMilliseconds() == 123", Set.of(4L), Set.of()),
+            Arguments.of("(updated_at + duration(\"1h\") - duration(\"1m\")).getMilliseconds() == 120",
+                Set.of(2L), Set.of()));
     }
 
     @ParameterizedTest(name = "{0}")
