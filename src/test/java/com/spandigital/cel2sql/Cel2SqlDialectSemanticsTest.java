@@ -1156,4 +1156,23 @@ class Cel2SqlDialectSemanticsTest {
             }
         }
     }
+
+    /**
+     * duration + timestamp is written timestamp + duration, and each operand is grouped by the
+     * side it is written on: a difference of timestamps written on the right keeps its
+     * parentheses.
+     */
+    @Test
+    void durationPlusTimestampGroupsByTheWrittenSide() throws Exception {
+        assertThat(convertReview("(updated_at - created_at) + created_at < created_at", PG))
+            .isEqualTo("created_at + (updated_at - created_at) < created_at");
+        assertThat(convertReview("(updated_at - created_at) + created_at < created_at", DUCKDB))
+            .isEqualTo("created_at + (updated_at - created_at) < created_at");
+        assertThat(convertReview("(duration(\"1s\") + duration(\"2s\")) + created_at < created_at", PG))
+            .isEqualTo("created_at + (INTERVAL '1 SECOND' + INTERVAL '2 SECOND') < created_at");
+        assertThat(convertReview("duration(\"1h\") + created_at < created_at", PG))
+            .isEqualTo("created_at + INTERVAL '1 HOUR' < created_at");
+        assertThat(convertReview("duration(\"1h\") + (created_at + duration(\"1s\")) < created_at", PG))
+            .isEqualTo("created_at + INTERVAL '1 SECOND' + INTERVAL '1 HOUR' < created_at");
+    }
 }

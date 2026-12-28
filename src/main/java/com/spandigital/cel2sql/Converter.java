@@ -1430,9 +1430,12 @@ class Converter {
             return;
         }
 
-        // Duration + timestamp
+        // Duration + timestamp, written timestamp + duration: each operand is grouped by the
+        // side it is written on.
         if (isDurationType(lhsType) && isTimestampType(rhsType)) {
-            callTimestampOperation(expr, rhs, lhs, "+");
+            dialect.writeTimestampArithmetic(str, "+",
+                    () -> visitMaybeNested(expr, rhs, false),
+                    () -> visitMaybeNested(expr, lhs, true));
             return;
         }
 
@@ -5139,8 +5142,18 @@ class Converter {
      * operator precedence.
      */
     private void visitMaybeNested(CelExpr parent, CelExpr child) throws ConversionException {
-        boolean needsParens = isComplexOperatorWithRespectTo(parent, child) || isCompoundAccessorIn(parent, child)
-                || isCompoundUnaryMinusIn(parent, child);
+        visitMaybeNested(parent, child, isLeftRecursive(parent, child));
+    }
+
+    /**
+     * {@link #visitMaybeNested(CelExpr, CelExpr)} for an operand the SQL writes on the side
+     * {@code writtenRight} says, which may not be its side in the CEL call: {@code d + ts} is
+     * written {@code ts + d}, so {@code (updated_at - created_at) + created_at} is
+     * {@code created_at + (updated_at - created_at)}.
+     */
+    private void visitMaybeNested(CelExpr parent, CelExpr child, boolean writtenRight) throws ConversionException {
+        boolean needsParens = isComplexOperatorWithRespectTo(parent, child, writtenRight)
+                || isCompoundAccessorIn(parent, child) || isCompoundUnaryMinusIn(parent, child);
         if (!needsParens) {
             visit(child);
             return;
@@ -5298,6 +5311,11 @@ class Converter {
      * with respect to the parent expression.
      */
     private boolean isComplexOperatorWithRespectTo(CelExpr parent, CelExpr child) {
+        return isComplexOperatorWithRespectTo(parent, child, isLeftRecursive(parent, child));
+    }
+
+    /** {@link #isComplexOperatorWithRespectTo(CelExpr, CelExpr)}, the child written on the right iff {@code writtenRight}. */
+    private boolean isComplexOperatorWithRespectTo(CelExpr parent, CelExpr child, boolean writtenRight) {
         if (!isComplexOperator(child)) return false;
         if (!isComplexOperator(parent)) return false;
 
@@ -5312,7 +5330,7 @@ class Converter {
             // AND and OR are associative, so a AND (b AND c) is written a AND b AND c, as
             // upstream does; CEL's parser nests a chain of 5 or more of them on the right.
             if (LOGICAL_AND.equals(parentOp) || LOGICAL_OR.equals(parentOp)) return false;
-            return isLeftRecursive(parent, child);
+            return writtenRight;
         }
 
         // If child has lower precedence than parent, needs parens
