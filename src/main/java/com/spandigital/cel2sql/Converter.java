@@ -1410,9 +1410,11 @@ class Converter {
             return;
         }
 
+        checkDurationArithmetic(lhsType, rhsType);
+
         // Timestamp + duration
         if (isTimestampType(lhsType) && isDurationType(rhsType)) {
-            callTimestampOperation(lhs, rhs, "+");
+            callTimestampOperation(expr, lhs, rhs, "+");
             return;
         }
 
@@ -1430,7 +1432,7 @@ class Converter {
 
         // Duration + timestamp
         if (isDurationType(lhsType) && isTimestampType(rhsType)) {
-            callTimestampOperation(rhs, lhs, "+");
+            callTimestampOperation(expr, rhs, lhs, "+");
             return;
         }
 
@@ -1457,9 +1459,11 @@ class Converter {
         CelType lhsType = getType(lhs);
         CelType rhsType = getType(rhs);
 
+        checkDurationArithmetic(lhsType, rhsType);
+
         // Timestamp - duration
         if (isTimestampType(lhsType) && isDurationType(rhsType)) {
-            callTimestampOperation(lhs, rhs, "-");
+            callTimestampOperation(expr, lhs, rhs, "-");
             return;
         }
 
@@ -3199,12 +3203,28 @@ class Converter {
     }
 
     /**
-     * Converts timestamp +/- duration to dialect timestamp arithmetic.
+     * Converts timestamp +/- duration to dialect timestamp arithmetic. An operand that is itself
+     * an operator expression keeps its grouping, as for an interval:
+     * {@code created_at - (INTERVAL '10 SECOND' + INTERVAL '1 SECOND')}.
      */
-    private void callTimestampOperation(CelExpr timestamp, CelExpr duration, String op) throws ConversionException {
+    private void callTimestampOperation(CelExpr expr, CelExpr timestamp, CelExpr duration, String op)
+            throws ConversionException {
         dialect.writeTimestampArithmetic(str, op,
-                () -> visit(timestamp),
-                () -> visit(duration));
+                () -> visitMaybeNested(expr, timestamp),
+                () -> visitMaybeNested(expr, duration));
+    }
+
+    /**
+     * Fails where the dialect has no duration value ({@link Dialect#supportsDurationValues}) and
+     * {@code lhs} and {@code rhs} are both durations: {@code duration("10s") + duration("1s")} is
+     * not a value there, so neither it nor a shift by it can be written (cel2sql-conformance
+     * SPEC.md, "Durations outside timestamp arithmetic").
+     */
+    private void checkDurationArithmetic(CelType lhsType, CelType rhsType) throws ConversionException {
+        if (!dialect.supportsDurationValues() && isDurationType(lhsType) && isDurationType(rhsType)) {
+            throw unsupportedFeature("arithmetic on two durations is not supported by the " + dialect.name()
+                    + " dialect, which has no interval value");
+        }
     }
 
     /**

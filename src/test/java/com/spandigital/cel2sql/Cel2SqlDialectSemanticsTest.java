@@ -1027,6 +1027,7 @@ class Cel2SqlDialectSemanticsTest {
         .addVar("adult", SimpleType.BOOL)
         .addVar("birthday", com.spandigital.cel2sql.sqltypes.SqlTypes.DATE)
         .addVar("created_at", SimpleType.TIMESTAMP)
+        .addVar("updated_at", SimpleType.TIMESTAMP)
         .build();
 
     private static String convertReview(String cel, Dialect dialect) throws Exception {
@@ -1128,6 +1129,31 @@ class Cel2SqlDialectSemanticsTest {
                 .isEqualTo("julianday(created_at, '+90 minutes') < julianday(created_at)");
         } finally {
             java.util.Locale.setDefault(saved);
+        }
+    }
+
+    /**
+     * A timestamp moved by a compound duration keeps its grouping, as for an interval, where a
+     * duration is an interval value; on MySQL, SQLite and OpenSearch, where it is not, a duration
+     * plus or minus a duration is refused.
+     */
+    @Test
+    void compoundDurationShiftKeepsItsGrouping() throws Exception {
+        String cel = "created_at - (duration(\"10s\") + duration(\"1s\")) < created_at";
+        assertThat(convertReview(cel, PG)).isEqualTo("created_at - (INTERVAL '10 SECOND' + INTERVAL '1 SECOND') < created_at");
+        assertThat(convertReview(cel, DUCKDB)).isEqualTo("created_at - (INTERVAL 10 SECOND + INTERVAL 1 SECOND) < created_at");
+        assertThat(convertReview(cel, SPARK)).isEqualTo("created_at - (INTERVAL 10 SECOND + INTERVAL 1 SECOND) < created_at");
+        assertThat(convertReview("created_at - (updated_at - (created_at + interval(1, HOUR))) < created_at", PG))
+            .isEqualTo("created_at - (updated_at - (created_at + INTERVAL '1 HOUR')) < created_at");
+        assertThat(convertReview("created_at + duration(\"1h\") + duration(\"1s\") < created_at", PG))
+            .isEqualTo("created_at + INTERVAL '1 HOUR' + INTERVAL '1 SECOND' < created_at");
+        for (Dialect d : List.of(MYSQL, SQLITE, new OpenSearchDialect())) {
+            for (String c : List.of(cel, "created_at + (duration(\"10s\") - duration(\"1s\")) < created_at",
+                    "(created_at - (duration(\"10s\") + duration(\"1s\"))).getHours() == 1")) {
+                assertThatThrownBy(() -> convertReview(c, d)).as("%s on %s", c, d.name())
+                    .isInstanceOf(ConversionException.class)
+                    .hasMessage("Unsupported dialect feature");
+            }
         }
     }
 }
