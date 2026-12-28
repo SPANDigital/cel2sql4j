@@ -154,6 +154,14 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append(" AS TIMESTAMPTZ)");
     }
 
+    /** {@code to_timestamp(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("to_timestamp(");
+        writeExpr.write();
+        w.append(')');
+    }
+
     // --- Arrays ---
 
     @Override

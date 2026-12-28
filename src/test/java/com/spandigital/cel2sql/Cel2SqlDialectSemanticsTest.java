@@ -4,6 +4,7 @@ import com.spandigital.cel2sql.dialect.Dialect;
 import com.spandigital.cel2sql.dialect.bigquery.BigQueryDialect;
 import com.spandigital.cel2sql.dialect.duckdb.DuckDbDialect;
 import com.spandigital.cel2sql.dialect.mysql.MySqlDialect;
+import com.spandigital.cel2sql.dialect.opensearch.OpenSearchDialect;
 import com.spandigital.cel2sql.dialect.postgres.PostgresDialect;
 import com.spandigital.cel2sql.dialect.spark.SparkDialect;
 import com.spandigital.cel2sql.dialect.sqlite.SqliteDialect;
@@ -555,12 +556,12 @@ class Cel2SqlDialectSemanticsTest {
      */
     @Test
     void sparkQuotesALiteralSplitDelimiter() throws Exception {
-        assertThat(convert("name.split(\".\", 2).size() == 2", SPARK)).isEqualTo("size(split(name, '\\\\.', 2)) = 2");
+        assertThat(convert("name.split(\".\", 2).size() == 2", SPARK)).isEqualTo("array_size(split(name, '\\\\.', 2)) = 2");
         assertThat(convert("name.split(\"a|b(c)\").size() == 2", SPARK))
-            .isEqualTo("size(split(name, 'a\\\\|b\\\\(c\\\\)')) = 2");
-        assertThat(convert("name.split(\"-\").size() == 2", SPARK)).isEqualTo("size(split(name, '-')) = 2");
+            .isEqualTo("array_size(split(name, 'a\\\\|b\\\\(c\\\\)')) = 2");
+        assertThat(convert("name.split(\"-\").size() == 2", SPARK)).isEqualTo("array_size(split(name, '-')) = 2");
         ConvertResult result = convertParameterized("name.split(\"[x]\", 3).size() == 2", SPARK);
-        assertThat(result.sql()).isEqualTo("size(split(name, ?, 3)) = ?");
+        assertThat(result.sql()).isEqualTo("array_size(split(name, ?, 3)) = ?");
         assertThat(result.parameters()).containsExactly("\\[x\\]", 2L);
         assertThat(convert("name.split(\".\").size() == 2", DUCKDB)).isEqualTo("array_length(STRING_SPLIT(name, '.')) = 2");
         assertThat(convert("name.split(suffix).size() == 2", DUCKDB)).isEqualTo("array_length(STRING_SPLIT(name, suffix)) = 2");
@@ -732,8 +733,11 @@ class Cel2SqlDialectSemanticsTest {
         String cel = "created_at - timestamp(updated_at + duration(\"1h\")) > duration(\"0s\")";
         assertThat(convertDyn(cel, PG))
             .isEqualTo("created_at - (updated_at + INTERVAL '1 HOUR') > INTERVAL '0 HOUR'");
-        assertThat(convertDyn(cel, MYSQL))
+        assertThat(convertDyn(cel, DUCKDB))
             .isEqualTo("created_at - (updated_at + INTERVAL 1 HOUR) > INTERVAL 0 HOUR");
+        // MySQL has no interval value for the difference of two timestamps (SPEC.md, "Durations
+        // outside timestamp arithmetic").
+        assertThatThrownBy(() -> convertDyn(cel, MYSQL)).isInstanceOf(ConversionException.class);
         assertThat(convertDyn("timestamp(created_at > updated_at ? created_at : updated_at) == created_at", PG))
             .isEqualTo("(CASE created_at > updated_at WHEN TRUE THEN created_at WHEN FALSE THEN updated_at END) = created_at");
         // A variable or a field is not an operator and is written alone.
@@ -852,5 +856,114 @@ class Cel2SqlDialectSemanticsTest {
         assertThatThrownBy(() -> convert("created_at == timestamp(\"2024-03-08T15:25:07.123456Z\")", SQLITE))
             .isInstanceOf(ConversionException.class)
             .hasMessage("Unsupported dialect feature");
+    }
+
+    /**
+     * A duration outside timestamp arithmetic, compared with a duration or the difference of two
+     * timestamps, is an interval on PostgreSQL, DuckDB, BigQuery and Spark, and fails on MySQL,
+     * SQLite and OpenSearch, which have no interval value that compares by length (suite SPEC.md,
+     * "Durations outside timestamp arithmetic"). Arithmetic on a timestamp still converts.
+     */
+    @Test
+    void durationsOutsideTimestampArithmetic() throws Exception {
+        assertThat(convertDyn("duration(\"2s\") == duration(\"1s\")", PG)).isEqualTo("INTERVAL '2 SECOND' = INTERVAL '1 SECOND'");
+        assertThat(convertDyn("updated_at - created_at < duration(\"1h\")", SPARK))
+            .isEqualTo("updated_at - created_at < INTERVAL 1 HOUR");
+        for (Dialect d : List.of(MYSQL, SQLITE, new OpenSearchDialect())) {
+            for (String cel : List.of("duration(\"2s\") == duration(\"1s\")", "duration(\"2s\") > duration(\"1s\")",
+                    "updated_at - created_at < duration(\"1h\")", "(updated_at - created_at).getSeconds() > 1")) {
+                assertThatThrownBy(() -> convertDyn(cel, d)).as("%s on %s", cel, d.name())
+                    .isInstanceOf(ConversionException.class)
+                    .hasMessage("Unsupported dialect feature");
+            }
+            assertThat(convertDyn("created_at + duration(\"1h\") > updated_at", d)).isNotEmpty();
+        }
+    }
+
+    /**
+     * size() of map() or filter() of a list that may be NULL is NULL for a NULL list, as CEL
+     * fails there; BigQuery stores no NULL array (suite SPEC.md, "NULL list columns").
+     */
+    @Test
+    void sizeOfMapOrFilterOfANullableList() throws Exception {
+        assertThat(convert("size(tags.map(t, t + \"!\")) > 0", PG)).isEqualTo(
+            "CASE WHEN tags IS NOT NULL THEN COALESCE(ARRAY_LENGTH(ARRAY(SELECT t || '!' FROM UNNEST(tags) AS t), 1), 0) END > 0");
+        assertThat(convert("size(tags.filter(t, t == \"a\")) > 0", BQ))
+            .isEqualTo("ARRAY_LENGTH(ARRAY(SELECT t FROM UNNEST(tags) AS t WHERE t = 'a')) > 0");
+        assertThat(convert("size(tags.filter(t, t == \"a\")) > 0", SPARK))
+            .isEqualTo("array_size(filter(tags, t -> t = 'a')) > 0");
+    }
+
+    /**
+     * Spark: inside exists() away from the top an element compared with any expression is
+     * null-safe; at the top it is not (suite SPEC.md, "Comprehensions on Spark").
+     */
+    @Test
+    void sparkElementComparedWithAnExpressionInsideExists() throws Exception {
+        assertThat(convert("!tags.exists(t, t == name + \"!\")", SPARK))
+            .isEqualTo("NOT exists(tags, t -> t <=> concat(name, '!'))");
+        assertThat(convert("!tags.exists(t, t != name + \"!\")", SPARK))
+            .isEqualTo("NOT exists(tags, t -> NOT (t <=> concat(name, '!')))");
+        assertThat(convert("tags.exists(t, t == name + \"!\")", SPARK))
+            .isEqualTo("exists(tags, t -> t = concat(name, '!'))");
+    }
+
+    /**
+     * A timestamp minus a shifted timestamp is the difference of two timestamps, decided by the
+     * types of both operands, and the shift stays timestamp arithmetic: the shifted timestamp is
+     * never read as the duration of a shift (suite SPEC.md, "Durations outside timestamp
+     * arithmetic").
+     */
+    @Test
+    void timestampMinusAShiftedTimestamp() throws Exception {
+        String cel = "updated_at - (created_at + duration(\"1h\")) == updated_at - (created_at + duration(\"2h\"))";
+        assertThat(convertDyn(cel, PG)).isEqualTo(
+            "updated_at - (created_at + INTERVAL '1 HOUR') = updated_at - (created_at + INTERVAL '2 HOUR')");
+        assertThat(convertDyn(cel, DUCKDB)).isEqualTo(
+            "updated_at - (created_at + INTERVAL 1 HOUR) = updated_at - (created_at + INTERVAL 2 HOUR)");
+        assertThat(convertDyn(cel, SPARK)).isEqualTo(
+            "updated_at - (created_at + INTERVAL 1 HOUR) = updated_at - (created_at + INTERVAL 2 HOUR)");
+        assertThat(convertDyn(cel, BQ)).isEqualTo("updated_at - (TIMESTAMP_ADD(created_at, INTERVAL 1 HOUR))"
+            + " = updated_at - (TIMESTAMP_ADD(created_at, INTERVAL 2 HOUR))");
+        // The shift keeps its parentheses: updated_at - created_at + INTERVAL '8 HOUR' selects rows
+        // 1, 2 and 3 of the suite's people fixture, the grouped form row 3 only (PostgreSQL 16,
+        // DuckDB 1.4.5, 1.5.6 and 2.0.0).
+        String shifted = "updated_at - (created_at + duration(\"8h\")) > duration(\"2904h\")";
+        assertThat(convertDyn(shifted, PG)).isEqualTo("updated_at - (created_at + INTERVAL '8 HOUR') > INTERVAL '2904 HOUR'");
+        assertThat(convertDyn(shifted, DUCKDB)).isEqualTo("updated_at - (created_at + INTERVAL 8 HOUR) > INTERVAL 2904 HOUR");
+        assertThat(convertDyn(shifted, SPARK)).isEqualTo("updated_at - (created_at + INTERVAL 8 HOUR) > INTERVAL 2904 HOUR");
+        for (Dialect d : List.of(MYSQL, SQLITE, new OpenSearchDialect())) {
+            assertThatThrownBy(() -> convertDyn(cel, d)).as(d.name().toString())
+                .isInstanceOf(ConversionException.class)
+                .hasMessage("Unsupported dialect feature");
+        }
+    }
+
+    /**
+     * size() of a chain of map() and filter() is guarded by the list at the source of the chain,
+     * in the function and the method form (suite SPEC.md, "NULL list columns").
+     */
+    @Test
+    void sizeOfAChainedMapOrFilterIsGuardedByItsSourceList() throws Exception {
+        for (String cel : List.of("size(tags.filter(x, x != \"bad\").map(y, y)) == 0",
+                "tags.filter(x, x != \"bad\").map(y, y).size() == 0")) {
+            assertThat(convert(cel, PG)).isEqualTo("CASE WHEN tags IS NOT NULL THEN COALESCE(ARRAY_LENGTH(ARRAY("
+                + "SELECT y FROM UNNEST(ARRAY(SELECT x FROM UNNEST(tags) AS x WHERE x IS DISTINCT FROM 'bad')) AS y), 1), 0)"
+                + " END = 0");
+            assertThat(convert(cel, MYSQL)).isEqualTo("CASE WHEN tags IS NOT NULL THEN COALESCE(JSON_LENGTH(("
+                + "SELECT JSON_ARRAYAGG(y.value) FROM (SELECT x.value AS value FROM JSON_TABLE(tags, '$[*]' "
+                + "COLUMNS(value TEXT PATH '$')) AS x WHERE NOT (x.value <=> 'bad')) AS y)), 0) END = 0");
+            assertThat(convert(cel, SQLITE)).isEqualTo("CASE WHEN tags IS NOT NULL THEN COALESCE(json_array_length(("
+                + "SELECT json_group_array(y.value) FROM json_each((SELECT json_group_array(x.value) FROM json_each(tags)"
+                + " AS x WHERE x.value IS NOT 'bad')) AS y)), 0) END = 0");
+            assertThat(convert(cel, DUCKDB)).isEqualTo("CASE WHEN tags IS NOT NULL THEN COALESCE(array_length(ARRAY("
+                + "SELECT y FROM UNNEST(ARRAY(SELECT x FROM UNNEST(tags) AS _t(x) WHERE x IS DISTINCT FROM 'bad'))"
+                + " AS _t(y))), 0) END = 0");
+            assertThat(convert(cel, BQ)).isEqualTo("ARRAY_LENGTH(ARRAY(SELECT y FROM UNNEST(ARRAY(SELECT x FROM "
+                + "UNNEST(tags) AS x WHERE x IS DISTINCT FROM 'bad')) AS y)) = 0");
+            assertThat(convert(cel, SPARK)).isEqualTo("array_size(transform(filter(tags, x -> NOT (x <=> 'bad')), y -> y)) = 0");
+        }
+        assertThat(convert("size(tags.map(x, x).filter(y, y != \"a\").map(z, z)) == 0", PG))
+            .startsWith("CASE WHEN tags IS NOT NULL THEN ").endsWith(" END = 0");
     }
 }

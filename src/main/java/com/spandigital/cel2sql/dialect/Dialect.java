@@ -504,6 +504,19 @@ public interface Dialect {
     void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException;
 
     /**
+     * Writes {@code timestamp(n)} of an int {@code n}: the instant {@code n} seconds after the
+     * Unix epoch (cel2sql-conformance SPEC.md, "Timestamps from numbers"). {@code writeExpr}
+     * writes {@code n} as it stands, the argument of a function. The default is
+     * {@link #writeTimestampCast}, which reads seconds on Spark only; every other dialect
+     * overrides it: {@code to_timestamp(n)} on PostgreSQL and DuckDB, {@code FROM_UNIXTIME(n)} on
+     * MySQL and OpenSearch, {@code TIMESTAMP_SECONDS(n)} on BigQuery and
+     * {@code datetime(n, 'unixepoch')} on SQLite.
+     */
+    default void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        writeTimestampCast(w, writeExpr);
+    }
+
+    /**
      * Writes {@code timestamp(s)} of a string literal {@code s}, whose text is {@code literal};
      * {@code writeExpr} writes the literal (inline, or as a bound parameter). The default is
      * {@link #writeTimestampCast}, whatever the fraction of a second. MySQL and SQLite override
@@ -532,17 +545,33 @@ public interface Dialect {
      * @param literal the text of {@code s} for a literal, null otherwise
      * @param moves   the durations the timestamp is moved by, in order ({@code x + d1 - d2} has
      *                two); empty for an operand that is not timestamp arithmetic
+     * @param unixSeconds true when {@code write} writes an int {@code n}, the argument of
+     *                {@code timestamp(n)}: the instant {@code n} seconds after the Unix epoch
+     *                (cel2sql-conformance SPEC.md, "Timestamps from numbers")
      */
-    record TimestampOperand(SqlWriter write, String literal, java.util.List<TimestampMove> moves) {
+    record TimestampOperand(SqlWriter write, String literal, java.util.List<TimestampMove> moves,
+                            boolean unixSeconds) {
+        /** An operand that is not {@code timestamp(n)} of an int. */
+        public TimestampOperand(SqlWriter write, String literal, java.util.List<TimestampMove> moves) {
+            this(write, literal, moves, false);
+        }
     }
 
     /**
-     * A duration added to or subtracted from a timestamp in a {@link TimestampOperand}.
+     * A duration or an interval added to or subtracted from a timestamp in a
+     * {@link TimestampOperand}.
      *
-     * @param op    {@code "+"} or {@code "-"}
-     * @param write writes the duration, as {@link #writeDuration} does
+     * @param op       {@code "+"} or {@code "-"}
+     * @param write    writes the duration, as {@link #writeDuration} does, or the interval, as
+     *                 {@link #writeInterval} does
+     * @param interval true for an interval from {@code interval(n, part)} of the
+     *                 {@code sql-datetime} environment, false for a duration
      */
-    record TimestampMove(String op, SqlWriter write) {
+    record TimestampMove(String op, SqlWriter write, boolean interval) {
+        /** A move by a duration. */
+        public TimestampMove(String op, SqlWriter write) {
+            this(op, write, false);
+        }
     }
 
     /**
@@ -568,11 +597,15 @@ public interface Dialect {
      */
     default void writeTimestampComparisonOperand(StringBuilder w, TimestampOperand operand)
             throws ConversionException {
-        SqlWriter timestamp = operand.literal() == null ? operand.write()
-                : () -> writeTimestampLiteralCast(w, operand.literal(), operand.write());
+        SqlWriter timestamp = operand.literal() != null
+                ? () -> writeTimestampLiteralCast(w, operand.literal(), operand.write())
+                : operand.unixSeconds() ? () -> writeTimestampFromUnixSeconds(w, operand.write())
+                : operand.write();
         for (TimestampMove move : operand.moves()) {
             SqlWriter base = timestamp;
-            timestamp = () -> writeTimestampArithmetic(w, move.op(), base, move.write());
+            timestamp = move.interval()
+                    ? () -> writeTimestampIntervalArithmetic(w, move.op(), base, move.write())
+                    : () -> writeTimestampArithmetic(w, move.op(), base, move.write());
         }
         timestamp.write();
     }
@@ -645,6 +678,19 @@ public interface Dialect {
      */
     default void writeListColumnLength(StringBuilder w, SqlWriter writeList) throws ConversionException {
         writeSplitLength(w, writeList);
+    }
+
+    /**
+     * Whether a duration outside timestamp arithmetic is a value that compares by length: either
+     * side of {@code duration("10s") > duration("9s")}, or the difference of two timestamps
+     * (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). The default is
+     * true, an interval. MySQL, SQLite and OpenSearch answer false, and conversion of such a
+     * duration fails there: MySQL has no interval value, a SQLite duration is a modifier string
+     * that compares as text, and OpenSearch compares an interval of microseconds wrongly and has
+     * no {@code -} of two timestamps.
+     */
+    default boolean supportsDurationValues() {
+        return true;
     }
 
     /**
@@ -975,6 +1021,23 @@ public interface Dialect {
 
     /** Writes timestamp arithmetic. */
     void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException;
+
+    /**
+     * Writes a CEL timestamp plus or minus an interval from {@code interval(n, part)}
+     * ({@code op} is {@code "+"} or {@code "-"}), which {@code SqlTypes.library()} declares
+     * (cel2sql-conformance SPEC.md, "The {@code sql-datetime} environment", "Intervals"). The
+     * default is the infix operator, {@code created_at + INTERVAL '1 HOUR'}, BigQuery's included,
+     * whose interval operators take a {@code TIMESTAMP}. OpenSearch writes
+     * {@code DATE_ADD(x, i)} and {@code DATE_SUB(x, i)}, and SQLite moves the timestamp by the
+     * modifier as for a duration, {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}. The converter
+     * parenthesizes an operand that needs it.
+     */
+    default void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                  SqlWriter writeInterval) throws ConversionException {
+        writeTS.write();
+        w.append(' ').append(op).append(' ');
+        writeInterval.write();
+    }
 
     // --- SQL date and time types (com.spandigital.cel2sql.sqltypes.SqlTypes) ---
 

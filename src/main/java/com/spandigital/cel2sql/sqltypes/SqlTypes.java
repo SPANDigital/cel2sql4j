@@ -41,8 +41,8 @@ import java.util.Set;
  *       {@code datetime(DATE, TIME)}, {@code timestamp(DATETIME, string)} (the date and time in
  *       the named time zone), {@code interval(int, date_part)}, {@code current_date()} and
  *       {@code current_datetime(string)} (now, in the named time zone);</li>
- *   <li>{@code +} and {@code -} of a {@code DATE}, {@code TIME} or {@code DATETIME} and an
- *       {@code INTERVAL}, and {@code <}, {@code <=}, {@code >}, {@code >=} between two values of
+ *   <li>{@code +} and {@code -} of a {@code DATE}, {@code TIME}, {@code DATETIME} or CEL
+ *       {@code timestamp} and an {@code INTERVAL}, and {@code <}, {@code <=}, {@code >}, {@code >=} between two values of
  *       the same one of those types ({@code ==} and {@code !=} are CEL's own);</li>
  *   <li>the accessors {@code getFullYear()}, {@code getMonth()} and {@code getDayOfMonth()} on
  *       {@code DATE} and {@code DATETIME}, and {@code getHours()}, {@code getMinutes()} and
@@ -123,6 +123,10 @@ public final class SqlTypes {
             add.add(global("sql_add_" + n + "_interval", t, t, INTERVAL));
             sub.add(global("sql_subtract_" + n + "_interval", t, t, INTERVAL));
         }
+        // A CEL timestamp and an interval, as Go's timestamp_add_interval and
+        // timestamp_sub_interval (cel2sql-conformance SPEC.md, "The sql-datetime environment").
+        add.add(global("sql_add_timestamp_interval", SimpleType.TIMESTAMP, SimpleType.TIMESTAMP, INTERVAL));
+        sub.add(global("sql_subtract_timestamp_interval", SimpleType.TIMESTAMP, SimpleType.TIMESTAMP, INTERVAL));
         f.add(CelFunctionDecl.newFunctionDeclaration("_+_", add));
         f.add(CelFunctionDecl.newFunctionDeclaration("_-_", sub));
         for (String[] op : new String[][] {{"_<_", "less"}, {"_<=_", "less_equals"}, {"_>_", "greater"},

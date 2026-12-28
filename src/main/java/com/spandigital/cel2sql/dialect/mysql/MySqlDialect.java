@@ -31,6 +31,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         return DialectName.MYSQL;
     }
 
+    /** No interval value compares by length here (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). */
+    @Override
+    public boolean supportsDurationValues() {
+        return false;
+    }
+
     // --- Literals ---
 
     @Override
@@ -213,6 +219,14 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
         SqlEmitters.writeCast(w, writeExpr, "DATETIME(6)");
+    }
+
+    /** {@code FROM_UNIXTIME(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("FROM_UNIXTIME(");
+        writeExpr.write();
+        w.append(')');
     }
 
     /**

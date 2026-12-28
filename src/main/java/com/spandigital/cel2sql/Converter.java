@@ -226,6 +226,10 @@ class Converter {
     // JSON whose fields the comprehension reads), to whether they are jsonb. A field of one is
     // read as a JSON access, as from a JSON column.
     private final Map<String, Boolean> jsonElementVars = new HashMap<>();
+    // The element variables of the higher-order exists() functions being written away from the
+    // top (Dialect.writesComprehensionsAsHigherOrderFunctions). An element compared with any
+    // expression there is null-safe (see nullSafeOperands).
+    private final Set<String> belowTopExistsVars = new java.util.HashSet<>();
     private int paramCount;
     // The ids of the operands of AND being written: a disjunction that a negation pushed down to
     // the leaves gives there is parenthesized (Dialect.pushesNegationDown).
@@ -999,6 +1003,7 @@ class Converter {
         CelExpr lhs = call.args().get(0);
         CelExpr rhs = call.args().get(1);
         boolean isEquals = EQUALS.equals(fun);
+        checkDurationComparison(lhs, rhs);
         markTimestampComparisonOperands(lhs, rhs);
 
         // Handle NULL comparisons: IS NULL / IS NOT NULL
@@ -1164,12 +1169,26 @@ class Converter {
     /**
      * Whether a comparison of {@code lhs} and {@code rhs} is written null-safe (SPEC.md, "NULL
      * columns"): one is a column or an element ({@link #isNullableColumn}) and the other a literal
-     * other than {@code null} or a boolean, or another such value.
+     * other than {@code null} or a boolean, or another such value. Inside a higher-order
+     * {@code exists()} away from the top, the element of that {@code exists()} compared with any
+     * expression but a {@code null} or boolean literal is null-safe as well (SPEC.md,
+     * "Comprehensions on Spark"): {@code l = concat(...)} is NULL on a NULL element, where CEL
+     * gives false.
      */
     private boolean nullSafeOperands(CelExpr lhs, CelExpr rhs) {
         boolean lhsColumn = isNullableColumn(lhs);
         boolean rhsColumn = isNullableColumn(rhs);
-        return (lhsColumn && (rhsColumn || isValueLiteral(rhs))) || (rhsColumn && isValueLiteral(lhs));
+        if ((lhsColumn && (rhsColumn || isValueLiteral(rhs))) || (rhsColumn && isValueLiteral(lhs))) {
+            return true;
+        }
+        return (lhsColumn && isBelowTopExistsElement(lhs) && !isNullLiteral(rhs) && !isBoolLiteral(rhs))
+                || (rhsColumn && isBelowTopExistsElement(rhs) && !isNullLiteral(lhs) && !isBoolLiteral(lhs));
+    }
+
+    /** Whether {@code expr} is the element of a higher-order {@code exists()} written away from the top. */
+    private boolean isBelowTopExistsElement(CelExpr expr) {
+        return !belowTopExistsVars.isEmpty() && expr.getKind() == Kind.IDENT
+                && belowTopExistsVars.contains(expr.ident().name());
     }
 
     /** Whether {@code expr} is a literal other than {@code null} or a boolean. */
@@ -1259,6 +1278,7 @@ class Converter {
         CelExpr lhs = call.args().get(0);
         CelExpr rhs = call.args().get(1);
         String sqlOp = REVERSE_BINARY_OP_MAP.get(fun);
+        checkDurationComparison(lhs, rhs);
         markTimestampComparisonOperands(lhs, rhs);
 
         // Handle JSON field comparison with numeric cast
@@ -1270,6 +1290,20 @@ class Converter {
         visitComparisonOperand(expr, lhs, true);
         str.append(' ').append(sqlOp).append(' ');
         visitComparisonOperand(expr, rhs, false);
+    }
+
+    /**
+     * Fails where the dialect has no duration value ({@link Dialect#supportsDurationValues}) and
+     * {@code lhs} or {@code rhs} is a duration: a duration outside timestamp arithmetic, such as
+     * either side of {@code duration("10s") > duration("9s")} or {@code updated_at - created_at}
+     * (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic").
+     */
+    private void checkDurationComparison(CelExpr lhs, CelExpr rhs) throws ConversionException {
+        if (!dialect.supportsDurationValues()
+                && (isDurationType(getType(lhs)) || isDurationType(getType(rhs)))) {
+            throw unsupportedFeature("a duration outside timestamp arithmetic is not supported by the "
+                    + dialect.name() + " dialect, which has no interval value that compares by length");
+        }
     }
 
     /**
@@ -1337,8 +1371,9 @@ class Converter {
         CelType lhsType = getType(lhs);
         CelType rhsType = getType(rhs);
 
-        // String concatenation
-        if (isStringType(lhsType) && isStringType(rhsType)) {
+        // String concatenation. A dyn operand, such as the element of a list read from JSON,
+        // plus a string checks as a string: the call's own type says so.
+        if ((isStringType(lhsType) && isStringType(rhsType)) || isStringType(getType(expr))) {
             dialect.writeStringConcat(str,
                     () -> visitConcatOperand(expr, lhs, true),
                     () -> visitConcatOperand(expr, rhs, false));
@@ -1354,6 +1389,12 @@ class Converter {
         // SQL date or time + interval
         if (SqlTypes.dateTimeTypeName(lhsType) != null && SqlTypes.isInterval(rhsType)) {
             callDateIntervalOperation(expr, lhs, rhs, "+");
+            return;
+        }
+
+        // CEL timestamp + interval (SPEC.md, "The sql-datetime environment")
+        if (isTimestampType(lhsType) && SqlTypes.isInterval(rhsType)) {
+            callTimestampIntervalOperation(expr, lhs, rhs, "+");
             return;
         }
 
@@ -1396,6 +1437,19 @@ class Converter {
         if (SqlTypes.dateTimeTypeName(lhsType) != null && SqlTypes.isInterval(rhsType)) {
             callDateIntervalOperation(expr, lhs, rhs, "-");
             return;
+        }
+
+        // CEL timestamp - interval (SPEC.md, "The sql-datetime environment")
+        if (isTimestampType(lhsType) && SqlTypes.isInterval(rhsType)) {
+            callTimestampIntervalOperation(expr, lhs, rhs, "-");
+            return;
+        }
+
+        // Timestamp - timestamp is a duration, an interval where the dialect has one
+        // (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic").
+        if (isTimestampType(lhsType) && isTimestampType(rhsType) && !dialect.supportsDurationValues()) {
+            throw unsupportedFeature("the difference of two timestamps is not supported by the "
+                    + dialect.name() + " dialect, which has no interval value");
         }
 
         // Regular arithmetic subtraction
@@ -2316,6 +2370,18 @@ class Converter {
             dialect.writeSplitLength(str, () -> visit(target));
             return;
         }
+        CelExpr sourceList = isListType(targetType) ? comprehensionSourceList(target) : null;
+        if (sourceList != null && isNullableList(sourceList)) {
+            // map() or filter() of a NULL list is a subquery over no rows, an empty list whose
+            // length is 0, where CEL fails: the length is NULL for a NULL list (SPEC.md, "NULL
+            // list columns"). A chain, L.filter(...).map(...), is guarded by its source list.
+            str.append("CASE WHEN ");
+            writeNullableListGuard(sourceList);
+            str.append(" THEN ");
+            dialect.writeArrayLength(str, getArrayDimension(target), () -> visit(target));
+            str.append(" END");
+            return;
+        }
         if (isListType(targetType)) {
             int dimension = getArrayDimension(target);
             if (dimension == 1 && isNativeListColumn(target)) {
@@ -3005,7 +3071,18 @@ class Converter {
             }
             return;
         }
+        if (isIntegerType(getType(arg))) {
+            // timestamp(n) of an int is n seconds after the Unix epoch (SPEC.md, "Timestamps from
+            // numbers"), written as the argument of a function.
+            dialect.writeTimestampFromUnixSeconds(str, () -> visitWhole(arg));
+            return;
+        }
         dialect.writeTimestampCast(str, () -> visit(arg));
+    }
+
+    /** Whether {@code type} is an int or a uint. */
+    private static boolean isIntegerType(CelType type) {
+        return type != null && (type.kind() == CelKind.INT || type.kind() == CelKind.UINT);
     }
 
     /**
@@ -3061,6 +3138,14 @@ class Converter {
                 () -> visitMaybeNested(expr, interval));
     }
 
+    /** Converts a CEL timestamp plus or minus {@code interval(n, part)} ({@link Dialect#writeTimestampIntervalArithmetic}). */
+    private void callTimestampIntervalOperation(CelExpr expr, CelExpr timestamp, CelExpr interval, String op)
+            throws ConversionException {
+        dialect.writeTimestampIntervalArithmetic(str, op,
+                () -> visitMaybeNested(expr, timestamp),
+                () -> visitMaybeNested(expr, interval));
+    }
+
     private static boolean isDatePartType(CelType type) {
         return type != null && type.kind() == CelKind.OPAQUE && SqlTypes.DATE_PART.name().equals(type.name());
     }
@@ -3092,7 +3177,8 @@ class Converter {
      * {@link Dialect#writeTimestampComparisonOperand}. {@link #visit} has entered {@code expr}.
      *
      * <p>The operand is normalized from the top down: a timestamp moved by a duration,
-     * {@code x + d}, {@code x - d} or {@code d + x}, gives a move and goes on with {@code x}, and
+     * {@code x + d}, {@code x - d} or {@code d + x}, or by an interval, {@code x + i} or
+     * {@code x - i}, gives a move and goes on with {@code x}, and
      * {@code timestamp(ts)} of a timestamp, an identity cast, goes on with {@code ts}, in any
      * order ({@code timestamp(created_at + d) - e}). Each step enters a child of the node before
      * it, so it counts one level toward the depth limit and runs the checks of {@link #visit}
@@ -3144,7 +3230,7 @@ class Converter {
         }
         CelExpr lhs = expr.call().args().get(0);
         CelExpr rhs = expr.call().args().get(1);
-        if (isTimestampType(getType(lhs)) && isDurationType(getType(rhs))) {
+        if (isTimestampType(getType(lhs)) && (isDurationType(getType(rhs)) || SqlTypes.isInterval(getType(rhs)))) {
             return lhs;
         }
         if (ADD.equals(fun) && isDurationType(getType(lhs)) && isTimestampType(getType(rhs))) {
@@ -3170,7 +3256,7 @@ class Converter {
             } finally {
                 depth = saved;
             }
-        });
+        }, SqlTypes.isInterval(getType(duration)));
     }
 
     /** The argument {@code ts} of {@code expr}, where it is {@code timestamp(ts)} of a timestamp; null otherwise. */
@@ -3204,6 +3290,9 @@ class Converter {
             CelExpr arg = expr.call().args().get(0);
             if (isStringLiteral(arg)) {
                 return new Dialect.TimestampOperand(() -> visit(arg), arg.constant().stringValue(), moves);
+            }
+            if (isIntegerType(getType(arg))) {
+                return new Dialect.TimestampOperand(() -> visitWhole(arg), null, moves, true);
             }
             if (!isTimestampType(getType(arg))) {
                 return new Dialect.TimestampOperand(() -> visit(arg), null, moves);
@@ -4061,11 +4150,11 @@ class Converter {
      *       {@code exists()} is. Away from it {@code exists()} is NULL where {@code p} is NULL on an
      *       element and true on none, as CEL fails there, so {@code x == v} is null-safe.</li>
      *   <li>{@code forall(L, x -> p)}: {@code p} is never at the top.</li>
-     *   <li>{@code size(filter(L, x -> p)) = 1} for {@code exists_one()}. {@code size()} of a NULL
-     *       array is -1 (NULL in ANSI mode), so away from the top a list that may be NULL is guarded
-     *       as on the other dialects. Over a list of objects whose predicate reads a field of the
-     *       element ({@link #jsonElementsOf}) it is, wherever it is,
-     *       {@code CASE WHEN forall(L, x -> (p) IS NOT NULL) THEN size(filter(L, x -> p)) = 1 END},
+     *   <li>{@code array_size(filter(L, x -> p)) = 1} for {@code exists_one()}, with no list guard:
+     *       {@code array_size()} of a NULL array is NULL ({@code size()} would be -1 without ANSI
+     *       mode). Over a list of objects whose predicate reads a field of the element
+     *       ({@link #jsonElementsOf}) it is, wherever it is,
+     *       {@code CASE WHEN forall(L, x -> (p) IS NOT NULL) THEN array_size(filter(L, x -> p)) = 1 END},
      *       NULL unless {@code p} is not NULL on every element; the {@code forall()} is NULL for a
      *       NULL list, so it takes no guard.</li>
      *   <li>{@code transform(L, x -> e)} and {@code filter(L, x -> p)}.</li>
@@ -4073,7 +4162,8 @@ class Converter {
      *
      * <p>{@code exists()}, {@code forall()}, {@code filter()} and {@code transform()} of a NULL
      * array are NULL, so neither a list read from a JSON key nor a list column is guarded for
-     * them. Only a guarded or {@code CASE} form is parenthesized as the operand of {@code NOT}.</p>
+     * them. Only a {@code CASE} form and {@code array_size(...) = 1} are parenthesized as the operand
+     * of {@code NOT}.</p>
      */
     private void writeHigherOrderComprehension(CelComprehension comp, ComprehensionKind kind, long id)
             throws ConversionException {
@@ -4084,8 +4174,20 @@ class Converter {
             case EXISTS -> {
                 CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
                 boolean top = topExprs.contains(id);
-                dialect.writeHigherOrderFunction(str, "exists", writeList, iterVar,
-                        () -> visitConditionWithElement(iterVar, predicate, top));
+                if (top) {
+                    dialect.writeHigherOrderFunction(str, "exists", writeList, iterVar,
+                            () -> visitConditionWithElement(iterVar, predicate, true));
+                    return;
+                }
+                boolean added = belowTopExistsVars.add(iterVar);
+                try {
+                    dialect.writeHigherOrderFunction(str, "exists", writeList, iterVar,
+                            () -> visitConditionWithElement(iterVar, predicate, false));
+                } finally {
+                    if (added) {
+                        belowTopExistsVars.remove(iterVar);
+                    }
+                }
             }
             case ALL -> {
                 CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
@@ -4105,7 +4207,7 @@ class Converter {
                         visitSelectedPredicate(iterVar, predicate);
                         str.append(") IS NOT NULL");
                     });
-                    str.append(" THEN size(");
+                    str.append(" THEN array_size(");
                     dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
                             () -> visitSelectedPredicate(iterVar, predicate));
                     str.append(") = 1 END");
@@ -4114,23 +4216,14 @@ class Converter {
                     }
                     return;
                 }
-                boolean guard = !topExprs.contains(id) && isNullableList(range);
-                boolean parens = guard && notOperands.contains(id);
+                boolean parens = notOperands.contains(id);
                 if (parens) {
                     str.append('(');
                 }
-                if (guard) {
-                    str.append("CASE WHEN ");
-                    writeNullableListGuard(range);
-                    str.append(" THEN ");
-                }
-                str.append("size(");
+                str.append("array_size(");
                 dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
                         () -> visitConditionWithElement(iterVar, predicate, true));
                 str.append(") = 1");
-                if (guard) {
-                    str.append(" END");
-                }
                 if (parens) {
                     str.append(')');
                 }
@@ -4217,6 +4310,22 @@ class Converter {
         if (parens) {
             str.append(')');
         }
+    }
+
+    /**
+     * The list a comprehension, or a chain of them such as {@code L.filter(x, p).map(y, e)},
+     * iterates over at its source ({@code L}), following each comprehension's range back while it
+     * is itself a comprehension; null when {@code expr} is not a comprehension.
+     */
+    private static CelExpr comprehensionSourceList(CelExpr expr) {
+        if (expr.getKind() != Kind.COMPREHENSION) {
+            return null;
+        }
+        CelExpr range = expr.comprehension().iterRange();
+        while (range.getKind() == Kind.COMPREHENSION) {
+            range = range.comprehension().iterRange();
+        }
+        return range;
     }
 
     /**

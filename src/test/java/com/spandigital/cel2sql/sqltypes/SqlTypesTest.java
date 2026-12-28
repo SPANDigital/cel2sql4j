@@ -38,6 +38,7 @@ class SqlTypesTest {
         .addVar("fixed_time", SqlTypes.TIME)
         .addVar("scheduled_at", SqlTypes.DATETIME)
         .addVar("age", SimpleType.INT)
+        .addVar("created_at", SimpleType.TIMESTAMP)
         .build();
 
     private static final Dialect PG = new PostgresDialect();
@@ -99,6 +100,20 @@ class SqlTypesTest {
             Arguments.of(minus, SPARK, "scheduled_at - INTERVAL 2 HOUR < CAST('2024-01-01 00:00:00' AS TIMESTAMP_NTZ)"),
             Arguments.of(minus, OPENSEARCH,
                 "DATE_SUB(scheduled_at, INTERVAL 2 HOUR) < CAST('2024-01-01 00:00:00' AS TIMESTAMP)"),
+            // A CEL timestamp and an interval (suite SPEC.md, "The sql-datetime environment").
+            Arguments.of("created_at + interval(1, HOUR) > created_at", PG, "created_at + INTERVAL '1 HOUR' > created_at"),
+            Arguments.of("created_at + interval(1, HOUR) > created_at", MYSQL, "created_at + INTERVAL 1 HOUR > created_at"),
+            Arguments.of("created_at + interval(1, HOUR) > created_at", SQLITE,
+                "julianday(created_at, '+'||1||' hours') > julianday(created_at)"),
+            Arguments.of("created_at - interval(age, HOUR) > created_at", SQLITE,
+                "julianday(created_at, -(age)||' hours') > julianday(created_at)"),
+            Arguments.of("(created_at - interval(1, HOUR)).getHours() == 1", SQLITE,
+                "CAST(strftime('%H', strftime('%Y-%m-%d %H:%M:%f', created_at, '-'||1||' hours')) AS INTEGER) = 1"),
+            Arguments.of("created_at + interval(1, HOUR) > created_at", DUCKDB, "created_at + INTERVAL 1 HOUR > created_at"),
+            Arguments.of("created_at - interval(1, HOUR) > created_at", BQ, "created_at - INTERVAL 1 HOUR > created_at"),
+            Arguments.of("created_at + interval(1, HOUR) > created_at", SPARK, "created_at + INTERVAL 1 HOUR > created_at"),
+            Arguments.of("created_at - interval(1, HOUR) > created_at", OPENSEARCH,
+                "DATE_SUB(created_at, INTERVAL 1 HOUR) > created_at"),
             // A count that is not a literal.
             Arguments.of("birthday + interval(age, DAY) > birthday", PG, "birthday + (age) * INTERVAL '1 DAY' > birthday"),
             Arguments.of("birthday + interval(age, DAY) > birthday", DUCKDB, "birthday + INTERVAL (age) DAY > birthday"),

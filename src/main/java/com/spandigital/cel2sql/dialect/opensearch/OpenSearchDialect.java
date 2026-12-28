@@ -54,6 +54,12 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         return DialectName.OPENSEARCH;
     }
 
+    /** No interval value compares by length here (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). */
+    @Override
+    public boolean supportsDurationValues() {
+        return false;
+    }
+
     private static ConversionException unsupported(String feature) {
         return ConversionException.of(UNSUPPORTED, "unsupported dialect feature: " + feature + " (OpenSearch SQL)");
     }
@@ -346,6 +352,14 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         w.append(" AS TIMESTAMP)");
     }
 
+    /** {@code FROM_UNIXTIME(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("FROM_UNIXTIME(");
+        writeExpr.write();
+        w.append(')');
+    }
+
     // --- Arrays ---
 
     /** Opens a parenthesised value list, the only list form OpenSearch SQL has (the right-hand side of IN). */
@@ -531,6 +545,13 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         w.append(", ");
         writeDur.write();
         w.append(')');
+    }
+
+    /** A CEL timestamp moved by an interval: {@code DATE_ADD(x, i)} and {@code DATE_SUB(x, i)}, as for a duration (cel2sql-conformance SPEC.md, "Intervals"). */
+    @Override
+    public void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                 SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeInterval);
     }
 
     // --- String Functions ---

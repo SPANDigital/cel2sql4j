@@ -175,16 +175,22 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             throw ConversionException.of("Unsupported feature",
                     "Spark dialect does not support multi-dimensional array length (dimension=" + dimension + ")");
         }
-        // Spark size() returns -1 for null; COALESCE collapses to 0 to match cel2sql semantics.
-        w.append("COALESCE(size(");
+        // array_size(NULL) is NULL whatever the settings (size(NULL) is -1 without ANSI mode);
+        // COALESCE collapses it to 0.
+        w.append("COALESCE(array_size(");
         writeExpr.write();
         w.append("), 0)");
     }
 
-    /** {@code size(x)}, without the {@code COALESCE} of a stored array's length: the split of a NULL string is NULL. */
+    /**
+     * {@code array_size(x)}, without the {@code COALESCE} of a stored array's length: the split of
+     * a NULL string is NULL. Every list length on Spark is {@code array_size()} (Spark 3.3 or
+     * later), NULL for a NULL array whatever the settings, where {@code size()} is -1 without ANSI
+     * mode (cel2sql-conformance SPEC.md, "NULL list columns").
+     */
     @Override
     public void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
-        w.append("size(");
+        w.append("array_size(");
         writeSplit.write();
         w.append(')');
     }
@@ -250,8 +256,8 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        // size(NULL) is NULL with ANSI mode, the default from Spark 4.0: a missing list is not 0.
-        w.append("size(from_json(");
+        // array_size(NULL) is NULL, so a missing list is not 0 (size(NULL) is -1 without ANSI mode).
+        w.append("array_size(from_json(");
         writeExpr.write();
         w.append(", 'ARRAY<STRING>'))");
     }

@@ -39,7 +39,7 @@ class Cel2SqlSparkTest {
 
             // Arrays: array_contains / COALESCE(size).
             Arguments.of("array_membership","\"x\" in tags",             "array_contains(tags, 'x')"),
-            Arguments.of("array_size_method","string_list.size()",       "size(string_list)"),
+            Arguments.of("array_size_method","string_list.size()",       "array_size(string_list)"),
 
             // Timestamps: EXTRACT(... FROM ts), with the dayofweek -1 adjustment.
             Arguments.of("year",            "created_at.getFullYear()",  "EXTRACT(YEAR FROM created_at)"),
@@ -162,7 +162,7 @@ class Cel2SqlSparkTest {
         return Stream.of(
             Arguments.of("exists_one_under_or",
                     "name == \"a\" || string_list.exists_one(x, x == \"b\")",
-                    "name = 'a' OR size(filter(string_list, x -> x = 'b')) = 1"),
+                    "name = 'a' OR array_size(filter(string_list, x -> x = 'b')) = 1"),
             Arguments.of("map_filter_exists",
                     "string_list.map(x, x + \"!\").filter(y, y != \"a!\").exists(z, z == name)",
                     "exists(filter(transform(string_list, x -> concat(x, '!')), y -> NOT (y <=> 'a!')), z -> z = name)"),
@@ -174,7 +174,7 @@ class Cel2SqlSparkTest {
                     "exists(tags, t -> t = name) AND NOT forall(scores, s -> s > 10)"),
             Arguments.of("size_of_map",
                     "size(scores.map(s, s + 1)) == 3",
-                    "size(transform(scores, s -> s + 1)) = 3")
+                    "array_size(transform(scores, s -> s + 1)) = 3")
         );
     }
 

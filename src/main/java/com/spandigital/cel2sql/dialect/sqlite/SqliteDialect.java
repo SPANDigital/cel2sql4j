@@ -31,6 +31,12 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         return DialectName.SQLITE;
     }
 
+    /** No interval value compares by length here (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). */
+    @Override
+    public boolean supportsDurationValues() {
+        return false;
+    }
+
     // --- Literals ---
 
     @Override
@@ -146,6 +152,17 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     }
 
     /**
+     * {@code datetime(n, 'unixepoch')}: {@code timestamp(n)} of an int. {@code datetime(n)} reads
+     * {@code n} as a Julian day number (cel2sql-conformance SPEC.md, "Timestamps from numbers").
+     */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("datetime(");
+        writeExpr.write();
+        w.append(", 'unixepoch')");
+    }
+
+    /**
      * {@code datetime(s)} for a literal of whole seconds, whose text then equals a stored whole
      * second; {@code strftime('%Y-%m-%d %H:%M:%f', s)} for a fraction of one to three digits,
      * which {@code datetime()} would drop. {@code %f} keeps milliseconds only, so a finer fraction
@@ -192,6 +209,10 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         }
         w.append("julianday(");
         operand.write().write();
+        if (operand.unixSeconds()) {
+            // julianday(n) reads n as a Julian day number (SPEC.md, "Timestamps from numbers").
+            w.append(", 'unixepoch'");
+        }
         for (TimestampMove move : operand.moves()) {
             w.append(", ");
             int moveStart = w.length();
@@ -444,6 +465,13 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             negateModifier(w, start);
         }
         w.append(')');
+    }
+
+    /** A CEL timestamp moved by an interval: {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}, as for a duration: {@code datetime()} would drop a fraction of a second (cel2sql-conformance SPEC.md, "Intervals"). */
+    @Override
+    public void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                 SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeInterval);
     }
 
     /**
