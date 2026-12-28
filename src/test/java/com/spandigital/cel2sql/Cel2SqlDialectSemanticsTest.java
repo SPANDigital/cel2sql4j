@@ -698,7 +698,7 @@ class Cel2SqlDialectSemanticsTest {
             c("timestamp(created_at) == created_at", "Spark", SPARK, "created_at = created_at"),
             c("timestamp(created_at).getHours() == 1", "MySQL", MYSQL, "EXTRACT(HOUR FROM created_at) = 1"),
             c("timestamp(created_at + duration(\"1h\")).getHours() == 1", "PostgreSQL", PG,
-                "EXTRACT(HOUR FROM created_at + INTERVAL '1 HOUR') = 1"),
+                "EXTRACT(HOUR FROM (created_at + INTERVAL '1 HOUR')) = 1"),
             // On SQLite, in a comparison, an identity cast around or between moves is stepped
             // through while the moves are collected: it was julianday(datetime(created_at,
             // '+1 seconds')), which dropped the fraction.
@@ -708,9 +708,10 @@ class Cel2SqlDialectSemanticsTest {
                 "SQLite", SQLITE, "julianday(created_at, '-1 hours', '+2 hours', '-1 seconds') > julianday(created_at)"),
             c("timestamp(timestamp(\"2024-01-01T00:20:00.1Z\")) < created_at", "SQLite", SQLITE,
                 "julianday('2024-01-01T00:20:00.1Z') < julianday(created_at)"),
-            // Outside a comparison the identity cast is its argument alone too.
+            // Outside a comparison the identity cast is its argument alone too, an operator in the
+            // parentheses the call gave it.
             c("timestamp(created_at + duration(\"1s\")).getMilliseconds() == 100", "SQLite", SQLITE,
-                "CAST(substr(strftime('%f', strftime('%Y-%m-%d %H:%M:%f', created_at, '+1 seconds')), 4) AS INTEGER)"
+                "CAST(substr(strftime('%f', (strftime('%Y-%m-%d %H:%M:%f', created_at, '+1 seconds'))), 4) AS INTEGER)"
                     + " = 100"));
     }
 
@@ -718,6 +719,26 @@ class Cel2SqlDialectSemanticsTest {
     @MethodSource("timestampOfTimestamp")
     void timestampOfTimestamp(String cel, String dialectName, Dialect dialect, String expected) throws Exception {
         assertThat(convert(cel, dialect)).as("CEL '%s' [%s]", cel, dialectName).isEqualTo(expected);
+    }
+
+    /**
+     * The call grouped its argument, so when timestamp(ts) of a timestamp is written as ts alone,
+     * an operator argument (binary or ternary) keeps that grouping in parentheses, as the Go
+     * library does: without them the right-hand subtraction was created_at - updated_at +
+     * INTERVAL '1 HOUR', which subtracts before it adds.
+     */
+    @Test
+    void identityTimestampCastKeepsItsGrouping() throws Exception {
+        String cel = "created_at - timestamp(updated_at + duration(\"1h\")) > duration(\"0s\")";
+        assertThat(convertDyn(cel, PG))
+            .isEqualTo("created_at - (updated_at + INTERVAL '1 HOUR') > INTERVAL '0 HOUR'");
+        assertThat(convertDyn(cel, MYSQL))
+            .isEqualTo("created_at - (updated_at + INTERVAL 1 HOUR) > INTERVAL 0 HOUR");
+        assertThat(convertDyn("timestamp(created_at > updated_at ? created_at : updated_at) == created_at", PG))
+            .isEqualTo("(CASE created_at > updated_at WHEN TRUE THEN created_at WHEN FALSE THEN updated_at END) = created_at");
+        // A variable or a field is not an operator and is written alone.
+        assertThat(convertDyn("created_at - timestamp(updated_at) > duration(\"0s\")", PG))
+            .isEqualTo("created_at - updated_at > INTERVAL '0 HOUR'");
     }
 
     /**
