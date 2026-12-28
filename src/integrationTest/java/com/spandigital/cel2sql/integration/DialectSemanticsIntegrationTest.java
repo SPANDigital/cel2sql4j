@@ -999,6 +999,33 @@ class DialectSemanticsIntegrationTest {
     }
 
     /**
+     * A right-hand subtraction of timestamp(x - d): the identity cast is written as its argument
+     * alone and keeps the grouping the call gave it, created_at - (updated_at - INTERVAL '2400
+     * HOUR'); without the parentheses it was created_at - updated_at - INTERVAL ..., which
+     * selected row 4 too. created_at is 2024-01-01 10:00, 2024-01-01 00:30, 2023-12-31 23:30 and
+     * 2024-06-01 12:00 on rows 1 to 4, updated_at 2024-05-01 08:00:07 (and a fraction) on each.
+     */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(delimiter = '|', value = {
+        "created_at - timestamp(updated_at - duration(\"2400h\")) < duration(\"0s\") | 1 2 3"})
+    void identityTimestampCastKeepsItsGrouping(String cel, String want) throws Exception {
+        Set<Long> expected = new TreeSet<>();
+        for (String id : want.split(" ")) {
+            expected.add(Long.parseLong(id));
+        }
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (String engine : List.of("duckdb", "postgresql")) {
+            try {
+                soft.assertThat(ids(engine, cel)).as("'%s' on %s", cel, engine).isEqualTo(expected);
+                soft.assertThat(idsParameterized(engine, cel)).as("'%s' on %s, bound", cel, engine).isEqualTo(expected);
+            } catch (AssertionError e) {
+                soft.fail(e.getMessage());
+            }
+        }
+        soft.assertAll();
+    }
+
+    /**
      * Arithmetic by a duration with a fraction of a second, outside a comparison, keeps the
      * fraction (conformance SPEC.md, "Durations"): on SQLite datetime(x, '+0.1 seconds') added
      * it and dropped it, so getMilliseconds() of the sum was 0; it is now

@@ -2985,8 +2985,24 @@ class Converter {
         if (isTimestampType(getType(arg))) {
             // timestamp(ts) of a timestamp is ts, written alone on every dialect: a cast is not the
             // identity everywhere, as MySQL's CAST(x AS DATETIME) rounds the fraction and SQLite's
-            // datetime(x) drops it (SPEC.md, "Timestamp literals").
-            visit(arg);
+            // datetime(x) drops it (SPEC.md, "Timestamp literals"). The call grouped its argument,
+            // so an operator keeps that grouping in parentheses, as the Go library does:
+            // created_at - timestamp(updated_at + d) is created_at - (updated_at + d).
+            boolean grouped = arg.getKind() == Kind.CALL && !INDEX.equals(arg.call().function())
+                    && isBinaryOrTernaryOperator(arg.call().function());
+            if (!grouped) {
+                visit(arg);
+                return;
+            }
+            CelExpr outer = wholeExpr;
+            wholeExpr = arg;
+            try {
+                str.append('(');
+                visit(arg);
+                str.append(')');
+            } finally {
+                wholeExpr = outer;
+            }
             return;
         }
         dialect.writeTimestampCast(str, () -> visit(arg));
