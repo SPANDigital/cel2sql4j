@@ -108,7 +108,7 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("BIGINT");
             case "string" -> w.append("TEXT");
             case "uint" -> w.append("BIGINT");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 

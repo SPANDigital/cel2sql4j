@@ -1017,4 +1017,117 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convert("created_at - duration(\"-90m\") < created_at", SQLITE))
             .isEqualTo("julianday(created_at, '+90 minutes') < julianday(created_at)");
     }
+
+    /** A JSON variable of ints, the timestamp, and the sql-datetime types, for the round-2 review cases. */
+    private static final CelCompiler REVIEW_COMPILER = CelCompilerFactory.standardCelCompilerBuilder()
+        .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
+        .addLibraries(com.spandigital.cel2sql.sqltypes.SqlTypes.library())
+        .addVar("string_int_map", MapType.create(SimpleType.STRING, SimpleType.INT))
+        .addVar("tags", ListType.create(SimpleType.STRING))
+        .addVar("adult", SimpleType.BOOL)
+        .addVar("birthday", com.spandigital.cel2sql.sqltypes.SqlTypes.DATE)
+        .addVar("created_at", SimpleType.TIMESTAMP)
+        .build();
+
+    private static String convertReview(String cel, Dialect dialect) throws Exception {
+        return Cel2Sql.convert(REVIEW_COMPILER.compile(cel).getAst(),
+            ConvertOptions.defaults().withDialect(dialect).withJsonVariables("string_int_map"));
+    }
+
+    /** timestamp(n) of an int read from JSON casts the JSON text to the dialect's integer type first. */
+    @Test
+    void timestampOfAJsonIntCastsItToAnInteger() throws Exception {
+        String cel = "timestamp(string_int_map.one) < created_at";
+        assertThat(convertReview(cel, PG)).isEqualTo("to_timestamp(CAST(string_int_map->>'one' AS BIGINT)) < created_at");
+        assertThat(convertReview(cel, MYSQL)).isEqualTo("FROM_UNIXTIME(CAST(string_int_map->>'$.one' AS SIGNED)) < created_at");
+        assertThat(convertReview(cel, SQLITE))
+            .isEqualTo("julianday(CAST(json_extract(string_int_map, '$.one') AS INTEGER), 'unixepoch') < julianday(created_at)");
+        assertThat(convertReview(cel, DUCKDB)).isEqualTo("to_timestamp(CAST(string_int_map->>'one' AS BIGINT)) < created_at");
+        assertThat(convertReview(cel, BQ))
+            .isEqualTo("TIMESTAMP_SECONDS(CAST(JSON_VALUE(string_int_map, '$.one') AS INT64)) < created_at");
+        assertThat(convertReview(cel, SPARK))
+            .isEqualTo("CAST(CAST(get_json_object(string_int_map, '$.one') AS BIGINT) AS TIMESTAMP) < created_at");
+        assertThat(convertReview(cel, new OpenSearchDialect()))
+            .isEqualTo("FROM_UNIXTIME(CAST(string_int_map.one AS LONG)) < created_at");
+        assertThat(convertReview("timestamp(string_int_map.one).getHours() == 1", SQLITE))
+            .isEqualTo("CAST(strftime('%H', datetime(CAST(json_extract(string_int_map, '$.one') AS INTEGER), 'unixepoch')) AS INTEGER) = 1");
+    }
+
+    /**
+     * MySQL has no interval value: a conditional duration or interval, whose CASE would hold bare
+     * INTERVAL branches (a syntax error on 8.0 and 8.4), is refused, added or subtracted.
+     * OpenSearch evaluates the CASE (3.5.0), and the dialects with an interval value keep it.
+     */
+    @Test
+    void mysqlRefusesAConditionalShift() throws Exception {
+        for (String cel : List.of("created_at + (adult ? interval(1, HOUR) : interval(2, HOUR)) < created_at",
+                "created_at - (adult ? interval(1, HOUR) : interval(2, HOUR)) < created_at",
+                "created_at - (adult ? duration(\"1h\") : duration(\"2h\")) < created_at",
+                "birthday + (adult ? interval(1, DAY) : interval(2, DAY)) < birthday")) {
+            assertThatThrownBy(() -> convertReview(cel, MYSQL)).as(cel)
+                .isInstanceOf(ConversionException.class)
+                .hasMessage("Unsupported dialect feature");
+        }
+        assertThat(convertReview("created_at + interval(1, HOUR) < created_at", MYSQL))
+            .isEqualTo("created_at + INTERVAL 1 HOUR < created_at");
+        assertThat(convertReview("created_at + (adult ? interval(1, HOUR) : interval(2, HOUR)) < created_at",
+                new OpenSearchDialect()))
+            .isEqualTo("DATE_ADD(created_at, (CASE adult = true WHEN TRUE THEN INTERVAL 1 HOUR WHEN FALSE THEN INTERVAL 2 HOUR END))"
+                + " < created_at");
+        assertThat(convertReview("created_at + (adult ? interval(1, HOUR) : interval(2, HOUR)) < created_at", PG))
+            .isEqualTo("created_at + (CASE adult WHEN TRUE THEN INTERVAL '1 HOUR' WHEN FALSE THEN INTERVAL '2 HOUR' END) < created_at");
+    }
+
+    /** A shifted timestamp is grouped as the target of a zoned accessor: AT TIME ZONE binds more tightly than +. */
+    @Test
+    void zonedAccessorGroupsAShiftedTimestamp() throws Exception {
+        assertThat(convertReview("(created_at + interval(1, HOUR)).getHours(\"UTC\") == 1", PG))
+            .isEqualTo("EXTRACT(HOUR FROM (created_at + INTERVAL '1 HOUR') AT TIME ZONE 'UTC') = 1");
+        assertThat(convertReview("(created_at - duration(\"1h\")).getMinutes(\"Asia/Tokyo\") == 1", DUCKDB))
+            .isEqualTo("EXTRACT(MINUTE FROM (created_at - INTERVAL 1 HOUR) AT TIME ZONE 'Asia/Tokyo') = 1");
+        assertThat(convertReview("(created_at + duration(\"1h\")).getHours(\"UTC\") == 1", SPARK))
+            .isEqualTo("EXTRACT(HOUR FROM (created_at + INTERVAL 1 HOUR) AT TIME ZONE 'UTC') = 1");
+        assertThat(convertReview("(created_at + duration(\"1h\")).getHours(\"UTC\") == 1", BQ))
+            .isEqualTo("EXTRACT(HOUR FROM (TIMESTAMP_ADD(created_at, INTERVAL 1 HOUR)) AT TIME ZONE 'UTC') = 1");
+        assertThat(convertReview("created_at.getHours(\"UTC\") == 1", PG))
+            .isEqualTo("EXTRACT(HOUR FROM created_at AT TIME ZONE 'UTC') = 1");
+    }
+
+    /** exists_one() on Spark counts with the dialect's NULL-preserving length (writeSplitLength). */
+    @Test
+    void existsOneUsesTheDialectsListLength() throws Exception {
+        Dialect spark = new SparkDialect();
+        Dialect custom = (Dialect) java.lang.reflect.Proxy.newProxyInstance(Dialect.class.getClassLoader(),
+            new Class<?>[] {Dialect.class}, (proxy, method, args) -> {
+                if (method.getName().equals("writeSplitLength")) {
+                    StringBuilder w = (StringBuilder) args[0];
+                    w.append("my_len(");
+                    ((com.spandigital.cel2sql.dialect.SqlWriter) args[1]).write();
+                    w.append(')');
+                    return null;
+                }
+                try {
+                    return method.invoke(spark, args);
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            });
+        assertThat(convertReview("tags.exists_one(x, x == \"a\")", custom)).isEqualTo("my_len(filter(tags, x -> x = 'a')) = 1");
+        assertThat(convertReview("tags.exists_one(x, x == \"a\")", spark)).isEqualTo("array_size(filter(tags, x -> x = 'a')) = 1");
+    }
+
+    /** SQL text does not depend on the default locale: the Turkish dotless i stays out of the units. */
+    @Test
+    void outputIsLocaleIndependent() throws Exception {
+        java.util.Locale saved = java.util.Locale.getDefault();
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"));
+            assertThat(convertReview("birthday + interval(1, MINUTE) < birthday", SQLITE))
+                .isEqualTo("date(birthday, '+'||1||' minutes') < birthday");
+            assertThat(convertReview("created_at + duration(\"90m\") < created_at", SQLITE))
+                .isEqualTo("julianday(created_at, '+90 minutes') < julianday(created_at)");
+        } finally {
+            java.util.Locale.setDefault(saved);
+        }
+    }
 }

@@ -139,7 +139,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("BIGINT");
             case "string" -> w.append("STRING");
             case "uint" -> w.append("BIGINT");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -613,13 +613,13 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     }
 
     private static String sparkTypeName(String typeName) {
-        return switch (typeName.toLowerCase()) {
+        return switch (typeName.toLowerCase(java.util.Locale.ROOT)) {
             case "text", "string", "varchar", "char" -> "STRING";
             case "int", "integer", "bigint", "int64", "long" -> "BIGINT";
             case "double", "float", "real", "float64" -> "DOUBLE";
             case "boolean", "bool" -> "BOOLEAN";
             case "bytes", "bytea", "blob", "binary" -> "BINARY";
-            default -> typeName.toUpperCase();
+            default -> typeName.toUpperCase(java.util.Locale.ROOT);
         };
     }
 

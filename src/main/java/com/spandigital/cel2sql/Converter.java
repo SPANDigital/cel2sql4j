@@ -3104,10 +3104,28 @@ class Converter {
         if (isIntegerType(getType(arg))) {
             // timestamp(n) of an int is n seconds after the Unix epoch (SPEC.md, "Timestamps from
             // numbers"), written as the argument of a function.
-            dialect.writeTimestampFromUnixSeconds(str, () -> visitWhole(arg));
+            dialect.writeTimestampFromUnixSeconds(str, () -> writeUnixSeconds(arg));
             return;
         }
         dialect.writeTimestampCast(str, () -> visit(arg));
+    }
+
+    /**
+     * Writes {@code n}, the int argument of {@code timestamp(n)}. An int read from JSON, such as a
+     * value of a {@code map<string, int>} JSON variable, is JSON text, which the Unix-seconds
+     * functions would read as a date or reject: it is cast to the dialect's integer type first,
+     * {@code CAST(string_int_map->>'one' AS BIGINT)}.
+     */
+    private void writeUnixSeconds(CelExpr arg) throws ConversionException {
+        if (!shouldUseJSONPath(arg) && !isSingleStepJSONIndex(arg)) {
+            visitWhole(arg);
+            return;
+        }
+        str.append("CAST(");
+        visitWhole(arg);
+        str.append(" AS ");
+        dialect.writeTypeName(str, TYPE_CONVERT_INT);
+        str.append(')');
     }
 
     /** Whether {@code type} is an int or a uint. */
@@ -3322,7 +3340,7 @@ class Converter {
                 return new Dialect.TimestampOperand(() -> visit(arg), arg.constant().stringValue(), moves);
             }
             if (isIntegerType(getType(arg))) {
-                return new Dialect.TimestampOperand(() -> visitWhole(arg), null, moves, true);
+                return new Dialect.TimestampOperand(() -> writeUnixSeconds(arg), null, moves, true);
             }
             if (!isTimestampType(getType(arg))) {
                 return new Dialect.TimestampOperand(() -> visit(arg), null, moves);
@@ -3341,6 +3359,29 @@ class Converter {
     }
 
     /**
+     * Writes the timestamp of an accessor given a time zone. An operator expression, such as a
+     * timestamp moved by a duration or an interval, is in parentheses, as the zone the dialect
+     * writes after it ({@code AT TIME ZONE}) would otherwise apply to its last operand only.
+     */
+    private void visitZonedTarget(CelExpr target) throws ConversionException {
+        boolean grouped = target.getKind() == Kind.CALL && !INDEX.equals(target.call().function())
+                && isBinaryOrTernaryOperator(target.call().function());
+        if (!grouped) {
+            visit(target);
+            return;
+        }
+        CelExpr outer = wholeExpr;
+        wholeExpr = target;
+        try {
+            str.append('(');
+            visit(target);
+            str.append(')');
+        } finally {
+            wholeExpr = outer;
+        }
+    }
+
+    /**
      * Converts getFullYear(), getMonth(), etc. to EXTRACT(PART FROM expr).
      */
     private void callExtractFromTimestamp(CelExpr expr) throws ConversionException {
@@ -3355,7 +3396,9 @@ class Converter {
         // Check for timezone argument
         if (!call.args().isEmpty()) {
             CelExpr tz = call.args().get(0);
-            dialect.writeExtract(str, part, () -> visit(target), () -> visit(tz));
+            // AT TIME ZONE binds more tightly than any binary operator: an infix shift is
+            // grouped, (created_at + INTERVAL '1 HOUR') AT TIME ZONE 'UTC'.
+            dialect.writeExtract(str, part, () -> visitZonedTarget(target), () -> visit(tz));
         } else {
             dialect.writeExtract(str, part, () -> visit(target), null);
         }
@@ -4180,9 +4223,9 @@ class Converter {
      *       {@code exists()} is. Away from it {@code exists()} is NULL where {@code p} is NULL on an
      *       element and true on none, as CEL fails there, so {@code x == v} is null-safe.</li>
      *   <li>{@code forall(L, x -> p)}: {@code p} is never at the top.</li>
-     *   <li>{@code array_size(filter(L, x -> p)) = 1} for {@code exists_one()}, with no list guard:
-     *       {@code array_size()} of a NULL array is NULL ({@code size()} would be -1 without ANSI
-     *       mode). Over a list of objects whose predicate reads a field of the element
+     *   <li>{@code array_size(filter(L, x -> p)) = 1} for {@code exists_one()}, the length written by
+     *       {@link Dialect#writeSplitLength}, with no list guard: {@code array_size()} of a NULL array
+     *       is NULL ({@code size()} would be -1 without ANSI mode). Over a list of objects whose predicate reads a field of the element
      *       ({@link #jsonElementsOf}) it is, wherever it is,
      *       {@code CASE WHEN forall(L, x -> (p) IS NOT NULL) THEN array_size(filter(L, x -> p)) = 1 END},
      *       NULL unless {@code p} is not NULL on every element; the {@code forall()} is NULL for a
@@ -4225,10 +4268,10 @@ class Converter {
                         visitSelectedPredicate(iterVar, predicate);
                         str.append(") IS NOT NULL");
                     }));
-                    str.append(" THEN array_size(");
-                    dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
-                            lambdaBody(iterVar, false, () -> visitSelectedPredicate(iterVar, predicate)));
-                    str.append(") = 1 END");
+                    str.append(" THEN ");
+                    dialect.writeSplitLength(str, () -> dialect.writeHigherOrderFunction(str, "filter", writeList,
+                            iterVar, lambdaBody(iterVar, false, () -> visitSelectedPredicate(iterVar, predicate))));
+                    str.append(" = 1 END");
                     if (parens) {
                         str.append(')');
                     }
@@ -4241,10 +4284,11 @@ class Converter {
                 if (parens) {
                     str.append('(');
                 }
-                str.append("array_size(");
-                dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
-                        lambdaBody(iterVar, false, () -> visitConditionWithElement(iterVar, predicate, true)));
-                str.append(") = 1");
+                // The count is the dialect's NULL-preserving list length (writeSplitLength), as for
+                // size() of a filter(): array_size() on Spark.
+                dialect.writeSplitLength(str, () -> dialect.writeHigherOrderFunction(str, "filter", writeList,
+                        iterVar, lambdaBody(iterVar, false, () -> visitConditionWithElement(iterVar, predicate, true))));
+                str.append(" = 1");
                 if (parens) {
                     str.append(')');
                 }

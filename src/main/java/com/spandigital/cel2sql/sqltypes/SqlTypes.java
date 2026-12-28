@@ -119,7 +119,7 @@ public final class SqlTypes {
         List<CelOverloadDecl> add = new ArrayList<>();
         List<CelOverloadDecl> sub = new ArrayList<>();
         for (OpaqueType t : dateTimes) {
-            String n = t.name().toLowerCase();
+            String n = t.name().toLowerCase(java.util.Locale.ROOT);
             add.add(global("sql_add_" + n + "_interval", t, t, INTERVAL));
             sub.add(global("sql_subtract_" + n + "_interval", t, t, INTERVAL));
         }
@@ -133,7 +133,7 @@ public final class SqlTypes {
                 {"_>=_", "greater_equals"}}) {
             List<CelOverloadDecl> overloads = new ArrayList<>();
             for (OpaqueType t : dateTimes) {
-                String n = t.name().toLowerCase();
+                String n = t.name().toLowerCase(java.util.Locale.ROOT);
                 overloads.add(global("sql_" + op[1] + "_" + n, SimpleType.BOOL, t, t));
             }
             f.add(CelFunctionDecl.newFunctionDeclaration(op[0], overloads));

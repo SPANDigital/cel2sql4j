@@ -126,7 +126,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("INTEGER");
             case "string" -> w.append("TEXT");
             case "uint" -> w.append("INTEGER");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -369,7 +369,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             default -> 0;
         };
         if (digits == 0) {
-            w.append(String.format("'%+d %ss'", value, unit.toLowerCase()));
+            w.append(String.format(java.util.Locale.ROOT, "'%+d %ss'", value, unit.toLowerCase(java.util.Locale.ROOT)));
             return;
         }
         java.math.BigDecimal seconds = java.math.BigDecimal.valueOf(value, digits).stripTrailingZeros();
@@ -396,7 +396,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         } else {
             w.append('(').append(quantity).append(')');
         }
-        w.append("||' ").append(unit.toLowerCase()).append("s'");
+        w.append("||' ").append(unit.toLowerCase(java.util.Locale.ROOT)).append("s'");
     }
 
     private static final java.util.regex.Pattern UNSIGNED_INTEGER = java.util.regex.Pattern.compile("[0-9]+");

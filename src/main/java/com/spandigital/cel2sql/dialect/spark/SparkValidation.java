@@ -55,7 +55,7 @@ final class SparkValidation {
         if (name.length() > MAX_IDENTIFIER_LENGTH) {
             throw new ConversionException(
                     "Invalid field name",
-                    String.format("field name length %d exceeds Spark limit of %d",
+                    String.format(java.util.Locale.ROOT, "field name length %d exceeds Spark limit of %d",
                             name.length(), MAX_IDENTIFIER_LENGTH));
         }
         if (!FIELD_NAME_PATTERN.matcher(name).matches()) {
@@ -64,7 +64,7 @@ final class SparkValidation {
                     String.format("field name '%s' must start with a letter or underscore "
                             + "and contain only alphanumeric characters and underscores", name));
         }
-        if (RESERVED_SQL_KEYWORDS.contains(name.toLowerCase())) {
+        if (RESERVED_SQL_KEYWORDS.contains(name.toLowerCase(java.util.Locale.ROOT))) {
             throw new ConversionException(
                     "Invalid field name",
                     String.format("field name '%s' is a reserved SQL keyword and cannot be used "

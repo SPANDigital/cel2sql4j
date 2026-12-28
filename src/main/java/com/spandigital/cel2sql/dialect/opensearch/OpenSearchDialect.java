@@ -333,7 +333,7 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
             case "double" -> w.append("DOUBLE");
             case "int", "uint" -> w.append("LONG");
             case "string" -> w.append("STRING");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 

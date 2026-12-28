@@ -662,7 +662,14 @@ public interface Dialect {
      * SPEC.md, "Splitting a string"). The default is {@link #writeArrayLength}; a dialect whose
      * array length takes a {@code COALESCE} overrides this: PostgreSQL {@code CARDINALITY(x)}
      * (0 for an empty array, where {@code ARRAY_LENGTH(x, 1)} is NULL), DuckDB
-     * {@code array_length(x)}, Spark {@code size(x)}.
+     * {@code array_length(x)}, Spark {@code array_size(x)}.
+     *
+     * <p>It is the dialect's NULL-preserving list length, and the converter uses it wherever a
+     * list that may be NULL must keep its NULL: by default for a list column
+     * ({@link #writeListColumnLength}), and where comprehensions are higher-order functions
+     * ({@link #writesComprehensionsAsHigherOrderFunctions}) for {@code size()} of a
+     * {@code map()} or {@code filter()} and for the count of {@code exists_one()},
+     * {@code <length>(filter(L, x -> p)) = 1}.</p>
      */
     default void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
         writeArrayLength(w, 1, writeSplit);
