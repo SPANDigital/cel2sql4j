@@ -786,4 +786,42 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
     }
+
+    /** {@code doc->>'$.labels[0]'}: one path, the index in it. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        writeBase.write();
+        w.append("->>'$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]'");
+    }
+
+    /** {@code CAST(x->>'$.k' AS UNSIGNED)}. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS UNSIGNED)");
+    }
+
+    /** False: {@code JSON_OVERLAPS} of a NULL list is NULL. */
+    @Override
+    public boolean jsonColumnMembershipNeedsGuard() {
+        return false;
+    }
+
+    /** True: {@code JSON_ARRAYAGG} of no rows is NULL for an empty list as for a NULL one. */
+    @Override
+    public boolean guardsConcatenationAggregates() {
+        return true;
+    }
+
+    /** True: {@code JSON_MERGE_PRESERVE(a, b)}. */
+    @Override
+    public boolean listConcatIsFunction() {
+        return true;
+    }
 }

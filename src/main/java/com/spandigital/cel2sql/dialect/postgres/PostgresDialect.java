@@ -623,4 +623,16 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         String sanitized = column.replace(".", "_").replace(" ", "_").replace("-", "_");
         return sanitized.length() > 50 ? sanitized.substring(0, 50) : sanitized;
     }
+
+    /** Null: {@code DIV(a, b)} of two {@code NUMERIC}s truncates toward zero (16 and 17). */
+    @Override
+    public String jsonUintDivisionOperator() {
+        return null;
+    }
+
+    /** True: {@code ||} takes a NULL array as an empty one. */
+    @Override
+    public boolean concatenationTakesNullAsEmpty() {
+        return true;
+    }
 }

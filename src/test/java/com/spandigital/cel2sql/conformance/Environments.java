@@ -72,6 +72,7 @@ public final class Environments {
     private static final Map<String, CelType> SCALARS = Map.of(
         "string", SimpleType.STRING,
         "int", SimpleType.INT,
+        "uint", SimpleType.UINT,
         "double", SimpleType.DOUBLE,
         "bool", SimpleType.BOOL,
         "bytes", SimpleType.BYTES,

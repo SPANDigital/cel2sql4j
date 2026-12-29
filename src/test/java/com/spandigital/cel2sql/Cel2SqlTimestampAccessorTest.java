@@ -47,7 +47,7 @@ class Cel2SqlTimestampAccessorTest {
         ZONED.put("MySQL", "CONVERT_TZ(created_at, '+00:00', %s)");
         ZONED.put("DuckDB", "created_at AT TIME ZONE %s");
         ZONED.put("BigQuery", "created_at AT TIME ZONE %s");
-        ZONED.put("Spark", "created_at AT TIME ZONE %s");
+        ZONED.put("Spark", "from_utc_timestamp(created_at, %s)");
     }
 
     /**
@@ -192,10 +192,16 @@ class Cel2SqlTimestampAccessorTest {
             Arguments.of("-created_at.getDayOfWeek() == -2", DIALECTS.get("Spark"),
                 "-(dayofweek(created_at) - 1) = -2"),
             Arguments.of("created_at.getSeconds() * 2 == 4", DIALECTS.get("Spark"), "second(created_at) * 2 = 4"),
-            // The rule follows the SQL written, so it holds for an accessor of a duration too
-            // (only the parentheses are checked here, not what the accessor of a duration means).
+            // An accessor of a duration is its total (suite SPEC.md, "Duration accessors"): one
+            // term on PostgreSQL and BigQuery, and in parentheses on Spark, whose form ends in div n.
             Arguments.of("10 * duration(\"1500ms\").getMilliseconds() == 5000", pg,
-                "10 * (FLOOR(EXTRACT(MILLISECONDS FROM INTERVAL '1500 MILLISECOND')) % 1000) = 5000"));
+                "10 * TRUNC(EXTRACT(EPOCH FROM INTERVAL '1500 MILLISECOND') * 1000) = 5000"),
+            Arguments.of("10 * duration(\"1500ms\").getMilliseconds() == 5000", DIALECTS.get("BigQuery"),
+                "10 * DIV(UNIX_MICROS(TIMESTAMP_MICROS(0) + INTERVAL 1500 MILLISECOND), 1000) = 5000"),
+            Arguments.of("10 * duration(\"1500ms\").getMilliseconds() == 5000", DIALECTS.get("Spark"),
+                "10 * (unix_micros(timestamp_micros(0) + INTERVAL 1500 MILLISECOND) div 1000) = 5000"),
+            Arguments.of("(created_at - created_at).getMinutes() + 1 == 2", DIALECTS.get("Spark"),
+                "(unix_micros(timestamp_micros(0) + (created_at - created_at)) div 60000000) + 1 = 2"));
     }
 
     /**
@@ -260,11 +266,14 @@ class Cel2SqlTimestampAccessorTest {
             String divWrapped = dialect.accessorsAreIntegers() ? wrapped : divSql;
             for (String op : List.of("+", "-", "*", "/", "%")) {
                 if (op.equals("%")) {
-                    // % is MOD(x, y), whose operands are arguments; a divisor that is not an int
-                    // literal is NULLIF(d, 0) (suite SPEC.md, "Integer division").
-                    assertThat(convert(call + " % 7 == 5", dialect)).isEqualTo("MOD(" + divSql + ", 7) = 5");
-                    assertThat(convert("7 % " + call + " == 5", dialect))
-                        .isEqualTo("MOD(7, NULLIF(" + divSql + ", 0)) = 5");
+                    // % is MOD(x, y), whose operands are arguments, or the dialect's operator
+                    // (SQLite); a divisor that is not an int literal is NULLIF(d, 0) (suite
+                    // SPEC.md, "Integer division").
+                    String mod = dialect.moduloOperator();
+                    assertThat(convert(call + " % 7 == 5", dialect)).isEqualTo(mod == null
+                        ? "MOD(" + divSql + ", 7) = 5" : divWrapped + " " + mod + " 7 = 5");
+                    assertThat(convert("7 % " + call + " == 5", dialect)).isEqualTo(mod == null
+                        ? "MOD(7, NULLIF(" + divSql + ", 0)) = 5" : "7 " + mod + " NULLIF(" + divSql + ", 0) = 5");
                     continue;
                 }
                 if (op.equals("/")) {

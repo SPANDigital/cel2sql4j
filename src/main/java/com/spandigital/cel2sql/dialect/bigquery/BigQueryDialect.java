@@ -594,4 +594,52 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
     }
+
+    /**
+     * {@code DIV(UNIX_MICROS(TIMESTAMP_MICROS(0) + d), n)}, {@code n} the microseconds in the
+     * unit: the epoch moved by {@code d}, in microseconds (cel2sql-conformance SPEC.md, "Duration
+     * accessors", written from BigQuery's documentation).
+     */
+    @Override
+    public void writeDurationTotal(StringBuilder w, String part, SqlWriter writeDuration, boolean compound)
+            throws ConversionException {
+        w.append("DIV(UNIX_MICROS(TIMESTAMP_MICROS(0) + ");
+        if (compound) {
+            w.append('(');
+        }
+        writeDuration.write();
+        if (compound) {
+            w.append(')');
+        }
+        w.append("), ").append(Dialect.durationPartMicros(part)).append(')');
+    }
+
+    /** {@code JSON_VALUE(doc, '$.labels[0]')}: one path, the index in it. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        w.append("JSON_VALUE(");
+        writeBase.write();
+        w.append(", '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]')");
+    }
+
+    /** A literal above 2^63 - 1, the largest {@code INT64} literal, is {@code NUMERIC '...'}. */
+    @Override
+    public void writeUintLiteral(StringBuilder w, String digits) {
+        if (new java.math.BigInteger(digits).compareTo(java.math.BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+            w.append("NUMERIC '").append(digits).append('\'');
+        } else {
+            w.append(digits);
+        }
+    }
+
+    /** False: BigQuery has no array of arrays. */
+    @Override
+    public boolean supportsListsOfLists() {
+        return false;
+    }
 }

@@ -86,9 +86,13 @@ class Cel2SqlDivisionAndSizeFollowupsTest {
         assertThat(convert("size([[1, 2], [3, 4]] + [[5, 6]]) == 3", PG)).isEqualTo(
             "COALESCE(ARRAY_LENGTH(ARRAY[ARRAY[1, 2], ARRAY[3, 4]] || ARRAY[ARRAY[5, 6]], 1), "
                 + "CARDINALITY(ARRAY[ARRAY[1, 2], ARRAY[3, 4]] || ARRAY[ARRAY[5, 6]])) = 3");
-        assertThat(convert("size(nested + nested) == 0", PG))
-            .isEqualTo("COALESCE(ARRAY_LENGTH(nested || nested, 1), CARDINALITY(nested || nested)) = 0");
-        assertThat(convert("size(tags + tags) == 0", PG)).isEqualTo("CARDINALITY(tags || tags) = 0");
+        assertThat(convert("size(nested + nested) == 0", PG)).isEqualTo(
+            "COALESCE(ARRAY_LENGTH(CASE WHEN nested IS NOT NULL AND nested IS NOT NULL THEN nested || nested END, 1), "
+                + "CARDINALITY(CASE WHEN nested IS NOT NULL AND nested IS NOT NULL THEN nested || nested END)) = 0");
+        // A list of lists that is a column counts its lists too (SPEC.md, "Lists of lists").
+        assertThat(convert("size(nested) == 0", PG)).isEqualTo("COALESCE(ARRAY_LENGTH(nested, 1), CARDINALITY(nested)) = 0");
+        assertThat(convert("size(tags + tags) == 0", PG))
+            .isEqualTo("CARDINALITY(CASE WHEN tags IS NOT NULL AND tags IS NOT NULL THEN tags || tags END) = 0");
         assertThat(convert("size(nested + nested) == 0", DUCKDB)).isEqualTo("array_length(nested || nested) = 0");
     }
 
@@ -99,28 +103,32 @@ class Cel2SqlDivisionAndSizeFollowupsTest {
      */
     @Test
     void mysqlEmptyAggregateInAConcatenationIsAnEmptyArray() throws Exception {
-        assertThat(convert("size([1].filter(x, x > 1) + []) == 0", MYSQL)).isEqualTo(
+        assertThat(convert("size([1].filter(x, x > 1) + [2]) == 1", MYSQL)).isEqualTo(
             "JSON_LENGTH(JSON_MERGE_PRESERVE(COALESCE((SELECT JSON_ARRAYAGG(x.value) FROM JSON_TABLE(JSON_ARRAY(1), "
-                + "'$[*]' COLUMNS(value TEXT PATH '$')) AS x WHERE x.value > 1), JSON_ARRAY()), JSON_ARRAY())) = 0");
+                + "'$[*]' COLUMNS(value TEXT PATH '$')) AS x WHERE x.value > 1), JSON_ARRAY()), JSON_ARRAY(2))) = 1");
         assertThat(convert("size(tags.filter(t, t == \"a\") + [\"b\"]) == 1", MYSQL)).isEqualTo(
             "JSON_LENGTH(JSON_MERGE_PRESERVE(CASE WHEN tags IS NOT NULL THEN COALESCE((SELECT JSON_ARRAYAGG(t.value) "
                 + "FROM JSON_TABLE(tags, '$[*]' COLUMNS(value TEXT PATH '$')) AS t WHERE t.value = 'a'), JSON_ARRAY()) "
                 + "END, JSON_ARRAY('b'))) = 1");
+        // An empty literal operand is left out, on every dialect (SPEC.md, "NULL lists in a concatenation").
         assertThat(convert("size([1].filter(x, x > 1) + []) == 0", PG)).isEqualTo(
-            "CARDINALITY(ARRAY(SELECT x FROM UNNEST(ARRAY[1]) AS x WHERE x > 1) || ARRAY[]::BIGINT[]) = 0");
+            "COALESCE(ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST(ARRAY[1]) AS x WHERE x > 1), 1), 0) = 0");
+        assertThat(convert("size([] + tags) == 0", MYSQL)).isEqualTo("JSON_LENGTH(tags) = 0");
+        assertThat(convert("size([] + []) == 0", PG)).isEqualTo("0 = 0");
     }
 
     /**
-     * SQLite's MOD() is a REAL, so (7 % 4) / 2 was 1.5: as an operand of integer division, at
-     * any depth of its arithmetic, it is cast to INTEGER. A % on its own keeps the suite's form.
+     * SQLite's MOD() is a REAL, wrong above 2^53, so % is SQLite's % operator everywhere, which
+     * takes two INTEGERs, its operands parenthesized as for / (SPEC.md, "Integer division").
      */
     @Test
-    void sqliteModuloInIntegerDivisionIsCast() throws Exception {
-        assertThat(convert("(7 % 4) / 2 == 1", SQLITE)).isEqualTo("CAST(MOD(7, 4) AS INTEGER) / 2 = 1");
-        assertThat(convert("(age % 4 + 1) / 2 == 1", SQLITE)).isEqualTo("(CAST(MOD(age, 4) AS INTEGER) + 1) / 2 = 1");
-        assertThat(convert("7 / (age % 4) == 1", SQLITE)).isEqualTo("7 / NULLIF(CAST(MOD(age, 4) AS INTEGER), 0) = 1");
-        assertThat(convert("age % 4 == 3", SQLITE)).isEqualTo("MOD(age, 4) = 3");
-        assertThat(convert("age % 4 % 3 == 0", SQLITE)).isEqualTo("MOD(MOD(age, 4), 3) = 0");
+    void sqliteModuloIsTheOperator() throws Exception {
+        assertThat(convert("(7 % 4) / 2 == 1", SQLITE)).isEqualTo("7 % 4 / 2 = 1");
+        assertThat(convert("(age % 4 + 1) / 2 == 1", SQLITE)).isEqualTo("(age % 4 + 1) / 2 = 1");
+        assertThat(convert("7 / (age % 4) == 1", SQLITE)).isEqualTo("7 / NULLIF(age % 4, 0) = 1");
+        assertThat(convert("age % 4 == 3", SQLITE)).isEqualTo("age % 4 = 3");
+        assertThat(convert("age % 4 % 3 == 0", SQLITE)).isEqualTo("age % 4 % 3 = 0");
+        assertThat(convert("age % (4 % 3) == 0", SQLITE)).isEqualTo("age % NULLIF(4 % 3, 0) = 0");
         assertThat(convert("(7 % 4) / 2 == 1", PG)).isEqualTo("MOD(7, 4) / 2 = 1");
     }
 
@@ -166,11 +174,15 @@ class Cel2SqlDivisionAndSizeFollowupsTest {
             "CASE active WHEN TRUE THEN INTERVAL '1 HOUR' WHEN FALSE THEN INTERVAL '2 HOUR' END = ANY(ARRAY[INTERVAL '1 HOUR'])");
     }
 
-    /** Spark: a field of a native row-typed element, like a column, needs no failure test. */
+    /**
+     * Spark: the failure test of a field of a native row-typed element is a test of the row,
+     * r IS NOT NULL, as CEL fails on a field of a null row but a NULL field of a row that is
+     * present is CEL's null (SPEC.md, "Comprehensions on Spark").
+     */
     @Test
-    void sparkFieldOfARowElementHasNoFailureTest() throws Exception {
+    void sparkFieldOfARowElementTestsTheRow() throws Exception {
         assertThat(convert("!recs.exists(r, [\"a\"].exists(x, x == r.name))", SPARK))
-            .isEqualTo("NOT exists(recs, r -> exists(array('a'), x -> x <=> r.name))");
+            .isEqualTo("NOT exists(recs, r -> exists(array('a'), x -> CASE WHEN r IS NOT NULL THEN x <=> r.name END))");
         assertThat(convert("!recs.exists(r, [\"a\"].exists(x, x == r.name + \"!\"))", SPARK))
             .isEqualTo("NOT exists(recs, r -> exists(array('a'), x -> CASE WHEN concat(r.name, '!') IS NOT NULL "
                 + "THEN x <=> concat(r.name, '!') END))");

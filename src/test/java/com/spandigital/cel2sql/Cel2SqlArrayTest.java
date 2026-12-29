@@ -109,7 +109,7 @@ class Cel2SqlArrayTest {
             Arguments.of("string_list[age] == \"a\"", "PostgreSQL", PG, "string_list[age + 1] = 'a'"),
             Arguments.of("[1, 2][0] == 1", "PostgreSQL", PG, "(ARRAY[1, 2])[1] = 1"),
             Arguments.of("(string_list + [\"b\"])[0] == \"a\"", "PostgreSQL", PG,
-                "(string_list || ARRAY['b'])[1] = 'a'"),
+                "(CASE WHEN string_list IS NOT NULL THEN string_list || ARRAY['b'] END)[1] = 'a'"),
             Arguments.of("[1, 2][0] == 1", "DuckDB", DUCKDB, "[1, 2][1] = 1"),
             Arguments.of("(string_list + [\"b\"])[0] == \"a\"", "DuckDB", DUCKDB,
                 "(string_list || ['b'])[1] = 'a'"),
