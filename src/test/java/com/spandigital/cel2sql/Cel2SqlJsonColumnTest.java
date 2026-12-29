@@ -171,13 +171,13 @@ class Cel2SqlJsonColumnTest {
         return Stream.of(
             Arguments.of(json, PG, "EXISTS (SELECT 1 FROM json_array_elements_text(product.labels) AS l WHERE l = 'a')"),
             Arguments.of(filter, PG,
-                "COALESCE(ARRAY_LENGTH(ARRAY(SELECT t FROM jsonb_array_elements_text(product.tags) AS t WHERE t IS DISTINCT FROM 'x'), 1), 0) > 0"),
+                "CASE WHEN product.tags IS NOT NULL THEN COALESCE(ARRAY_LENGTH(ARRAY(SELECT t FROM jsonb_array_elements_text(product.tags) AS t WHERE t IS DISTINCT FROM 'x'), 1), 0) END > 0"),
             Arguments.of(filter, DUCKDB,
-                "COALESCE(array_length(ARRAY(SELECT t FROM UNNEST(CAST(product.tags AS VARCHAR[])) AS _t(t) WHERE t IS DISTINCT FROM 'x')), 0) > 0"),
+                "CASE WHEN product.tags IS NOT NULL THEN COALESCE(array_length(ARRAY(SELECT t FROM UNNEST(CAST(product.tags AS VARCHAR[])) AS _t(t) WHERE t IS DISTINCT FROM 'x')), 0) END > 0"),
             Arguments.of(filter, MYSQL,
-                "COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(t.value) FROM JSON_TABLE(product.tags, '$[*]' COLUMNS(value TEXT PATH '$')) AS t WHERE NOT (t.value <=> 'x'))), 0) > 0"),
+                "CASE WHEN product.tags IS NOT NULL THEN COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(t.value) FROM JSON_TABLE(product.tags, '$[*]' COLUMNS(value TEXT PATH '$')) AS t WHERE NOT (t.value <=> 'x'))), 0) END > 0"),
             Arguments.of(filter, BQ,
-                "ARRAY_LENGTH(ARRAY(SELECT t FROM UNNEST(JSON_VALUE_ARRAY(product.tags)) AS t WHERE t IS DISTINCT FROM 'x')) > 0"),
+                "CASE WHEN product.tags IS NOT NULL THEN ARRAY_LENGTH(ARRAY(SELECT t FROM UNNEST(JSON_VALUE_ARRAY(product.tags)) AS t WHERE t IS DISTINCT FROM 'x')) END > 0"),
             Arguments.of(filter, SPARK,
                 "array_size(filter(from_json(product.tags, 'ARRAY<STRING>'), t -> NOT (t <=> 'x'))) > 0"));
     }
@@ -305,7 +305,8 @@ class Cel2SqlJsonColumnTest {
                 "CASE WHEN (product.metadata->'labels') IS NOT NULL THEN NOT EXISTS (SELECT 1 FROM "
                     + "UNNEST(CAST(product.metadata->'labels' AS VARCHAR[])) AS _t(l) WHERE NOT (l > 'a')) END"),
             Arguments.of("size(product.items.filter(i, i.color == \"red\")) > 0",
-                "COALESCE(array_length(ARRAY(SELECT i FROM " + src + " WHERE i->>'color' = 'red')), 0) > 0"),
+                "CASE WHEN product.items IS NOT NULL THEN COALESCE(array_length(ARRAY(SELECT i FROM " + src
+                    + " WHERE i->>'color' = 'red')), 0) END > 0"),
             Arguments.of("product.items.exists(i, i.color == \"red\" && i.size == \"M\")",
                 "EXISTS (SELECT 1 FROM " + src + " WHERE (i->>'color') = 'red' AND (i->>'size') = 'M')"),
             Arguments.of("product.items.exists(i, \"red\" == i.color)",

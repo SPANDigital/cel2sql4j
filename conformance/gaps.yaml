@@ -17,15 +17,6 @@
 # Spark output is compared as text only, against their documentation.
 #
 # Failures found by the sync to suite v0.21.0, text checks (./gradlew test).
-- id: arrays/size_conditional
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END, 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END), 0) = 0 | sqlite: writes COALESCE(json_array_length(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END), 0) = 0 | duckdb: writes COALESCE(array_length(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END), 0) = 0 | bigquery: writes ARRAY_LENGTH(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END) = 0 | spark: writes array_size(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END) = 0'
-- id: arrays/size_concatenation
-  dialects: [postgresql, mysql, duckdb]
-  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(string_list || tags, 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH(JSON_MERGE_PRESERVE(string_list, tags)), 0) = 0 | duckdb: writes COALESCE(array_length(string_list || tags), 0) = 0'
-- id: arrays/size_empty_list
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
-  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY[]::TEXT[], 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH(JSON_ARRAY()), 0) = 0 | sqlite: writes COALESCE(json_array_length(json_array()), 0) = 0 | duckdb: writes COALESCE(array_length([]::TEXT[]), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY<STRING>[]) = 0 | spark: writes array_size(CAST(array() AS ARRAY<STRING>)) = 0 | opensearch: conversion failed: Unsupported dialect feature (unsupported dialect feature: array length (OpenSearch SQL))'
 - id: comprehensions/exists_negated_element_vs_missing_key
   dialects: [spark]
   reason: 'spark: writes NOT exists(string_list, x -> x <=> get_json_object(page, ''$.title''))'
@@ -38,9 +29,6 @@
 - id: comprehensions/exists_negated_list_elements
   dialects: [spark]
   reason: 'spark: writes NOT exists(array(array(''a'', ''b''), array(''x'')), l -> l = string_list)'
-- id: comprehensions/filter_size_in_conditional_branch
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(CASE age < 30 WHEN TRUE THEN ARRAY(SELECT x FROM UNNEST(string_list) AS x WHERE x IS DISTINCT FROM ''a'') WHEN FALSE THEN tags END, 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH(CASE age < 30 WHEN TRUE THEN (SELECT JSON_ARRAYAGG(x.value) FROM JSON_TABLE(string_list, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS x WHERE NOT (x.value <=> ''a'')) WHEN FALSE THEN tags END), 0) = 0 | sqlite: writes COALESCE(json_array_length(CASE age < 30 WHEN TRUE THEN (SELECT json_group_array(x.value) FROM json_each(string_list) AS x WHERE x.value IS NOT ''a'') WHEN FALSE THEN tags END), 0) = 0 | duckdb: writes COALESCE(array_length(CASE age < 30 WHEN TRUE THEN ARRAY(SELECT x FROM UNNEST(string_list) AS _t(x) WHERE x IS DISTINCT FROM ''a'') WHEN FALSE THEN tags END), 0) = 0 | bigquery: writes ARRAY_LENGTH(CASE age < 30 WHEN TRUE THEN ARRAY(SELECT x FROM UNNEST(string_list) AS x WHERE x IS DISTINCT FROM ''a'') WHEN FALSE THEN tags END) = 0 | spark: writes array_size(CASE age < 30 WHEN TRUE THEN filter(string_list, x -> NOT (x <=> ''a'')) WHEN FALSE THEN tags END) = 0'
 - id: comprehensions/exists_negated_element_vs_conditional
   dialects: [spark]
   reason: 'spark: writes NOT exists(array(''a''), x -> x <=> (CASE active WHEN TRUE THEN name WHEN FALSE THEN ''x'' END))'
@@ -68,12 +56,3 @@
 - id: json/json_dyn_list_exists_not_equals_expression
   dialects: [spark]
   reason: 'spark: writes exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), l -> l != concat(''ne'', ''w''))'
-- id: json/json_repeated_list_filter_size_zero_null
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery]
-  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY(SELECT n FROM jsonb_array_elements_text(product.notes) AS n WHERE n IS DISTINCT FROM ''x''), 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(n.value) FROM JSON_TABLE(product.notes, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS n WHERE NOT (n.value <=> ''x''))), 0) = 0 | sqlite: writes COALESCE(json_array_length((SELECT json_group_array(n.value) FROM json_each(product.notes) AS n WHERE n.value IS NOT ''x'')), 0) = 0 | duckdb: writes COALESCE(array_length(ARRAY(SELECT n FROM UNNEST(CAST(product.notes AS VARCHAR[])) AS _t(n) WHERE n IS DISTINCT FROM ''x'')), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY(SELECT n FROM UNNEST(JSON_VALUE_ARRAY(product.notes)) AS n WHERE n IS DISTINCT FROM ''x'')) = 0'
-- id: json/json_repeated_list_map_size_zero_null
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery]
-  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY(SELECT n || ''!'' FROM jsonb_array_elements_text(product.notes) AS n), 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(CONCAT(n.value, ''!'')) FROM JSON_TABLE(product.notes, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS n)), 0) = 0 | sqlite: writes COALESCE(json_array_length((SELECT json_group_array(n.value || ''!'') FROM json_each(product.notes) AS n)), 0) = 0 | duckdb: writes COALESCE(array_length(ARRAY(SELECT n || ''!'' FROM UNNEST(CAST(product.notes AS VARCHAR[])) AS _t(n))), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY(SELECT n || ''!'' FROM UNNEST(JSON_VALUE_ARRAY(product.notes)) AS n)) = 0'
-- id: strings/split_filter_size_zero_null
-  dialects: [postgresql, duckdb, bigquery]
-  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY(SELECT w FROM UNNEST(regexp_split_to_array(name, ''***='' || '' '')) AS w WHERE w IS DISTINCT FROM ''a''), 1), 0) = 0 | duckdb: writes COALESCE(array_length(ARRAY(SELECT w FROM UNNEST(STRING_SPLIT(name, '' '')) AS _t(w) WHERE w IS DISTINCT FROM ''a'')), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY(SELECT w FROM UNNEST(SPLIT(name, '' '')) AS w WHERE w IS DISTINCT FROM ''a'')) = 0'

@@ -2515,8 +2515,27 @@ class Converter {
         } else {
             throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS, "size() requires an argument");
         }
+        writeSize(target);
+    }
 
+    /**
+     * Writes {@code size(target)} (SPEC.md, "NULL list columns"). {@code size([])} is {@code 0};
+     * {@code size(c ? a : b)} is the conditional of the two sizes, each written as on its own;
+     * {@code size(a + b)} of two lists has no {@code COALESCE}.
+     */
+    private void writeSize(CelExpr target) throws ConversionException {
         CelType targetType = getType(target);
+
+        if (target.getKind() == Kind.LIST && target.list().elements().isEmpty()) {
+            // The length of an empty literal list is the number 0, on every dialect: PostgreSQL
+            // cannot type ARRAY[], and OpenSearch has no array length.
+            str.append('0');
+            return;
+        }
+        if (isListType(targetType) && target.getKind() == Kind.CALL && CONDITIONAL.equals(target.call().function())) {
+            writeConditionalSize(target);
+            return;
+        }
 
         // JSON array size: a column the schema marks as a repeated JSON column, or a list
         // inside a JSON column or variable, which is read as JSON, not as text. A dyn value under
@@ -2544,7 +2563,7 @@ class Converter {
             return;
         }
         CelExpr sourceList = isListType(targetType) ? comprehensionSourceList(target) : null;
-        if (sourceList != null && isNullableList(sourceList)) {
+        if (sourceList != null && isNullableSizeSource(sourceList)) {
             // map() or filter() of a NULL list is a subquery over no rows, an empty list whose
             // length is 0, where CEL fails: the length is NULL for a NULL list (SPEC.md, "NULL
             // list columns"). A chain, L.filter(...).map(...), is guarded by its source list.
@@ -2553,6 +2572,12 @@ class Converter {
             str.append(" THEN ");
             dialect.writeArrayLength(str, getArrayDimension(target), () -> visit(target));
             str.append(" END");
+            return;
+        }
+        if (isListType(targetType) && target.getKind() == Kind.CALL && ADD.equals(target.call().function())) {
+            // The length of a concatenation, NULL where a list is: no COALESCE, which made two
+            // NULL lists 0 (SPEC.md, "NULL list columns").
+            dialect.writeListColumnLength(str, () -> visit(target));
             return;
         }
         if (isListType(targetType)) {
@@ -4569,6 +4594,52 @@ class Converter {
      */
     private boolean isNullableList(CelExpr list) {
         return isJSONKeyList(list) || (isNativeListColumn(list) && dialect.listColumnsCanBeNull());
+    }
+
+    /**
+     * Writes {@code size(c ? a : b)} as {@code CASE c WHEN TRUE THEN size(a) WHEN FALSE THEN
+     * size(b) END}, each size as on its own, so that a NULL list in a branch gives NULL and a
+     * {@code filter()} in a branch is guarded there (SPEC.md, "NULL list columns"). {@code c} is
+     * written as the conditional's condition is ({@link #visitCallConditional}). The conditional
+     * counts one level toward the depth limit, as visiting it would.
+     */
+    private void writeConditionalSize(CelExpr conditional) throws ConversionException {
+        CelCall call = conditional.call();
+        CelExpr condition = call.args().get(0);
+        depth++;
+        valueDepth++;
+        try {
+            checkLimits();
+            conditionalConditions.add(condition.id());
+            str.append("CASE ");
+            visitPredicate(condition);
+            str.append(" WHEN TRUE THEN ");
+            writeSize(call.args().get(1));
+            str.append(" WHEN FALSE THEN ");
+            writeSize(call.args().get(2));
+            str.append(" END");
+        } finally {
+            valueDepth--;
+            depth--;
+        }
+    }
+
+    /**
+     * Whether {@code list}, the source of a {@code map()} or {@code filter()} whose size is taken,
+     * may be NULL where CEL fails (SPEC.md, "NULL list columns"): a list that
+     * {@link #isNullableList}, a repeated JSON column of a row-typed variable
+     * ({@code product.notes}), or a split, whose string may be NULL. The last two are guarded on
+     * BigQuery too, which stores no NULL array but may hold a NULL JSON value or string.
+     */
+    private boolean isNullableSizeSource(CelExpr list) {
+        if (isNullableList(list)) {
+            return true;
+        }
+        if (list.getKind() == Kind.CALL && SPLIT.equals(list.call().function())) {
+            return true;
+        }
+        return list.getKind() == Kind.SELECT && !shouldUseJSONPath(list)
+                && isSchemaJSONValue(list) && isJSONArrayField(list);
     }
 
     /** Writes {@code <list> IS NOT NULL} for a list that {@link #isNullableList}. */

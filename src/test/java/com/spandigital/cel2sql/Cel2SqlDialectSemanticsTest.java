@@ -991,11 +991,14 @@ class Cel2SqlDialectSemanticsTest {
             .isEqualTo("array_size(filter(tags, x -> x = 'a')) = 1 OR adult");
     }
 
-    /** Spark: the length of a computed list is array_size() with no COALESCE: NULL for a NULL list. */
+    /**
+     * Spark: the length of a computed list is array_size() with no COALESCE: NULL for a NULL list.
+     * The size of a conditional is the conditional of the sizes (suite SPEC.md, "NULL list columns").
+     */
     @Test
     void sparkLengthOfAComputedListIsNotCoalesced() throws Exception {
         assertThat(convert("size(adult ? tags : [\"a\"]) == 0", SPARK))
-            .isEqualTo("array_size(CASE adult WHEN TRUE THEN tags WHEN FALSE THEN array('a') END) = 0");
+            .isEqualTo("CASE adult WHEN TRUE THEN array_size(tags) WHEN FALSE THEN array_size(array('a')) END = 0");
     }
 
     /**
