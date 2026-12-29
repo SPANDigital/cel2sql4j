@@ -57,7 +57,7 @@ final class SparkRegex {
         }
         // Shared ReDoS safety checks (nested quantifiers, group count,
         // quantified alternation, nesting depth)
-        RegexSafety.checkReDoS(re2Pattern);
+        RegexSafety.checkReDoS(re2Pattern, RegexSafety.BraceMode.COUNT_ONLY, RegexSafety.SetMode.NESTED);
 
         if (masked.contains("(?m") || masked.contains("(?s") || masked.contains("(?-")) {
             throw new ConversionException(

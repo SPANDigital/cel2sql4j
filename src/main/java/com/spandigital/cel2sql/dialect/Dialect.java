@@ -69,6 +69,44 @@ public interface Dialect {
     }
 
     /**
+     * The infix operator of CEL's {@code %}, or null to write it with {@link #writeModulo}. The
+     * default is null: {@code MOD()} has the sign of the dividend on every built-in dialect but
+     * OpenSearch, whose {@code MOD(-10, 7)} is 4 and which answers {@code "%"}; SQLite answers
+     * {@code "%"} too, as its {@code MOD()} is a {@code REAL}, wrong above 2^53
+     * (cel2sql-conformance SPEC.md, "Integer division"). The operator binds as tightly as
+     * {@code *}, and its operands are parenthesized as for {@code /}; the operands of
+     * {@link #writeModulo} are written as arguments, without parentheses of their own.
+     */
+    default String moduloOperator() {
+        return null;
+    }
+
+    /**
+     * The infix operator of CEL's {@code /} between two ints, which truncates toward zero, or
+     * null to write it with {@link #writeIntDivision} (cel2sql-conformance SPEC.md, "Integer
+     * division"). The default is {@code "/"}, which truncates two integers on PostgreSQL, SQLite
+     * and OpenSearch; MySQL answers {@code "DIV"}, DuckDB {@code "//"} and Spark {@code "div"},
+     * each binding as tightly as {@code *}. BigQuery answers null. A division of doubles is
+     * always {@code /}.
+     */
+    default String intDivisionOperator() {
+        return "/";
+    }
+
+    /**
+     * Writes CEL's {@code /} between two ints as a function, where {@link #intDivisionOperator}
+     * is null: {@code DIV(lhs, rhs)} (BigQuery). The operands are written as arguments, without
+     * parentheses of their own.
+     */
+    default void writeIntDivision(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        w.append("DIV(");
+        writeLHS.write();
+        w.append(", ");
+        writeRHS.write();
+        w.append(')');
+    }
+
+    /**
      * Writes CEL's list concatenation {@code lhs + rhs}. The default is the infix operator
      * {@code lhs || rhs}, which joins native arrays. A dialect that stores lists as JSON, or
      * where {@code ||} means something else, overrides it: on MySQL {@code ||} is logical OR,
@@ -494,6 +532,89 @@ public interface Dialect {
         writeCastToNumeric(w);
     }
 
+    /**
+     * Writes a JSON value whose CEL type is {@code int}, such as a value of a
+     * {@code map<string, int>} variable, as the dialect's integer type, where an integer is needed:
+     * an operand of integer {@code /} or {@code %}, or in the argument of {@code timestamp()}, at
+     * any depth of the arithmetic that forms it (cel2sql-conformance SPEC.md, "JSON numbers").
+     * The default is {@code CAST(value AS <type>)} ({@link #writeTypeName} of {@code celTypeName},
+     * {@code "int"} or {@code "uint"}, so that a uint above the largest int does not overflow a
+     * signed type: MySQL {@code UNSIGNED}, DuckDB {@code UBIGINT}), one term. OpenSearch, whose
+     * value is a {@code long} already, writes {@link #writeJSONNumber}.
+     *
+     * @see #jsonIntIsOneTerm()
+     */
+    default void writeJSONInt(StringBuilder w, SqlWriter writeValue, String celTypeName) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS ");
+        writeTypeName(w, celTypeName);
+        w.append(')');
+    }
+
+    /**
+     * Writes a JSON value whose CEL type is {@code uint}, a value of a {@code map<string,uint>}
+     * variable, cast to an exact type wherever it is, compared or an operand of arithmetic: it may
+     * be as large as 2^64 - 1, which a {@code DOUBLE} rounds and a signed {@code BIGINT} does not
+     * hold (cel2sql-conformance SPEC.md, "JSON uints"). One term. The default is
+     * {@code CAST(value AS NUMERIC)} (PostgreSQL, BigQuery); MySQL {@code UNSIGNED}, DuckDB
+     * {@code UBIGINT}, Spark {@code DECIMAL(20, 0)}; SQLite and OpenSearch throw.
+     */
+    default void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS NUMERIC)");
+    }
+
+    /**
+     * The infix operator of {@code /} with a JSON uint operand ({@link #writeJSONUint}), or null
+     * to write it with {@link #writeIntDivision}. The default is {@link #intDivisionOperator};
+     * PostgreSQL answers null, as its {@code /} of two {@code NUMERIC}s does not truncate and
+     * {@code DIV(a, b)} does.
+     */
+    default String jsonUintDivisionOperator() {
+        return intDivisionOperator();
+    }
+
+    /**
+     * Whether {@code /} with a JSON uint operand has a form. The default is true; Spark answers
+     * false, as its {@code div} of a {@code DECIMAL} is a {@code BIGINT}, which wraps around above
+     * 2^63 - 1.
+     */
+    default boolean supportsJSONUintDivision() {
+        return true;
+    }
+
+    /**
+     * Writes a uint literal, given its decimal digits (up to 2^64 - 1). The default writes the
+     * digits; BigQuery, whose {@code INT64} literal stops at 2^63 - 1, writes a larger one as
+     * {@code NUMERIC '...'} (cel2sql-conformance SPEC.md, "JSON uints").
+     */
+    default void writeUintLiteral(StringBuilder w, String digits) {
+        w.append(digits);
+    }
+
+    /**
+     * Whether a timestamp accessor ({@link #writeExtract}, with the {@code - 1} of a zero-based
+     * one) is of an integer type. The default is true. PostgreSQL answers false: from 14
+     * {@code EXTRACT} is {@code numeric}, which {@code /} divides exactly, so as an operand of
+     * integer division, at any depth of its arithmetic, the accessor is cast to the integer type,
+     * {@code CAST(EXTRACT(YEAR FROM x) AS BIGINT) / 100} (cel2sql-conformance SPEC.md, "Integer
+     * division").
+     */
+    default boolean accessorsAreIntegers() {
+        return true;
+    }
+
+    /**
+     * Whether {@link #writeJSONInt} writes one term, which takes no parentheses of its own as an
+     * operand of {@code *}, {@code /} or {@code %}. The default is true, for a cast; OpenSearch
+     * answers false and keeps the parentheses of {@link #writeJSONNumber}, {@code ((x.k)) / 2}.
+     */
+    default boolean jsonIntIsOneTerm() {
+        return true;
+    }
+
     /** Writes a type name for CAST expressions. */
     void writeTypeName(StringBuilder w, String celTypeName);
 
@@ -502,6 +623,21 @@ public interface Dialect {
 
     /** Writes a cast to timestamp type. */
     void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException;
+
+    /**
+     * Writes {@code timestamp(n)} of an int {@code n}: the instant {@code n} seconds after the
+     * Unix epoch (cel2sql-conformance SPEC.md, "Timestamps from numbers"). {@code writeExpr}
+     * writes {@code n} as it stands, the argument of a function. The default is
+     * {@link #writeTimestampCast}, which reads seconds on Spark only; every other dialect
+     * overrides it: {@code to_timestamp(n)} on PostgreSQL and DuckDB,
+     * {@code TIMESTAMP '1970-01-01 00:00:00' + INTERVAL n SECOND} on MySQL (an expression of
+     * {@code +}, which a move by a duration follows from the left), {@code FROM_UNIXTIME(n)} on
+     * OpenSearch, {@code TIMESTAMP_SECONDS(n)} on BigQuery and {@code datetime(n, 'unixepoch')}
+     * on SQLite.
+     */
+    default void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        writeTimestampCast(w, writeExpr);
+    }
 
     /**
      * Writes {@code timestamp(s)} of a string literal {@code s}, whose text is {@code literal};
@@ -517,6 +653,84 @@ public interface Dialect {
     default void writeTimestampLiteralCast(StringBuilder w, String literal, SqlWriter writeExpr)
             throws ConversionException {
         writeTimestampCast(w, writeExpr);
+    }
+
+    /**
+     * One side of a comparison of two timestamps, as the converter hands it to
+     * {@link #writeTimestampComparisonOperand}.
+     *
+     * @param write   writes the timestamp: for a literal, {@code timestamp(s)} of a string literal
+     *                {@code s}, it writes {@code s} alone, inline or as a bound parameter; for
+     *                {@code timestamp(x)} of a value that is not a timestamp, such as a string
+     *                that is not a literal or a {@code dyn} JSON value, {@code x} alone; for any
+     *                other timestamp, the expression as the dialect otherwise writes it, an
+     *                identity cast {@code timestamp(ts)} stepped through
+     * @param literal the text of {@code s} for a literal, null otherwise
+     * @param moves   the durations the timestamp is moved by, in order ({@code x + d1 - d2} has
+     *                two); empty for an operand that is not timestamp arithmetic
+     * @param unixSeconds true when {@code write} writes an int {@code n}, the argument of
+     *                {@code timestamp(n)}: the instant {@code n} seconds after the Unix epoch
+     *                (cel2sql-conformance SPEC.md, "Timestamps from numbers")
+     */
+    record TimestampOperand(SqlWriter write, String literal, java.util.List<TimestampMove> moves,
+                            boolean unixSeconds) {
+        /** An operand that is not {@code timestamp(n)} of an int. */
+        public TimestampOperand(SqlWriter write, String literal, java.util.List<TimestampMove> moves) {
+            this(write, literal, moves, false);
+        }
+    }
+
+    /**
+     * A duration or an interval added to or subtracted from a timestamp in a
+     * {@link TimestampOperand}.
+     *
+     * @param op       {@code "+"} or {@code "-"}
+     * @param write    writes the duration, as {@link #writeDuration} does, or the interval, as
+     *                 {@link #writeInterval} does
+     * @param interval true for an interval from {@code interval(n, part)} of the
+     *                 {@code sql-datetime} environment, false for a duration
+     */
+    record TimestampMove(String op, SqlWriter write, boolean interval) {
+        /** A move by a duration. */
+        public TimestampMove(String op, SqlWriter write) {
+            this(op, write, false);
+        }
+    }
+
+    /**
+     * Whether a comparison of two timestamps ({@code ==}, {@code !=}, {@code <}, {@code <=},
+     * {@code >}, {@code >=}, the null-safe forms included) writes each side through
+     * {@link #writeTimestampComparisonOperand}, comparing a value computed from each side rather
+     * than the sides as they are written. The default is false. SQLite answers true: it holds a
+     * timestamp as text, which compares as time only when both sides have as many digits in
+     * their fraction of a second (cel2sql-conformance SPEC.md, "Timestamp comparisons on
+     * SQLite").
+     */
+    default boolean comparesTimestampsByValue() {
+        return false;
+    }
+
+    /**
+     * Writes one side of a comparison of two timestamps, where
+     * {@link #comparesTimestampsByValue()}. The default writes it as it is written elsewhere:
+     * {@link #writeTimestampLiteralCast} for a literal, then {@link #writeTimestampArithmetic}
+     * for each move. SQLite writes {@code julianday(x, m1, m2, ...)}.
+     *
+     * @throws ConversionException for a literal the dialect cannot hold
+     */
+    default void writeTimestampComparisonOperand(StringBuilder w, TimestampOperand operand)
+            throws ConversionException {
+        SqlWriter timestamp = operand.literal() != null
+                ? () -> writeTimestampLiteralCast(w, operand.literal(), operand.write())
+                : operand.unixSeconds() ? () -> writeTimestampFromUnixSeconds(w, operand.write())
+                : operand.write();
+        for (TimestampMove move : operand.moves()) {
+            SqlWriter base = timestamp;
+            timestamp = move.interval()
+                    ? () -> writeTimestampIntervalArithmetic(w, move.op(), base, move.write())
+                    : () -> writeTimestampArithmetic(w, move.op(), base, move.write());
+        }
+        timestamp.write();
     }
 
     /**
@@ -571,7 +785,14 @@ public interface Dialect {
      * SPEC.md, "Splitting a string"). The default is {@link #writeArrayLength}; a dialect whose
      * array length takes a {@code COALESCE} overrides this: PostgreSQL {@code CARDINALITY(x)}
      * (0 for an empty array, where {@code ARRAY_LENGTH(x, 1)} is NULL), DuckDB
-     * {@code array_length(x)}, Spark {@code size(x)}.
+     * {@code array_length(x)}, Spark {@code array_size(x)}.
+     *
+     * <p>It is the dialect's NULL-preserving list length, and the converter uses it wherever a
+     * list that may be NULL must keep its NULL: by default for a list column
+     * ({@link #writeListColumnLength}), and where comprehensions are higher-order functions
+     * ({@link #writesComprehensionsAsHigherOrderFunctions}) for {@code size()} of a
+     * {@code map()} or {@code filter()} and for the count of {@code exists_one()},
+     * {@code <length>(filter(L, x -> p)) = 1}.</p>
      */
     default void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
         writeArrayLength(w, 1, writeSplit);
@@ -587,6 +808,147 @@ public interface Dialect {
      */
     default void writeListColumnLength(StringBuilder w, SqlWriter writeList) throws ConversionException {
         writeSplitLength(w, writeList);
+    }
+
+    /**
+     * Writes {@code size()} of a computed list of lists, such as a concatenation: the number of
+     * its elements, its first dimension, NULL for a NULL list. The default is
+     * {@link #writeListColumnLength}, which counts the top-level elements on every dialect but
+     * PostgreSQL, whose {@code CARDINALITY} counts every scalar of a multidimensional array
+     * (6 for {@code ARRAY[[1,2],[3,4]] || ARRAY[[5,6]]}); it writes
+     * {@code COALESCE(ARRAY_LENGTH(x, 1), CARDINALITY(x))}, 0 for an empty array, with
+     * {@code writeList} written twice.
+     */
+    default void writeNestedListLength(StringBuilder w, SqlWriter writeList) throws ConversionException {
+        writeListColumnLength(w, writeList);
+    }
+
+    /**
+     * Whether the aggregate that builds the result of {@code map()} or {@code filter()} is NULL
+     * over no rows. The default is false; MySQL answers true, as {@code JSON_ARRAYAGG} of no rows
+     * is NULL: an operand of list concatenation that is such a result is then written
+     * {@code COALESCE(..., JSON_ARRAY())}, guarded so that a NULL source list stays NULL.
+     */
+    default boolean emptyListAggregateIsNull() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #writeListConcat} takes a NULL list as an empty one, so that a concatenation
+     * is written {@code CASE WHEN T(a) AND T(b) THEN a || b END}, {@code T} the NULL test of a
+     * list (cel2sql-conformance SPEC.md, "NULL lists in a concatenation"). The default is false;
+     * PostgreSQL answers true, {@code ARRAY['a'] || NULL::text[]} being {@code {a}}.
+     */
+    default boolean concatenationTakesNullAsEmpty() {
+        return false;
+    }
+
+    /**
+     * Whether a {@code map()} or {@code filter()} that is an operand of list concatenation, or a
+     * branch of a conditional that is one, is guarded in place,
+     * {@code CASE WHEN T(r) THEN <form> END}, {@code r} its source list: its subquery over a NULL
+     * list gives an empty list, which the concatenation would join (cel2sql-conformance SPEC.md,
+     * "NULL lists in a concatenation"). The default is false; MySQL and DuckDB answer true.
+     */
+    default boolean guardsConcatenationAggregates() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #writeListConcat} is a function whose operands are arguments, written without
+     * parentheses of their own. The default is false; MySQL ({@code JSON_MERGE_PRESERVE}) answers
+     * true.
+     */
+    default boolean listConcatIsFunction() {
+        return false;
+    }
+
+
+    /**
+     * Whether a duration outside timestamp arithmetic is a value that compares by length: either
+     * side of {@code duration("10s") > duration("9s")}, or the difference of two timestamps
+     * (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). The default is
+     * true, an interval. MySQL, SQLite and OpenSearch answer false, and conversion of such a
+     * duration fails there: MySQL has no interval value, a SQLite duration is a modifier string
+     * that compares as text, and OpenSearch compares an interval of microseconds wrongly and has
+     * no {@code -} of two timestamps.
+     */
+    default boolean supportsDurationValues() {
+        return true;
+    }
+
+    /**
+     * Whether membership in a repeated JSON field of a row-typed variable ({@code product.notes})
+     * away from the top needs {@code CASE WHEN <field> IS NOT NULL THEN ... END}, because its form
+     * is false, not NULL, for a NULL field (cel2sql-conformance SPEC.md, "NULL list columns").
+     * The default is true (PostgreSQL's {@code = ANY(ARRAY(SELECT ...))}, SQLite's and DuckDB's
+     * {@code EXISTS}, BigQuery's {@code IN UNNEST}); MySQL ({@code JSON_OVERLAPS}) and Spark
+     * ({@code array_contains}) answer false.
+     */
+    default boolean jsonColumnMembershipNeedsGuard() {
+        return true;
+    }
+
+    /**
+     * Whether a list may hold lists ({@code list<list<string>>}, or {@code map()} with a list for
+     * each element). The default is true; BigQuery answers false, as it has no array of arrays,
+     * and conversion of such a list fails there (cel2sql-conformance SPEC.md, "Lists of lists").
+     */
+    default boolean supportsListsOfLists() {
+        return true;
+    }
+
+    /**
+     * Writes an accessor of a duration {@code d}: its whole number of hours ({@code part}
+     * {@code HOUR}), minutes ({@code MINUTE}), seconds ({@code SECOND}) or milliseconds
+     * ({@code MILLISECOND}), truncated toward zero, not a field of it (cel2sql-conformance
+     * SPEC.md, "Duration accessors"). The default is PostgreSQL's and DuckDB's
+     * {@code TRUNC(EXTRACT(EPOCH FROM d) / 60)}, {@code TRUNC(EXTRACT(EPOCH FROM d))} for seconds
+     * and {@code TRUNC(EXTRACT(EPOCH FROM d) * 1000)} for milliseconds. {@code compound} is true
+     * where {@code d} is an operator expression ({@code updated_at - created_at}), which a form
+     * that adds it to something must parenthesize. Called only where
+     * {@link #supportsDurationValues} is true.
+     */
+    default void writeDurationTotal(StringBuilder w, String part, SqlWriter writeDuration, boolean compound)
+            throws ConversionException {
+        w.append("TRUNC(EXTRACT(EPOCH FROM ");
+        writeDuration.write();
+        w.append(')');
+        switch (part) {
+            case "HOUR" -> w.append(" / 3600");
+            case "MINUTE" -> w.append(" / 60");
+            case "MILLISECOND" -> w.append(" * 1000");
+            default -> { }
+        }
+        w.append(')');
+    }
+
+    /**
+     * Whether {@link #writeDurationTotal} is of an integer type. The default is true. PostgreSQL
+     * ({@code numeric}) and DuckDB ({@code DOUBLE}, which {@code //} divides exactly:
+     * {@code 30.0 // 4} is 7.5) answer false: as an operand of integer {@code /} or {@code %},
+     * at any depth of its arithmetic, the total is cast to the integer type.
+     */
+    default boolean durationTotalIsInteger() {
+        return true;
+    }
+
+    /**
+     * Whether {@link #writeDurationTotal} has an operator at its top level, so that as an operand
+     * of arithmetic it is parenthesized. The default is false; Spark's {@code ... div n} is.
+     */
+    default boolean isCompoundDurationTotal() {
+        return false;
+    }
+
+    /** The number of microseconds in a duration accessor's unit, for the forms that divide microseconds. */
+    static long durationPartMicros(String part) {
+        return switch (part) {
+            case "HOUR" -> 3_600_000_000L;
+            case "MINUTE" -> 60_000_000L;
+            case "SECOND" -> 1_000_000L;
+            default -> 1_000L;
+        };
     }
 
     /**
@@ -672,6 +1034,18 @@ public interface Dialect {
     }
 
     /**
+     * Writes element {@code index} (from 0) of the list at {@code path} (at least one key) inside
+     * the JSON value {@code writeBase}, as text: the index is a step of the path
+     * (cel2sql-conformance SPEC.md, "JSON lists"). The default is PostgreSQL's
+     * {@code doc->'labels'->>0}: the path read as JSON and {@code ->>} for the index.
+     */
+    default void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append("->>").append(index);
+    }
+
+    /**
      * Writes a JSON access, as {@link #writeJSONPathAccess} does, that is an operand of string
      * concatenation. The default is {@link #writeJSONPathAccess}. PostgreSQL overrides it:
      * {@code ->>} and {@code ||} have the same precedence there and associate to the left, so
@@ -684,6 +1058,19 @@ public interface Dialect {
     default void writeJSONConcatOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal,
                                         boolean leftOperand) throws ConversionException {
         writeJSONPathAccess(w, writeBase, path, isFinal);
+    }
+
+    /**
+     * Writes an element of a list held in JSON ({@link #writeJSONListIndex}, read as text) as an
+     * operand of string concatenation; {@code leftOperand} says which side it is on. The default
+     * writes it as it is. PostgreSQL parenthesizes a right operand, as
+     * {@link #writeJSONConcatOperand} does: {@code ||}, {@code ->} and {@code ->>} bind alike, from
+     * the left, so {@code 'prefix' || doc->'labels'->>0} would concatenate {@code 'prefix'} with
+     * the document.
+     */
+    default void writeJSONListIndexConcatOperand(StringBuilder w, SqlWriter writeElement, boolean leftOperand)
+            throws ConversionException {
+        writeElement.write();
     }
 
     private static void writeJSONPathStep(Dialect dialect, StringBuilder w, SqlWriter writeBase, List<String> path,
@@ -831,6 +1218,17 @@ public interface Dialect {
     /** Writes a duration/interval literal. */
     void writeDuration(StringBuilder w, long value, String unit);
 
+    /**
+     * The finest duration the dialect adds exactly, in nanoseconds: {@code duration()} of a value
+     * that is not a whole number of it fails with "Unsupported dialect feature"
+     * (cel2sql-conformance SPEC.md, "Durations finer than a dialect keeps"). The default is a
+     * microsecond, which no dialect goes below; SQLite, which computes a time to the millisecond,
+     * answers a millisecond.
+     */
+    default long durationResolutionNanos() {
+        return 1_000L;
+    }
+
     /** Writes an INTERVAL expression from a variable. */
     void writeInterval(StringBuilder w, SqlWriter writeValue, String unit) throws ConversionException;
 
@@ -906,6 +1304,36 @@ public interface Dialect {
 
     /** Writes timestamp arithmetic. */
     void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException;
+
+    /**
+     * Writes a timestamp moved by a duration that is not a literal, such as a conditional of
+     * durations, {@code created_at + (CASE ... END)} (cel2sql-conformance SPEC.md, "Durations");
+     * {@code writeDur} writes it in parentheses if it is an operator expression. The default is
+     * {@link #writeTimestampArithmetic}. BigQuery overrides it with the {@code TIMESTAMP +
+     * INTERVAL} operator, since {@code TIMESTAMP_ADD} takes only {@code INTERVAL n unit}; MySQL's
+     * {@link #writeTimestampArithmetic} refuses anything but an {@code INTERVAL} literal.
+     */
+    default void writeTimestampMoveByValue(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur)
+            throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeDur);
+    }
+
+    /**
+     * Writes a CEL timestamp plus or minus an interval from {@code interval(n, part)}
+     * ({@code op} is {@code "+"} or {@code "-"}), which {@code SqlTypes.library()} declares
+     * (cel2sql-conformance SPEC.md, "The {@code sql-datetime} environment", "Intervals"). The
+     * default is the infix operator, {@code created_at + INTERVAL '1 HOUR'}, BigQuery's included,
+     * whose interval operators take a {@code TIMESTAMP}. OpenSearch writes
+     * {@code DATE_ADD(x, i)} and {@code DATE_SUB(x, i)}, and SQLite moves the timestamp by the
+     * modifier as for a duration, {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}. The converter
+     * parenthesizes an operand that needs it.
+     */
+    default void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                  SqlWriter writeInterval) throws ConversionException {
+        writeTS.write();
+        w.append(' ').append(op).append(' ');
+        writeInterval.write();
+    }
 
     // --- SQL date and time types (com.spandigital.cel2sql.sqltypes.SqlTypes) ---
 
@@ -1016,6 +1444,60 @@ public interface Dialect {
     void writeFormat(StringBuilder w, String formatSpec, java.util.List<SqlWriter> writeArgs) throws ConversionException;
 
     // --- Comprehensions ---
+
+    /**
+     * Whether a comprehension is written as a higher-order function of the list rather than as a
+     * subquery over its elements (cel2sql-conformance SPEC.md, "Comprehensions on Spark"):
+     * {@code exists(L, x -> p)}, {@code forall(L, x -> p)}, {@code size(filter(L, x -> p)) = 1},
+     * {@code transform(L, x -> e)} and {@code filter(L, x -> p)}, each by
+     * {@link #writeHigherOrderFunction}. The default is false; Spark answers true, as a subquery
+     * over {@code EXPLODE} does not run there.
+     */
+    default boolean writesComprehensionsAsHigherOrderFunctions() {
+        return false;
+    }
+
+    /**
+     * Writes the higher-order function {@code function(L, iterVar -> body)} for a dialect that
+     * {@link #writesComprehensionsAsHigherOrderFunctions}. The default fails.
+     */
+    default void writeHigherOrderFunction(StringBuilder w, String function, SqlWriter writeList, String iterVar,
+                                          SqlWriter writeBody) throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no higher-order function " + function + "()");
+    }
+
+    /**
+     * Writes an array held in JSON as an array value, the list of a higher-order function
+     * ({@link #writesComprehensionsAsHigherOrderFunctions}): Spark
+     * {@code from_json(x, 'ARRAY<STRING>')}. The default fails.
+     */
+    default void writeJSONArrayValue(StringBuilder w, SqlWriter writeArray) throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no array value of a JSON array");
+    }
+
+    /**
+     * Writes a list held in JSON (a repeated JSON column, or a list read from a JSON key) as an
+     * operand of list concatenation: the dialect's native list of its elements as text, as
+     * membership reads them. {@code writeArray} writes the list as JSON. The concatenation's NULL
+     * test still guards it. The default refuses it.
+     */
+    /**
+     * Whether {@link #writeJSONArrayInConcat} reads the elements as text, so that a list of
+     * numbers held in JSON cannot be concatenated with a native list ({@code text[] || integer[]}
+     * on PostgreSQL) and is refused. The default is true; MySQL, which keeps the JSON array,
+     * answers false.
+     */
+    default boolean jsonArrayInConcatIsText() {
+        return true;
+    }
+
+    default void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no concatenation with a list held in JSON");
+    }
 
     /** Writes the UNNEST source for comprehensions. */
     void writeUnnest(StringBuilder w, SqlWriter writeSource) throws ConversionException;

@@ -136,7 +136,7 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("BIGINT");
             case "string" -> w.append("VARCHAR");
             case "uint" -> w.append("UBIGINT");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -152,6 +152,23 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append("CAST(");
         writeExpr.write();
         w.append(" AS TIMESTAMPTZ)");
+    }
+
+    /**
+     * {@code //}, which truncates toward zero, also for negatives, and is exact for a
+     * {@code BIGINT} beyond 2^53; {@code /} gives a {@code DOUBLE} (SPEC.md, "Integer division").
+     */
+    @Override
+    public String intDivisionOperator() {
+        return "//";
+    }
+
+    /** {@code to_timestamp(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("to_timestamp(");
+        writeExpr.write();
+        w.append(')');
     }
 
     // --- Arrays ---
@@ -565,5 +582,43 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
     private static String sanitizeIndexName(String column) {
         String sanitized = column.replace(".", "_").replace(" ", "_").replace("-", "_");
         return sanitized.length() > 50 ? sanitized.substring(0, 50) : sanitized;
+    }
+
+    /** {@code (doc->'labels'->>0)}: a chain, so in parentheses ("JSON access on DuckDB"). */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        w.append('(');
+        Dialect.super.writeJSONPathAccess(w, writeBase, path, false);
+        w.append("->>").append(index).append(')');
+    }
+
+    /** {@code CAST(x->>'k' AS UBIGINT)}. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS UBIGINT)");
+    }
+
+    /** True: {@code ARRAY(SELECT ...)} over a NULL list is an empty list. */
+    @Override
+    public boolean guardsConcatenationAggregates() {
+        return true;
+    }
+
+    /** False: {@code TRUNC(EXTRACT(EPOCH FROM d))} is a DOUBLE, which {@code //} divides exactly. */
+    @Override
+    public boolean durationTotalIsInteger() {
+        return false;
+    }
+
+    /** {@code CAST(x AS VARCHAR[])}, NULL for a NULL value. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        w.append("CAST(");
+        writeArray.write();
+        w.append(" AS VARCHAR[])");
     }
 }

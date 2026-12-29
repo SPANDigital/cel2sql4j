@@ -4,8 +4,6 @@ import com.spandigital.cel2sql.dialect.RegexResult;
 import com.spandigital.cel2sql.dialect.RegexSafety;
 import com.spandigital.cel2sql.error.ConversionException;
 
-import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * Converts RE2 regex patterns to DuckDB's native regex format.
@@ -48,14 +46,8 @@ final class DuckDbRegex {
         // 1. Check pattern length
         RegexSafety.checkLength(re2Pattern);
 
-        // 2. Validate pattern compiles
-        try {
-            Pattern.compile(re2Pattern);
-        } catch (PatternSyntaxException e) {
-            throw new ConversionException(
-                    "Invalid pattern in expression",
-                    String.format("regex pattern does not compile: %s", e.getDescription()));
-        }
+        // 2. The pattern must compile as RE2, the engine of DuckDB: checkReDoS checks it
+        //    (RegexSafety.checkCompilesAsRe2), as java.util.regex reads some patterns otherwise.
 
         // 3. Reject unsupported features: lookahead, lookbehind, named groups
         // A (?= inside a bracket expression, an escape or \Q...\E is not a lookahead.
@@ -78,7 +70,7 @@ final class DuckDbRegex {
 
         // 4-8. Shared ReDoS safety checks (nested quantifiers, group count,
         //      quantified alternation, nesting depth)
-        RegexSafety.checkReDoS(re2Pattern);
+        RegexSafety.checkReDoS(re2Pattern, RegexSafety.BraceMode.LITERAL, RegexSafety.SetMode.FLAT);
 
         // 9. Handle (?i) flag
         boolean caseInsensitive = false;
