@@ -22,7 +22,8 @@ import java.util.Set;
  * runs on the JVM and uses {@code java.util.regex.Pattern}, so the regex
  * translator is mostly a passthrough. Spark has no separate JSONB type — JSON
  * fields are accessed via {@code get_json_object}; arrays use the native
- * {@code ARRAY<T>} type with {@code array_contains} / {@code size} / {@code EXPLODE}.</p>
+ * {@code ARRAY<T>} type with {@code array_contains} / {@code size}, and comprehensions are
+ * the higher-order functions {@code exists} / {@code forall} / {@code filter} / {@code transform}.</p>
  *
  * <p>Spark implements {@link IndexAdvisor} but always returns {@code null}: indexing
  * on Spark is storage-layer-specific (Delta Z-order vs Iceberg sort vs plain Parquet)
@@ -138,7 +139,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("BIGINT");
             case "string" -> w.append("STRING");
             case "uint" -> w.append("BIGINT");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -147,6 +148,12 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("UNIX_TIMESTAMP(");
         writeExpr.write();
         w.append(')');
+    }
+
+    /** {@code div}, which truncates with and without ANSI mode; {@code /} gives a {@code DOUBLE} (SPEC.md, "Integer division"). */
+    @Override
+    public String intDivisionOperator() {
+        return "div";
     }
 
     @Override
@@ -174,32 +181,47 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             throw ConversionException.of("Unsupported feature",
                     "Spark dialect does not support multi-dimensional array length (dimension=" + dimension + ")");
         }
-        // Spark size() returns -1 for null; COALESCE collapses to 0 to match cel2sql semantics.
-        w.append("COALESCE(size(");
+        // array_size(NULL) is NULL whatever the settings (size(NULL) is -1 without ANSI mode),
+        // as CEL fails on size(null): no COALESCE, as on the other Spark length paths. The
+        // list here is computed (a conditional, a literal), and may be NULL.
+        w.append("array_size(");
         writeExpr.write();
-        w.append("), 0)");
+        w.append(')');
     }
 
-    /** {@code size(x)}, without the {@code COALESCE} of a stored array's length: the split of a NULL string is NULL. */
+    /**
+     * {@code array_size(x)}, without the {@code COALESCE} of a stored array's length: the split of
+     * a NULL string is NULL. Every list length on Spark is {@code array_size()} (Spark 3.3 or
+     * later), NULL for a NULL array whatever the settings, where {@code size()} is -1 without ANSI
+     * mode (cel2sql-conformance SPEC.md, "NULL list columns").
+     */
     @Override
     public void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {
-        w.append("size(");
+        w.append("array_size(");
         writeSplit.write();
         w.append(')');
     }
 
+    /**
+     * {@code get(L, i)}, from Spark 3.4: it counts from 0 and is NULL past the end with and
+     * without ANSI mode, where {@code L[i]} fails the whole query under ANSI mode
+     * (cel2sql-conformance SPEC.md, "Computed list indexes").
+     */
     @Override
     public void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException {
+        w.append("get(");
         writeArray.write();
-        w.append('[');
+        w.append(", ");
         writeIndex.write();
-        w.append(']');
+        w.append(')');
     }
 
+    /** {@code get(L, i)}, as {@link #writeListIndex}. */
     @Override
     public void writeListIndexConst(StringBuilder w, SqlWriter writeArray, long index) throws ConversionException {
+        w.append("get(");
         writeArray.write();
-        w.append('[').append(index).append(']');
+        w.append(", ").append(index).append(')');
     }
 
     @Override
@@ -234,15 +256,23 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException {
         // Element type is fixed to STRING; numeric comparisons coerce via writeCastToNumeric.
-        w.append("EXPLODE(from_json(");
-        writeExpr.write();
-        w.append(", 'ARRAY<STRING>'))");
+        w.append("EXPLODE(");
+        writeJSONArrayValue(w, writeExpr);
+        w.append(')');
+    }
+
+    /** {@code from_json(x, 'ARRAY<STRING>')}: the elements as text, NULL for a NULL or missing list. */
+    @Override
+    public void writeJSONArrayValue(StringBuilder w, SqlWriter writeArray) throws ConversionException {
+        w.append("from_json(");
+        writeArray.write();
+        w.append(", 'ARRAY<STRING>')");
     }
 
     @Override
     public void writeJSONArrayLength(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        // size(NULL) is NULL with ANSI mode, the default from Spark 4.0: a missing list is not 0.
-        w.append("size(from_json(");
+        // array_size(NULL) is NULL, so a missing list is not 0 (size(NULL) is -1 without ANSI mode).
+        w.append("array_size(from_json(");
         writeExpr.write();
         w.append(", 'ARRAY<STRING>'))");
     }
@@ -376,8 +406,21 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         return false;
     }
 
+    /**
+     * Spark has no {@code AT TIME ZONE}: an accessor with a zone reads
+     * {@code from_utc_timestamp(x, tz)}, the wall-clock time in the zone, which needs a session
+     * in UTC (cel2sql-conformance SPEC.md, "Timestamp accessors").
+     */
     @Override
-    public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
+    public void writeExtract(StringBuilder w, String part, SqlWriter writeTS, SqlWriter writeZone) throws ConversionException {
+        SqlWriter writeExpr = writeZone == null ? writeTS : () -> {
+            w.append("from_utc_timestamp(");
+            writeTS.write();
+            w.append(", ");
+            writeZone.write();
+            w.append(')');
+        };
+        SqlWriter writeTZ = null;
         // Spark dayofweek() returns 1=Sunday..7=Saturday; CEL convention is 0=Sunday..6=Saturday.
         boolean isDOW = "DOW".equals(part);
         if (isDOW) {
@@ -468,6 +511,28 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     }
 
     // --- Comprehensions ---
+
+    /**
+     * True: a comprehension is {@code exists()}, {@code forall()}, {@code filter()} or
+     * {@code transform()} of the list (cel2sql-conformance SPEC.md, "Comprehensions on Spark").
+     * A subquery over {@code EXPLODE(L) AS x} does not run: {@code x} names the table, whose
+     * column is {@code col}, and {@code L} may not be a column of the outer row.
+     */
+    @Override
+    public boolean writesComprehensionsAsHigherOrderFunctions() {
+        return true;
+    }
+
+    /** {@code function(L, x -> body)}; the lambda sees the outer row and the lambdas around it. */
+    @Override
+    public void writeHigherOrderFunction(StringBuilder w, String function, SqlWriter writeList, String iterVar,
+                                         SqlWriter writeBody) throws ConversionException {
+        w.append(function).append('(');
+        writeList.write();
+        w.append(", ").append(iterVar).append(" -> ");
+        writeBody.write();
+        w.append(')');
+    }
 
     @Override
     public void writeUnnest(StringBuilder w, SqlWriter writeSource) throws ConversionException {
@@ -575,13 +640,13 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     }
 
     private static String sparkTypeName(String typeName) {
-        return switch (typeName.toLowerCase()) {
+        return switch (typeName.toLowerCase(java.util.Locale.ROOT)) {
             case "text", "string", "varchar", "char" -> "STRING";
             case "int", "integer", "bigint", "int64", "long" -> "BIGINT";
             case "double", "float", "real", "float64" -> "DOUBLE";
             case "boolean", "bool" -> "BOOLEAN";
             case "bytes", "bytea", "blob", "binary" -> "BINARY";
-            default -> typeName.toUpperCase();
+            default -> typeName.toUpperCase(java.util.Locale.ROOT);
         };
     }
 
@@ -616,5 +681,73 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             case "timestamp" -> SqlEmitters.writeCall(w, "to_utc_timestamp", args);
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
+    }
+
+    /**
+     * {@code unix_micros(timestamp_micros(0) + d) div n}, {@code n} the microseconds in the unit:
+     * Spark has no length of a day-time interval, and the epoch moved by {@code d} gives it in any
+     * session time zone (cel2sql-conformance SPEC.md, "Duration accessors").
+     */
+    @Override
+    public void writeDurationTotal(StringBuilder w, String part, SqlWriter writeDuration, boolean compound)
+            throws ConversionException {
+        w.append("unix_micros(timestamp_micros(0) + ");
+        if (compound) {
+            w.append('(');
+        }
+        writeDuration.write();
+        if (compound) {
+            w.append(')');
+        }
+        w.append(") div ").append(Dialect.durationPartMicros(part));
+    }
+
+    /** True: {@code ... div n}. */
+    @Override
+    public boolean isCompoundDurationTotal() {
+        return true;
+    }
+
+    /** {@code get_json_object(doc, '$.labels[0]')}: one path, the index in it. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        w.append("get_json_object(");
+        writeBase.write();
+        w.append(", '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]')");
+    }
+
+    /** {@code CAST(get_json_object(x, '$.k') AS DECIMAL(20, 0))}, exact for every uint. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS DECIMAL(20, 0))");
+    }
+
+    /**
+     * False: {@code div} of a {@code DECIMAL} is a {@code BIGINT}, which wraps around above
+     * 2^63 - 1 ({@code div 1} of 2^64 - 1 is -1), with and without ANSI mode.
+     */
+    @Override
+    public boolean supportsJSONUintDivision() {
+        return false;
+    }
+
+    /** False: {@code array_contains} of a NULL list is NULL. */
+    @Override
+    public boolean jsonColumnMembershipNeedsGuard() {
+        return false;
+    }
+
+    /** {@code from_json(x, 'ARRAY<STRING>')}, as {@link #writeJSONArrayValue}. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        writeJSONArrayValue(w, writeArray);
     }
 }

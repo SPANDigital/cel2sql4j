@@ -30,10 +30,10 @@ dependencies {
     api("dev.cel:cel:0.14.0")
     api("dev.cel:compiler:0.14.0")
     api("dev.cel:runtime:0.14.0")
-    implementation("com.google.guava:guava:33.6.0-jre")
+    implementation("com.google.guava:guava:33.8.0-jre")
     implementation("org.slf4j:slf4j-api:2.0.18")
 
-    testImplementation("org.junit.jupiter:junit-jupiter:6.1.2")
+    testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testImplementation("org.assertj:assertj-core:3.27.7")
     testRuntimeOnly("org.slf4j:slf4j-simple:2.0.18")

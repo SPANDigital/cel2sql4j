@@ -78,7 +78,7 @@ final class MySqlRegex {
 
         // 4-8. Shared ReDoS safety checks (nested quantifiers, group count,
         //      quantified alternation, nesting depth)
-        RegexSafety.checkReDoS(re2Pattern);
+        RegexSafety.checkReDoS(re2Pattern, RegexSafety.BraceMode.COUNT_ONLY, RegexSafety.SetMode.NESTED);
 
         // 9. Handle (?i) flag -> set caseInsensitive=true, strip prefix
         boolean caseInsensitive = false;

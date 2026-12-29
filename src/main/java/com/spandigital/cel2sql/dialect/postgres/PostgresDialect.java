@@ -99,6 +99,18 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append("::numeric");
     }
 
+    /** False: {@code EXTRACT} is {@code numeric} from PostgreSQL 14 (SPEC.md, "Integer division"). */
+    /** False: {@code TRUNC(EXTRACT(EPOCH FROM d))} is numeric. */
+    @Override
+    public boolean durationTotalIsInteger() {
+        return false;
+    }
+
+    @Override
+    public boolean accessorsAreIntegers() {
+        return false;
+    }
+
     @Override
     public void writeTypeName(StringBuilder w, String celTypeName) {
         switch (celTypeName) {
@@ -108,7 +120,7 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("BIGINT");
             case "string" -> w.append("TEXT");
             case "uint" -> w.append("BIGINT");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -138,6 +150,14 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append(" AS TIMESTAMP WITH TIME ZONE)");
     }
 
+    /** {@code to_timestamp(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("to_timestamp(");
+        writeExpr.write();
+        w.append(')');
+    }
+
     // --- Arrays ---
 
     @Override
@@ -155,6 +175,20 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append("COALESCE(ARRAY_LENGTH(");
         writeExpr.write();
         w.append(", ").append(dimension).append("), 0)");
+    }
+
+    /**
+     * {@code COALESCE(ARRAY_LENGTH(x, 1), CARDINALITY(x))}: the first dimension, where
+     * {@code CARDINALITY} counts every scalar of a multidimensional array; 0 for an empty
+     * array, whose {@code ARRAY_LENGTH} is NULL; NULL for a NULL array.
+     */
+    @Override
+    public void writeNestedListLength(StringBuilder w, SqlWriter writeList) throws ConversionException {
+        w.append("COALESCE(ARRAY_LENGTH(");
+        writeList.write();
+        w.append(", 1), CARDINALITY(");
+        writeList.write();
+        w.append("))");
     }
 
     /** {@code CARDINALITY(x)}: 0 for an empty array, where {@code ARRAY_LENGTH(x, 1)} is NULL; no {@code COALESCE}. */
@@ -211,6 +245,18 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         }
         w.append('(');
         writeJSONPathAccess(w, writeBase, path, isFinal);
+        w.append(')');
+    }
+
+    @Override
+    public void writeJSONListIndexConcatOperand(StringBuilder w, SqlWriter writeElement, boolean leftOperand)
+            throws ConversionException {
+        if (leftOperand) {
+            writeElement.write();
+            return;
+        }
+        w.append('(');
+        writeElement.write();
         w.append(')');
     }
 
@@ -594,5 +640,26 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
     private static String sanitizeIndexName(String column) {
         String sanitized = column.replace(".", "_").replace(" ", "_").replace("-", "_");
         return sanitized.length() > 50 ? sanitized.substring(0, 50) : sanitized;
+    }
+
+    /** Null: {@code DIV(a, b)} of two {@code NUMERIC}s truncates toward zero (16 and 17). */
+    @Override
+    public String jsonUintDivisionOperator() {
+        return null;
+    }
+
+    /** True: {@code ||} takes a NULL array as an empty one. */
+    @Override
+    public boolean concatenationTakesNullAsEmpty() {
+        return true;
+    }
+
+    /** {@code ARRAY(SELECT jsonb_array_elements_text(x))}: PostgreSQL has no {@code jsonb || text[]}. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        w.append("ARRAY(SELECT ");
+        writeJSONArrayElements(w, isJSONB, true, writeArray);
+        w.append(')');
     }
 }

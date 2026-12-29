@@ -54,6 +54,12 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         return DialectName.OPENSEARCH;
     }
 
+    /** No interval value compares by length here (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). */
+    @Override
+    public boolean supportsDurationValues() {
+        return false;
+    }
+
     private static ConversionException unsupported(String feature) {
         return ConversionException.of(UNSUPPORTED, "unsupported dialect feature: " + feature + " (OpenSearch SQL)");
     }
@@ -327,7 +333,7 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
             case "double" -> w.append("DOUBLE");
             case "int", "uint" -> w.append("LONG");
             case "string" -> w.append("STRING");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -344,6 +350,35 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         w.append("CAST(");
         writeExpr.write();
         w.append(" AS TIMESTAMP)");
+    }
+
+    /**
+     * {@code %}, which has the sign of the dividend, where {@code MOD(-10, 7)} is 4 (SPEC.md,
+     * "Integer division").
+     */
+    @Override
+    public String moduloOperator() {
+        return "%";
+    }
+
+    /** {@link #writeJSONNumber}: a {@code map<string,int>} value is a {@code long} already (SPEC.md, "JSON numbers"). */
+    @Override
+    public void writeJSONInt(StringBuilder w, SqlWriter writeValue, String celTypeName) throws ConversionException {
+        writeJSONNumber(w, writeValue);
+    }
+
+    /** False: {@link #writeJSONInt} keeps the parentheses of {@code (x.k)}, {@code ((x.k)) / 2}. */
+    @Override
+    public boolean jsonIntIsOneTerm() {
+        return false;
+    }
+
+    /** {@code FROM_UNIXTIME(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("FROM_UNIXTIME(");
+        writeExpr.write();
+        w.append(')');
     }
 
     // --- Arrays ---
@@ -531,6 +566,13 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         w.append(", ");
         writeDur.write();
         w.append(')');
+    }
+
+    /** A CEL timestamp moved by an interval: {@code DATE_ADD(x, i)} and {@code DATE_SUB(x, i)}, as for a duration (cel2sql-conformance SPEC.md, "Intervals"). */
+    @Override
+    public void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                 SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeInterval);
     }
 
     // --- String Functions ---
@@ -896,5 +938,18 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
             case "current_datetime", "timestamp" -> throw unsupported(function + "() with a time zone");
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
+    }
+
+    /** OpenSearch has no list index. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        throw unsupported("list index");
+    }
+
+    /** Refused: the SQL plugin cannot resolve an {@code unsigned_long} field. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        throw unsupported("JSON uint");
     }
 }

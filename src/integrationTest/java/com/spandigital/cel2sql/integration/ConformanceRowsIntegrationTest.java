@@ -36,6 +36,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * that the SQL plugin runs on its legacy engine only fails. Without either, its rows checks are
  * skipped.</p>
  *
+ * <p>PostgreSQL 16, MySQL 8.0 and OpenSearch 3.5.0 are started unless
+ * {@code CEL2SQL_CONFORMANCE_POSTGRESQL_VERSION}, {@code CEL2SQL_CONFORMANCE_MYSQL_VERSION} or
+ * {@code CEL2SQL_CONFORMANCE_OPENSEARCH_VERSION} names another image tag (for example {@code 17}
+ * and {@code 8.4}).</p>
+ *
  * <p>The text checks of {@code ConformanceTest} are repeated here for these four dialects, so
  * that one case on one dialect is judged as a whole against {@code conformance/gaps.yaml}: this
  * is the run in which a gap whose text matches but whose rows differ is confirmed, or found
@@ -45,18 +50,31 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ConformanceRowsIntegrationTest {
 
     @Container
-    static final PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine")
+    static final PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>(
+            "postgres:" + engineVersion("POSTGRESQL", "16") + "-alpine")
         .withDatabaseName("conformance")
         .withUsername("test")
         .withPassword("test");
 
     @Container
-    static final MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.0")
+    static final MySQLContainer<?> mysql = new MySQLContainer<>("mysql:" + engineVersion("MYSQL", "8.0"))
         .withDatabaseName("conformance")
         .withUsername("test")
         .withPassword("test");
 
-    private static final String OPENSEARCH_IMAGE = "opensearchproject/opensearch:3.5.0";
+    private static final String OPENSEARCH_IMAGE =
+        "opensearchproject/opensearch:" + engineVersion("OPENSEARCH", "3.5.0");
+
+    /**
+     * The version of an engine this test starts: {@code CEL2SQL_CONFORMANCE_<ENGINE>_VERSION} when
+     * it is set, as the suite's SPEC.md ("Tested engines") asks of a runner that starts its own
+     * engines, else the default. SQLite and DuckDB are the JDBC drivers' embedded engines, whose
+     * version is the dependency's.
+     */
+    private static String engineVersion(String engine, String fallback) {
+        String version = System.getenv("CEL2SQL_CONFORMANCE_" + engine + "_VERSION");
+        return version == null || version.isBlank() ? fallback : version.strip();
+    }
 
     private static Suite suite;
     private static ConformanceEngines engines;
