@@ -651,4 +651,26 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         writeArray.write();
         w.append(')');
     }
+
+    /** {@code ARRAY(SELECT CAST(e AS INT64) FROM UNNEST(JSON_VALUE_ARRAY(x)) AS e)}, {@code FLOAT64}. */
+    @Override
+    public void writeTypedJSONArray(StringBuilder w, SqlWriter writeArray, boolean isJSONB, String elemType)
+            throws ConversionException {
+        w.append("ARRAY(SELECT CAST(e AS ").append("DOUBLE".equals(elemType) ? "FLOAT64" : "INT64")
+            .append(") FROM UNNEST(");
+        writeJSONArrayInConcat(w, writeArray, isJSONB);
+        w.append(") AS e)");
+    }
+
+    /** True: a JSON list of numbers is a native array of its type (SPEC.md, "JSON lists"). */
+    @Override
+    public boolean supportsTypedJSONArrays() {
+        return true;
+    }
+
+    /** True: {@code x IN UNNEST(NULL)} is false (SPEC.md, "NULL lists in a concatenation"). */
+    @Override
+    public boolean concatenationMembershipNeedsGuard() {
+        return true;
+    }
 }

@@ -102,10 +102,11 @@ class Cel2SqlConformanceV022FormsTest {
             .isEqualTo("array_size(filter(string_list, x -> NOT (x <=> 'a'))) = 0");
         ConvertResult bound = Cel2Sql.convertParameterized(
             COMPILER.compile("size(string_list.filter(x, x != page.title + \"!\")) == 0").getAst(), options(SPARK));
-        assertThat(bound.sql()).isEqualTo("array_size(CASE WHEN forall(string_list, x -> (CASE WHEN "
-            + "concat(get_json_object(page, '$.title'), ?) IS NOT NULL THEN NOT (x <=> concat(get_json_object(page, "
-            + "'$.title'), ?)) END) IS NOT NULL) THEN filter(string_list, x -> CASE WHEN concat(get_json_object(page, "
-            + "'$.title'), ?) IS NOT NULL THEN NOT (x <=> concat(get_json_object(page, '$.title'), ?)) END) END) = ?");
-        assertThat(bound.parameters()).isEqualTo(List.of("!", "!", "!", "!", 0L));
+        // Suite v0.23.0: the single-pass aggregate(), the predicate written (and bound) once.
+        assertThat(bound.sql()).isEqualTo("array_size(aggregate(string_list, CAST(array() AS ARRAY<STRING>), "
+            + "(__result__, x) -> CASE CASE WHEN concat(get_json_object(page, '$.title'), ?) IS NOT NULL THEN "
+            + "NOT (x <=> concat(get_json_object(page, '$.title'), ?)) END WHEN TRUE THEN concat(__result__, array(x)) "
+            + "WHEN FALSE THEN __result__ END)) = ?");
+        assertThat(bound.parameters()).isEqualTo(List.of("!", "!", 0L));
     }
 }

@@ -908,6 +908,17 @@ public interface Dialect {
     }
 
     /**
+     * Writes an empty list literal that is a branch of a conditional, which takes its type from
+     * the other branches (cel2sql-conformance SPEC.md, "NULL lists in a concatenation"). The
+     * default is the empty array literal ({@code []}, {@code array()}, {@code JSON_ARRAY()});
+     * PostgreSQL writes {@code '{}'}, since {@code ARRAY[]} has no type there.
+     */
+    default void writeEmptyBranchArray(StringBuilder w) {
+        writeArrayLiteralOpen(w);
+        writeArrayLiteralClose(w);
+    }
+
+    /**
      * Writes an accessor of a duration {@code d}: its whole number of hours ({@code part}
      * {@code HOUR}), minutes ({@code MINUTE}), seconds ({@code SECOND}) or milliseconds
      * ({@code MILLISECOND}), truncated toward zero, not a field of it (cel2sql-conformance
@@ -981,11 +992,39 @@ public interface Dialect {
         return false;
     }
 
+    /**
+     * Whether membership in a concatenation away from the top is guarded by the concatenation's
+     * NULL test, as the dialect's form is false, not NULL, for a NULL list (cel2sql-conformance
+     * SPEC.md, "NULL lists in a concatenation"). The default is
+     * {@link #listColumnMembershipNeedsGuard}; BigQuery, whose {@code IN UNNEST(NULL)} is false,
+     * answers true too.
+     */
+    default boolean concatenationMembershipNeedsGuard() {
+        return listColumnMembershipNeedsGuard();
+    }
+
     /** Writes a list index expression with dynamic index. */
     void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException;
 
     /** Writes a constant list index (converts 0-indexed to dialect-appropriate). */
     void writeListIndexConst(StringBuilder w, SqlWriter writeArray, long index) throws ConversionException;
+
+    /**
+     * Writes an element of a list of strings, read as text (cel2sql-conformance SPEC.md, "Indexes
+     * into lists of strings on MySQL"). {@code writeIndex} is null for the literal {@code index};
+     * {@code column} is true where the list is a column or field. The default is
+     * {@link #writeListIndex} or {@link #writeListIndexConst}. MySQL, whose {@code JSON_EXTRACT}
+     * keeps a string's quotes, writes {@code l->>'$[0]'} for a column at a literal index and
+     * {@code JSON_UNQUOTE(JSON_EXTRACT(l, p))} otherwise.
+     */
+    default void writeTextListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex, long index,
+                                    boolean column) throws ConversionException {
+        if (writeIndex == null) {
+            writeListIndexConst(w, writeArray, index);
+        } else {
+            writeListIndex(w, writeArray, writeIndex);
+        }
+    }
 
     /**
      * Whether a list that is indexed is written in parentheses unless it is a variable or a
@@ -1051,7 +1090,12 @@ public interface Dialect {
      */
     default void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
             throws ConversionException {
-        writeJSONPathAccess(w, writeBase, path, false);
+        if (path.isEmpty()) {
+            // A list that is a JSON column or variable itself: labels->>0.
+            writeBase.write();
+        } else {
+            writeJSONPathAccess(w, writeBase, path, false);
+        }
         w.append("->>").append(index);
     }
 
@@ -1478,6 +1522,20 @@ public interface Dialect {
     }
 
     /**
+     * Writes a {@code filter()} whose predicate can fail, for a dialect that
+     * {@link #writesComprehensionsAsHigherOrderFunctions}: NULL if the predicate is NULL on any
+     * element, or the list is NULL, and otherwise the elements on which it is true
+     * (cel2sql-conformance SPEC.md, "Comprehensions on Spark"). The list and the predicate are
+     * each written once, so that nested filters grow linearly. {@code emptyArray} writes an
+     * empty array of the element type. The default fails.
+     */
+    default void writeFilterAggregate(StringBuilder w, SqlWriter writeList, SqlWriter emptyArray, String iterVar,
+                                      SqlWriter writePredicate) throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no higher-order function aggregate()");
+    }
+
+    /**
      * Writes an array held in JSON as an array value, the list of a higher-order function
      * ({@link #writesComprehensionsAsHigherOrderFunctions}): Spark
      * {@code from_json(x, 'ARRAY<STRING>')}. The default fails.
@@ -1507,6 +1565,37 @@ public interface Dialect {
             throws ConversionException {
         throw ConversionException.of("Unsupported dialect feature",
                 "the " + name() + " dialect has no concatenation with a list held in JSON");
+    }
+
+    /**
+     * Whether {@link #writeTypedJSONArray} can be written: PostgreSQL, DuckDB, BigQuery and Spark
+     * answer true. MySQL keeps JSON arrays, and SQLite's {@code json_each} gives numbers, so
+     * they read a JSON list of numbers as they read any JSON list. The default is false.
+     */
+    default boolean supportsTypedJSONArrays() {
+        return false;
+    }
+
+    /**
+     * Writes a list held in JSON whose declared element type is a number as a native array of
+     * that type, for membership (cel2sql-conformance SPEC.md, "JSON lists", JSON lists of
+     * numbers). {@code elemType} is {@code BIGINT} for {@code list<int>} and {@code DOUBLE} for
+     * {@code list<double>}; {@code writeArray} writes the list as JSON. Called only where
+     * {@link #supportsTypedJSONArrays} is true. The default refuses it.
+     */
+    default void writeTypedJSONArray(StringBuilder w, SqlWriter writeArray, boolean isJSONB, String elemType)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no native array of a JSON list of numbers");
+    }
+
+    /**
+     * Writes {@link #writeTypedJSONArray} as an operand of list concatenation. The default is
+     * {@link #writeTypedJSONArray}; DuckDB parenthesizes its cast, as it does the text form.
+     */
+    default void writeTypedJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB, String elemType)
+            throws ConversionException {
+        writeTypedJSONArray(w, writeArray, isJSONB, elemType);
     }
 
     /** Writes the UNNEST source for comprehensions. */
@@ -1601,6 +1690,18 @@ public interface Dialect {
      * conformance suite expects there.
      */
     default boolean readsJSONArrayComprehensionRangeAsText() {
+        return false;
+    }
+
+    /**
+     * Whether the alias of a comprehension over a list held in JSON names the column of the
+     * table function as well as its row, {@code AS page(page)}, where the iteration variable has
+     * the name of a variable: {@code jsonb_array_elements_text} names its column {@code value},
+     * and {@code page} alone would find the outer column (cel2sql-conformance SPEC.md, "JSON
+     * lists"). The alias is passed as {@code iterVar} to
+     * {@link #writeJSONArrayComprehensionSource}. The default is false; PostgreSQL answers true.
+     */
+    default boolean namesJSONElementColumn() {
         return false;
     }
 

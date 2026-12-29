@@ -293,6 +293,27 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(", '$[").append(index).append("]')");
     }
 
+    /**
+     * {@code string_list->>'$[0]'} for a column at a literal index ({@code ->>} follows only a
+     * column), {@code JSON_UNQUOTE(JSON_EXTRACT(l, p))} for any other list or index.
+     */
+    @Override
+    public void writeTextListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex, long index,
+                                   boolean column) throws ConversionException {
+        if (writeIndex == null && column) {
+            writeArray.write();
+            w.append("->>'$[").append(index).append("]'");
+            return;
+        }
+        w.append("JSON_UNQUOTE(");
+        if (writeIndex == null) {
+            writeListIndexConst(w, writeArray, index);
+        } else {
+            writeListIndex(w, writeArray, writeIndex);
+        }
+        w.append(')');
+    }
+
     @Override
     public void writeEmptyTypedArray(StringBuilder w, String typeName) {
         w.append("JSON_ARRAY()");

@@ -534,6 +534,25 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /**
+     * {@code aggregate(L, CAST(array() AS ARRAY<T>), (__result__, x) -> CASE p WHEN TRUE THEN
+     * concat(__result__, array(x)) WHEN FALSE THEN __result__ END)}: a NULL predicate on any
+     * element makes the accumulator NULL, and then every later step, so the result is NULL; so
+     * is the aggregate of a NULL list. The accumulator is named after CEL's own.
+     */
+    @Override
+    public void writeFilterAggregate(StringBuilder w, SqlWriter writeList, SqlWriter emptyArray, String iterVar,
+                                     SqlWriter writePredicate) throws ConversionException {
+        w.append("aggregate(");
+        writeList.write();
+        w.append(", ");
+        emptyArray.write();
+        w.append(", (__result__, ").append(iterVar).append(") -> CASE ");
+        writePredicate.write();
+        w.append(" WHEN TRUE THEN concat(__result__, array(").append(iterVar)
+            .append(")) WHEN FALSE THEN __result__ END)");
+    }
+
     @Override
     public void writeUnnest(StringBuilder w, SqlWriter writeSource) throws ConversionException {
         // The converter wraps this in subquery scaffolding. Spark uses EXPLODE for the
@@ -749,5 +768,20 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
             throws ConversionException {
         writeJSONArrayValue(w, writeArray);
+    }
+
+    /** {@code from_json(x, 'ARRAY<BIGINT>')}, {@code 'ARRAY<DOUBLE>'}. */
+    @Override
+    public void writeTypedJSONArray(StringBuilder w, SqlWriter writeArray, boolean isJSONB, String elemType)
+            throws ConversionException {
+        w.append("from_json(");
+        writeArray.write();
+        w.append(", 'ARRAY<").append(elemType).append(">')");
+    }
+
+    /** True: a JSON list of numbers is a native array of its type (SPEC.md, "JSON lists"). */
+    @Override
+    public boolean supportsTypedJSONArrays() {
+        return true;
     }
 }

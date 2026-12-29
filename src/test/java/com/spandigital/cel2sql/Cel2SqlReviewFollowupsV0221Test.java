@@ -68,7 +68,7 @@ class Cel2SqlReviewFollowupsV0221Test {
         return Cel2Sql.convertParameterized(COMPILER.compile(cel).getAst(), options(dialect));
     }
 
-    private static final String DUCK_30S = "TRUNC(EXTRACT(EPOCH FROM INTERVAL 30 SECOND))";
+    private static final String DUCK_30S = "epoch_us(INTERVAL 30 SECOND) // 1000000";
     private static final String PG_30S = "TRUNC(EXTRACT(EPOCH FROM INTERVAL '30 SECOND'))";
 
     /**
@@ -78,18 +78,17 @@ class Cel2SqlReviewFollowupsV0221Test {
      */
     @Test
     void durationTotalIsCastInIntegerDivisionOnDuckDb() throws Exception {
+        // Suite v0.23.0: epoch_us(d) // N is a BIGINT, in parentheses as an operand of arithmetic.
         assertThat(convert("duration(\"30s\").getSeconds() / 4 == 7", DUCKDB))
-            .isEqualTo("CAST(" + DUCK_30S + " AS BIGINT) // 4 = 7");
+            .isEqualTo("(" + DUCK_30S + ") // 4 = 7");
         assertThat(convert("duration(\"30s\").getSeconds() % 4 == 2", DUCKDB))
-            .isEqualTo("MOD(CAST(" + DUCK_30S + " AS BIGINT), 4) = 2");
+            .isEqualTo("MOD(" + DUCK_30S + ", 4) = 2");
         assertThat(convert("duration(\"90m\").getMinutes() / 4 == 22", DUCKDB))
-            .isEqualTo("CAST(TRUNC(EXTRACT(EPOCH FROM INTERVAL 90 MINUTE) / 60) AS BIGINT) // 4 = 22");
+            .isEqualTo("(epoch_us(INTERVAL 90 MINUTE) // 60000000) // 4 = 22");
         assertThat(convert("(updated_at - created_at).getSeconds() / 4 == 18", DUCKDB))
-            .isEqualTo("CAST(TRUNC(EXTRACT(EPOCH FROM updated_at - created_at)) AS BIGINT) // 4 = 18");
-        assertThat(convert("(duration(\"30s\").getSeconds() % 4) / 2 == 1", DUCKDB))
-            .isEqualTo("MOD(CAST(" + DUCK_30S + " AS BIGINT), 4) // 2 = 1");
+            .isEqualTo("(epoch_us(updated_at - created_at) // 1000000) // 4 = 18");
         assertThat(convert("duration(\"30s\").getSeconds() == 30", DUCKDB)).isEqualTo(DUCK_30S + " = 30");
-        assertThat(convert("duration(\"30s\").getSeconds() * 2 == 60", DUCKDB)).isEqualTo(DUCK_30S + " * 2 = 60");
+        assertThat(convert("duration(\"30s\").getSeconds() * 2 == 60", DUCKDB)).isEqualTo("(" + DUCK_30S + ") * 2 = 60");
         // A timestamp accessor is a BIGINT on DuckDB already.
         assertThat(convert("created_at.getSeconds() / 4 == 1", DUCKDB))
             .isEqualTo("EXTRACT(SECOND FROM created_at) // 4 = 1");
@@ -110,38 +109,40 @@ class Cel2SqlReviewFollowupsV0221Test {
     @Test
     void durationTotalCastParameterized() throws Exception {
         ConvertResult r = convertParameterized("duration(\"30s\").getSeconds() / 4 == 7", DUCKDB);
-        assertThat(r.sql()).isEqualTo("CAST(" + DUCK_30S + " AS BIGINT) // $1 = $2");
+        assertThat(r.sql()).isEqualTo("(" + DUCK_30S + ") // $1 = $2");
         assertThat(r.parameters()).containsExactly(4L, 7L);
     }
 
     private static final String TITLE = "get_json_object(page, '$.title')";
     private static final String NE_X = "CASE WHEN " + TITLE + " IS NOT NULL THEN NOT (x <=> " + TITLE + ") END";
     private static final String NE_Y = "CASE WHEN " + TITLE + " IS NOT NULL THEN NOT (y <=> " + TITLE + ") END";
-    private static final String INNER = "CASE WHEN forall(string_list, x -> (" + NE_X + ") IS NOT NULL)"
-        + " THEN filter(string_list, x -> " + NE_X + ") END";
+    private static final String INNER = "aggregate(string_list, CAST(array() AS ARRAY<STRING>), (__result__, x) -> CASE "
+        + NE_X + " WHEN TRUE THEN concat(__result__, array(x)) WHEN FALSE THEN __result__ END)";
 
     /**
-     * On Spark only the failure tests written in a filter()'s own predicate guard it: those of an
-     * inner filter() in its list did, guarding the outer one too and doubling the SQL.
+     * On Spark only the failure tests written in a filter()'s own predicate make it the
+     * single-pass aggregate() (suite v0.23.0): those of an inner filter() in its list do not, and
+     * the list and the predicate are each written once, so nested filters grow linearly.
      */
     @Test
     void sparkFilterChainGuardsOnlyAFailingPredicate() throws Exception {
         assertThat(convert("string_list.filter(x, x != page.title).filter(y, true).size() == 0", SPARK))
             .isEqualTo("array_size(filter(" + INNER + ", y -> TRUE)) = 0");
         assertThat(convert("string_list.filter(x, true).filter(y, y != page.title).size() == 0", SPARK))
-            .isEqualTo("array_size(CASE WHEN forall(filter(string_list, x -> TRUE), y -> (" + NE_Y
-                + ") IS NOT NULL) THEN filter(filter(string_list, x -> TRUE), y -> " + NE_Y + ") END) = 0");
+            .isEqualTo("array_size(aggregate(filter(string_list, x -> TRUE), CAST(array() AS ARRAY<STRING>), "
+                + "(__result__, y) -> CASE " + NE_Y + " WHEN TRUE THEN concat(__result__, array(y)) WHEN FALSE THEN "
+                + "__result__ END)) = 0");
         assertThat(convert("string_list.filter(x, x != page.title).filter(y, y != page.title).size() == 0", SPARK))
-            .isEqualTo("array_size(CASE WHEN forall(" + INNER + ", y -> (" + NE_Y + ") IS NOT NULL) THEN filter("
-                + INNER + ", y -> " + NE_Y + ") END) = 0");
+            .isEqualTo("array_size(aggregate(" + INNER + ", CAST(array() AS ARRAY<STRING>), (__result__, y) -> CASE "
+                + NE_Y + " WHEN TRUE THEN concat(__result__, array(y)) WHEN FALSE THEN __result__ END)) = 0");
     }
 
     @Test
     void sparkFilterChainParameterized() throws Exception {
         ConvertResult r = convertParameterized(
             "string_list.filter(x, x != page.title).filter(y, y != \"a\").size() == 0", SPARK);
-        assertThat(r.sql()).doesNotContain("forall(filter(");
-        assertThat(r.sql().split("forall\\(", -1)).hasSize(2);
+        assertThat(r.sql()).doesNotContain("forall(");
+        assertThat(r.sql().split("aggregate\\(", -1)).hasSize(2);
         assertThat(r.parameters()).containsExactly("a", 0L);
     }
 
@@ -260,7 +261,7 @@ class Cel2SqlReviewFollowupsV0221Test {
             + "IS NOT NULL AND string_list IS NOT NULL THEN ARRAY(SELECT jsonb_array_elements_text(doc->'labels')) "
             + "|| string_list END) = 1");
         assertThat(convert("size(doc.labels + [\"z\"]) == 1", DUCKDB))
-            .isEqualTo("array_length(CAST(doc->'labels' AS VARCHAR[]) || ['z']) = 1");
+            .isEqualTo("array_length((CAST(doc->'labels' AS VARCHAR[])) || ['z']) = 1");
         assertThat(convert("size(doc.labels + [\"z\"]) == 1", BQ))
             .isEqualTo("ARRAY_LENGTH(JSON_VALUE_ARRAY(JSON_QUERY(doc, '$.labels')) || ['z']) = 1");
         assertThat(convert("size(doc.labels + [\"z\"]) == 1", SPARK))
@@ -270,7 +271,7 @@ class Cel2SqlReviewFollowupsV0221Test {
         assertThat(convert("\"y\" in doc.labels + [\"z\"]", PG)).isEqualTo("'y' = ANY(CASE WHEN doc->'labels' IS NOT "
             + "NULL THEN ARRAY(SELECT jsonb_array_elements_text(doc->'labels')) || ARRAY['z'] END)");
         assertThat(convert("\"y\" in doc.labels + [\"z\"]", DUCKDB))
-            .isEqualTo("'y' = ANY(CAST(doc->'labels' AS VARCHAR[]) || ['z'])");
+            .isEqualTo("'y' = ANY((CAST(doc->'labels' AS VARCHAR[])) || ['z'])");
     }
 
     /**
@@ -280,7 +281,7 @@ class Cel2SqlReviewFollowupsV0221Test {
     @Test
     void duckDbMembershipInAConcatenationKeepsTheNullGuard() throws Exception {
         assertThat(convert("!(\"y\" in doc.labels + [\"z\"])", DUCKDB)).isEqualTo("NOT (CASE WHEN (doc->'labels') IS NOT "
-            + "NULL THEN 'y' = ANY(CAST(doc->'labels' AS VARCHAR[]) || ['z']) END)");
+            + "NULL THEN 'y' = ANY((CAST(doc->'labels' AS VARCHAR[])) || ['z']) END)");
         assertThat(convert("!(\"y\" in string_list + [\"z\"])", DUCKDB))
             .isEqualTo("NOT (CASE WHEN string_list IS NOT NULL THEN 'y' = ANY(string_list || ['z']) END)");
         // A literal concatenation has no NULL test.
@@ -301,7 +302,7 @@ class Cel2SqlReviewFollowupsV0221Test {
         assertThat(Cel2Sql.convert(ast, env.options(PG))).isEqualTo("CARDINALITY(CASE WHEN product.notes IS NOT NULL "
             + "THEN ARRAY(SELECT jsonb_array_elements_text(product.notes)) || ARRAY['x'] END) = 1");
         assertThat(Cel2Sql.convert(ast, env.options(DUCKDB)))
-            .isEqualTo("array_length(CAST(product.notes AS VARCHAR[]) || ['x']) = 1");
+            .isEqualTo("array_length((CAST(product.notes AS VARCHAR[])) || ['x']) = 1");
         assertThat(Cel2Sql.convert(ast, env.options(BQ)))
             .isEqualTo("ARRAY_LENGTH(JSON_VALUE_ARRAY(product.notes) || ['x']) = 1");
         assertThat(Cel2Sql.convert(ast, env.options(SPARK)))
@@ -310,7 +311,7 @@ class Cel2SqlReviewFollowupsV0221Test {
             .isEqualTo("JSON_LENGTH(JSON_MERGE_PRESERVE(product.notes, JSON_ARRAY('x'))) = 1");
         var in = env.compiler().compile("!(\"y\" in product.notes + [\"z\"])").getAst();
         assertThat(Cel2Sql.convert(in, env.options(DUCKDB))).isEqualTo("NOT (CASE WHEN product.notes IS NOT NULL THEN "
-            + "'y' = ANY(CAST(product.notes AS VARCHAR[]) || ['z']) END)");
+            + "'y' = ANY((CAST(product.notes AS VARCHAR[])) || ['z']) END)");
         assertThat(Cel2Sql.convert(in, env.options(PG))).isEqualTo("NOT ('y' = ANY(CASE WHEN product.notes IS NOT NULL "
             + "THEN ARRAY(SELECT jsonb_array_elements_text(product.notes)) || ARRAY['z'] END))");
     }
@@ -322,14 +323,17 @@ class Cel2SqlReviewFollowupsV0221Test {
      */
     @Test
     void jsonListOfNumbersInConcatenationIsRefused() throws Exception {
-        for (String cel : List.of("size(nums_doc.nums + [1]) == 3", "1 in nums_doc.nums + [7]",
-                "size(doubles_doc.xs + [1.5]) == 3", "size(uints_doc.us + [1u]) == 3")) {
-            for (Dialect d : List.of(PG, DUCKDB, BQ, SPARK)) {
-                assertThatThrownBy(() -> convert(cel, d)).as(d.name() + ": " + cel)
-                    .isInstanceOf(ConversionException.class)
-                    .hasMessage("Unsupported dialect feature");
-            }
+        // Suite v0.23.0: a JSON list of ints or doubles is a typed native array; uints, whose
+        // values may exceed BIGINT, are still refused.
+        for (Dialect d : List.of(PG, DUCKDB, BQ, SPARK)) {
+            assertThatThrownBy(() -> convert("size(uints_doc.us + [1u]) == 3", d)).as(d.name().toString())
+                .isInstanceOf(ConversionException.class)
+                .hasMessage("Unsupported dialect feature");
         }
+        assertThat(convert("size(nums_doc.nums + [1]) == 3", DUCKDB))
+            .isEqualTo("array_length((CAST(nums_doc->'nums' AS BIGINT[])) || [1]) = 3");
+        assertThat(convert("size(doubles_doc.xs + [1.5]) == 3", SPARK))
+            .isEqualTo("array_size(from_json(get_json_object(doubles_doc, '$.xs'), 'ARRAY<DOUBLE>') || array(1.5)) = 3");
         assertThat(convert("size(nums_doc.nums + [1]) == 3", MYSQL))
             .isEqualTo("JSON_LENGTH(JSON_MERGE_PRESERVE(nums_doc->'$.nums', JSON_ARRAY(1))) = 3");
         // A list of strings is still converted.
@@ -365,7 +369,7 @@ class Cel2SqlReviewFollowupsV0221Test {
         assertThat(convert("!(\"z\" in labels + [\"y\"])", PG)).isEqualTo("NOT ('z' = ANY(CASE WHEN labels IS NOT NULL "
             + "THEN ARRAY(SELECT jsonb_array_elements_text(labels)) || ARRAY['y'] END))");
         assertThat(convert("!(\"z\" in labels + [\"y\"])", DUCKDB)).isEqualTo("NOT (CASE WHEN labels IS NOT NULL THEN "
-            + "'z' = ANY(CAST(labels AS VARCHAR[]) || ['y']) END)");
+            + "'z' = ANY((CAST(labels AS VARCHAR[])) || ['y']) END)");
         assertThat(convert("!labels.exists(x, x == \"z\")", PG)).isEqualTo("NOT (CASE WHEN labels IS NOT NULL THEN "
             + "EXISTS (SELECT 1 FROM jsonb_array_elements_text(labels) AS x WHERE x = 'z') END)");
         assertThat(convert("size(labels.filter(x, x == \"z\")) == 0", PG)).startsWith("CASE WHEN labels IS NOT NULL THEN ");

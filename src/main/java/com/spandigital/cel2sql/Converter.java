@@ -283,6 +283,12 @@ class Converter {
     // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
     // which an exists() over a list held in a field has no value (SPEC.md, "Conditionals").
     private int valueDepth;
+    /**
+     * True while the NULL test of a concatenation that holds a membership test away from the top
+     * is built: there every list column is tested, on BigQuery too, as the suite's
+     * {@code arrays/concatenation_nested_conditional_membership_negated} pins.
+     */
+    private boolean testsEveryListColumn;
     /** The length of the bound values, as text, that {@link #checkOutputLength} counts. */
     private long boundLength;
 
@@ -1082,7 +1088,7 @@ class Converter {
             throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
                     "division by zero: the divisor of " + (modulo ? "%" : "/") + " is the literal 0");
         }
-        boolean uint = isJSONUint(lhs) || isJSONUint(rhs);
+        boolean uint = containsJSONUint(lhs) || containsJSONUint(rhs);
         if (uint && !modulo && !dialect.supportsJSONUintDivision()) {
             throw unsupportedFeature("the division of a JSON uint is not supported by the "
                     + dialect.name() + " dialect, whose integer quotient of an exact type wraps around");
@@ -1194,6 +1200,34 @@ class Converter {
     private boolean isJSONUint(CelExpr expr) {
         CelType type = getType(expr);
         return type != null && type.kind() == CelKind.UINT && isJSONInt(expr);
+    }
+
+    /** Memo of {@link #containsJSONUint}, by expression id, so that it is linear overall. */
+    private final Map<Long, Boolean> jsonUintArithmetic = new HashMap<>();
+
+    /**
+     * Whether {@code expr} is a JSON uint ({@link #isJSONUint}) or {@code +}, {@code -} or
+     * {@code *} of uints with one in an operand: a JSON uint keeps its exact type through that
+     * arithmetic, so a division of it is the exact one (cel2sql-conformance SPEC.md, "JSON
+     * uints", Through arithmetic).
+     */
+    private boolean containsJSONUint(CelExpr expr) {
+        if (isJSONUint(expr)) return true;
+        CelType type = getType(expr);
+        if (type == null || type.kind() != CelKind.UINT || expr.getKind() != Kind.CALL) return false;
+        String fun = expr.call().function();
+        if (!ADD.equals(fun) && !SUBTRACT.equals(fun) && !MULTIPLY.equals(fun)) return false;
+        Boolean known = jsonUintArithmetic.get(expr.id());
+        if (known != null) return known;
+        boolean found = false;
+        for (CelExpr arg : expr.call().args()) {
+            if (containsJSONUint(arg)) {
+                found = true;
+                break;
+            }
+        }
+        jsonUintArithmetic.put(expr.id(), found);
+        return found;
     }
 
     /**
@@ -1851,6 +1885,17 @@ class Converter {
             writeListConcat(expr, lhs, rhs);
             return;
         }
+        // A list and a JSON list whose type says nothing of its elements (a dyn JSON variable or
+        // a dyn value under a JSON column): a concatenation, refused where the dialect converts a
+        // JSON list to a native array, which needs an element type (SPEC.md, "JSON lists").
+        if ((isListType(lhsType) && isUntypedJSONList(rhs)) || (isListType(rhsType) && isUntypedJSONList(lhs))) {
+            if (dialect.jsonArrayInConcatIsText()) {
+                throw unsupportedFeature("a concatenation with a JSON list whose elements have no declared type "
+                        + "is not supported by the " + dialect.name() + " dialect");
+            }
+            writeListConcat(expr, lhs, rhs);
+            return;
+        }
 
         // Regular arithmetic addition
         visitCallBinary(expr);
@@ -1942,6 +1987,12 @@ class Converter {
             // jsonb || text[]); the concatenation's NULL test guards it. Those elements are text:
             // a list of numbers would be text[] || integer[], so it is refused where the dialect
             // converts the list.
+            String typed = typedJSONArrayElement(kept);
+            if (typed != null) {
+                // A JSON list of numbers is a native array of its type (SPEC.md, "JSON lists").
+                dialect.writeTypedJSONArrayInConcat(str, () -> visitJSONArray(kept), isJSONBValue(kept), typed);
+                return;
+            }
             if (dialect.jsonArrayInConcatIsText() && getType(kept) instanceof ListType listType
                     && listType.elemType().kind() != CelKind.STRING && listType.elemType().kind() != CelKind.DYN) {
                 throw unsupportedFeature("a concatenation with a list of " + listType.elemType().name()
@@ -1956,6 +2007,23 @@ class Converter {
         } else {
             visitMaybeNested(concat, operand);
         }
+    }
+
+    /**
+     * The native element type, {@code BIGINT} or {@code DOUBLE}, of a list held in JSON whose
+     * declared element type is a number ({@code map<string,list<int>>}), where the dialect reads
+     * such a list as a native array ({@link Dialect#supportsTypedJSONArrays}); else null.
+     */
+    private String typedJSONArrayElement(CelExpr list) {
+        if (!dialect.supportsTypedJSONArrays() || !isJSONArrayValue(list)
+                || !(getType(list) instanceof ListType listType)) {
+            return null;
+        }
+        return switch (listType.elemType().kind()) {
+            case INT -> "BIGINT";
+            case DOUBLE -> "DOUBLE";
+            default -> null;
+        };
     }
 
     /**
@@ -2205,6 +2273,12 @@ class Converter {
         }
         if (isIntLiteral(branch) && !isIntLiteral(other)) {
             dialect.writeConditionalIntLiteral(str, () -> visit(branch));
+            return;
+        }
+        if (isEmptyListLiteral(branch) && !isEmptyListLiteral(other)) {
+            // Typed by the other branch: '{}' on PostgreSQL, [] elsewhere (SPEC.md, "NULL lists
+            // in a concatenation").
+            dialect.writeEmptyBranchArray(str);
             return;
         }
         visit(branch);
@@ -2473,6 +2547,9 @@ class Converter {
         } else {
             // Check for JSON array access
             if (shouldUseJSONPath(operand)) {
+                if (writeJSONListElement(operand, index)) {
+                    return;
+                }
                 // JSON array: operand->index
                 visit(operand);
                 str.append("->");
@@ -2493,6 +2570,9 @@ class Converter {
         if (tf != null) {
             FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
             if (fieldSchema != null && (fieldSchema.isJSON() || fieldSchema.isJSONB())) {
+                if (writeJSONListElement(operand, index)) {
+                    return;
+                }
                 // JSON array index: operand->index
                 visit(operand);
                 str.append("->");
@@ -2528,10 +2608,55 @@ class Converter {
                 dialect.writeJSONListIndex(str, () -> visit(root), path, idx);
                 return;
             }
+            if (hasTextElements(operand)) {
+                dialect.writeTextListIndex(str, () -> visitListIndexOperand(operand), null, idx,
+                        operand.getKind() == Kind.IDENT || operand.getKind() == Kind.SELECT);
+                return;
+            }
             dialect.writeListIndexConst(str, () -> visitListIndexOperand(operand), idx);
+        } else if (hasTextElements(operand)) {
+            dialect.writeTextListIndex(str, () -> visitListIndexOperand(operand), () -> visit(index), 0,
+                    operand.getKind() == Kind.IDENT || operand.getKind() == Kind.SELECT);
         } else {
             dialect.writeListIndex(str, () -> visitListIndexOperand(operand), () -> visit(index));
         }
+    }
+
+    /**
+     * Whether the elements of the list {@code operand} are strings, or of unknown type ({@code dyn},
+     * as of a {@code map()} over a JSON list), so that an element is read as text (SPEC.md,
+     * "Indexes into lists of strings on MySQL"). An element that is a list, or a number, is not.
+     */
+    private boolean hasTextElements(CelExpr operand) {
+        if (!(getType(operand) instanceof ListType listType)) return false;
+        CelKind kind = listType.elemType().kind();
+        return kind == CelKind.STRING || kind == CelKind.DYN;
+    }
+
+    /**
+     * Writes {@code operand[index]} for a list held in JSON whose type says nothing of its
+     * elements (a {@code dyn} JSON variable, a repeated JSON column, a {@code dyn} value under a
+     * JSON column) and an integer literal index: a step of the path, read as text, by
+     * {@link Dialect#writeJSONListIndex}, {@code labels->>0}; compared with a number it is made a
+     * number by the comparison (cel2sql-conformance SPEC.md, "JSON lists"). Returns false, having
+     * written nothing, for any other index.
+     */
+    private boolean writeJSONListElement(CelExpr operand, CelExpr index) throws ConversionException {
+        if (index.getKind() != Kind.CONSTANT || index.constant().getKind() != CelConstant.Kind.INT64_VALUE
+                || index.constant().int64Value() < 0) {
+            return false;
+        }
+        long idx = index.constant().int64Value();
+        List<String> path = new ArrayList<>();
+        CelExpr base = operand;
+        while (base.getKind() == Kind.SELECT && !base.select().testOnly() && shouldUseJSONPath(base)) {
+            dialect.validateFieldName(base.select().field());
+            path.add(0, base.select().field());
+            base = base.select().operand();
+        }
+        CelExpr root = base;
+        dialect.writeJSONListIndex(str, () -> visit(root), path, idx);
+        return true;
     }
 
     /**
@@ -2544,7 +2669,10 @@ class Converter {
     private void visitListIndexOperand(CelExpr operand) throws ConversionException {
         boolean operator = operand.getKind() == Kind.CALL && !INDEX.equals(operand.call().function())
                 && isBinaryOrTernaryOperator(operand.call().function());
-        boolean parens = operator || (dialect.parenthesizesListIndexOperand()
+        // An index of an index takes its subscript after the first: (ARRAY[ARRAY['a']])[1][1],
+        // as (...)[1] of a two-dimensional array is NULL on PostgreSQL (SPEC.md, "Lists of lists").
+        boolean subscript = operand.getKind() == Kind.CALL && INDEX.equals(operand.call().function());
+        boolean parens = operator || (dialect.parenthesizesListIndexOperand() && !subscript
                 && operand.getKind() != Kind.IDENT && operand.getKind() != Kind.SELECT);
         if (!parens) {
             int start = str.length();
@@ -2663,9 +2791,17 @@ class Converter {
         // Membership in a concatenation away from the top, where the dialect's form is false for
         // a NULL list (DuckDB's = ANY(NULL)), and its || takes a NULL list to NULL: guarded by
         // the concatenation's NULL test, as a list column is.
-        if (!top && dialect.listColumnMembershipNeedsGuard() && collection.getKind() == Kind.CALL
+        if (!top && dialect.concatenationMembershipNeedsGuard() && collection.getKind() == Kind.CALL
                 && ADD.equals(collection.call().function()) && isListType(collectionType)) {
-            SqlWriter test = nullTest(collection);
+            // nullTest decides which operands have a test when it is called, so the flag is
+            // needed only around the call.
+            testsEveryListColumn = true;
+            SqlWriter test;
+            try {
+                test = nullTest(collection);
+            } finally {
+                testsEveryListColumn = false;
+            }
             if (test != null) {
                 str.append("CASE WHEN ");
                 test.write();
@@ -2731,6 +2867,8 @@ class Converter {
     private void visitMembershipList(CelExpr collection) throws ConversionException {
         if (collection.getKind() == Kind.CALL && CONDITIONAL.equals(collection.call().function())) {
             if (!dialect.supportsConditionalListMembership()) {
+                // Written first, so that a conditional nested too deep fails with the limit.
+                visit(collection);
                 throw unsupportedFeature("membership in a conditional of lists is not supported by the "
                     + dialect.name() + " dialect");
             }
@@ -2789,8 +2927,12 @@ class Converter {
                 SqlWriter writeArray = shouldUseJSONPath(collection) && collection.getKind() == Kind.SELECT
                         ? () -> visitJSONSelect(collection, false)
                         : () -> visit(collection);
+                String typed = typedJSONArrayElement(collection);
                 SqlWriter writeForm = () -> writeJSONListGuarded(in, elem, collection, top, () -> {
-                    if (isJSONValueElement(elem)) {
+                    if (typed != null) {
+                        writeArrayMembership(in, elem,
+                                () -> dialect.writeTypedJSONArray(str, writeArray, isJSONB, typed));
+                    } else if (isJSONValueElement(elem)) {
                         dialect.writeJSONValueInJSONArray(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
                     } else {
                         dialect.writeJSONArrayMembership(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
@@ -2811,10 +2953,16 @@ class Converter {
             }
         }
 
-        // If no schema found, try nested JSON access
-        if (isNestedJSONAccess(collection)) {
+        // If no schema found, try nested JSON access, or a dyn JSON variable that holds a list,
+        // read as a list under a key is with the column in place of the path (SPEC.md, "JSON
+        // lists").
+        if (isNestedJSONAccess(collection) || isDynJSONVariable(collection)) {
+            String typed = typedJSONArrayElement(collection);
             writeJSONListGuarded(in, elem, collection, top, () -> {
-                if (isJSONValueElement(elem)) {
+                if (typed != null) {
+                    writeArrayMembership(in, elem, () -> dialect.writeTypedJSONArray(str,
+                            () -> visitJSONSelect(collection, false), isJSONBValue(collection), typed));
+                } else if (isJSONValueElement(elem)) {
                     dialect.writeJSONValueInJSONArray(str, null, () -> visitInElement(in, elem),
                             () -> visit(collection));
                 } else {
@@ -2861,7 +3009,33 @@ class Converter {
      * missing; not a JSON column itself ({@code product.tags}).
      */
     private boolean isJSONKeyList(CelExpr expr) {
-        return expr.getKind() == Kind.SELECT && !expr.select().testOnly() && shouldUseJSONPath(expr);
+        return (expr.getKind() == Kind.SELECT && !expr.select().testOnly() && shouldUseJSONPath(expr))
+                || isDynJSONVariable(expr);
+    }
+
+    /**
+     * Whether {@code expr} is a JSON value of CEL type {@code dyn} that may be a list: a
+     * {@code dyn} JSON variable ({@link #isDynJSONVariable}) or a {@code dyn} value reached
+     * through a JSON column or variable.
+     */
+    private boolean isUntypedJSONList(CelExpr expr) {
+        CelType type = getType(expr);
+        if (type == null || type.kind() != CelKind.DYN) return false;
+        return isDynJSONVariable(expr) || (expr.getKind() == Kind.SELECT && shouldUseJSONPath(expr));
+    }
+
+    /**
+     * Whether {@code expr} is a {@code dyn} JSON variable (an identifier named to
+     * {@code withJsonVariables} whose CEL type is {@code dyn}) not hidden by an iteration
+     * variable. As a list it is read as a list under a key is, the column in place of the path,
+     * and it may be NULL (cel2sql-conformance SPEC.md, "JSON lists").
+     */
+    private boolean isDynJSONVariable(CelExpr expr) {
+        if (expr.getKind() != Kind.IDENT) return false;
+        String name = expr.ident().name();
+        CelType type = getType(expr);
+        return jsonVariables.contains(name) && !iterVars.contains(name)
+                && type != null && type.kind() == CelKind.DYN;
     }
 
     /**
@@ -2870,7 +3044,11 @@ class Converter {
      * as a comparison operand, in parentheses.
      */
     private void writeJSONKeyListGuard(CelExpr list) throws ConversionException {
-        visitJSONSelect(list, false, true);
+        if (list.getKind() == Kind.IDENT) {
+            visit(list);
+        } else {
+            visitJSONSelect(list, false, true);
+        }
         str.append(" IS NOT NULL");
     }
 
@@ -4919,7 +5097,7 @@ class Converter {
         }
         CelType type = getType(range);
         return type != null && type.kind() == CelKind.DYN
-                && range.getKind() == Kind.SELECT && shouldUseJSONPath(range);
+                && ((range.getKind() == Kind.SELECT && shouldUseJSONPath(range)) || isDynJSONVariable(range));
     }
 
     /** Whether {@code expr} selects a field of the variable {@code name}, {@code name.f}, anywhere in it. */
@@ -5172,7 +5350,10 @@ class Converter {
      *       {@code CASE WHEN forall(L, x -> (p) IS NOT NULL) THEN array_size(filter(L, x -> p)) = 1 END},
      *       NULL unless {@code p} is not NULL on every element; the {@code forall()} is NULL for a
      *       NULL list, so it takes no guard.</li>
-     *   <li>{@code transform(L, x -> e)} and {@code filter(L, x -> p)}.</li>
+     *   <li>{@code transform(L, x -> e)} and {@code filter(L, x -> p)}; a {@code filter()}
+     *       whose predicate has a failure test, or reads a field of an element of a list of
+     *       objects, is {@link Dialect#writeFilterAggregate}, the list and the predicate each
+     *       written once.</li>
      * </ul>
      *
      * <p>{@code exists()}, {@code forall()}, {@code filter()} and {@code transform()} of a NULL
@@ -5242,42 +5423,37 @@ class Converter {
             }
             case FILTER -> {
                 CelExpr predicate = extractFilterPredicate(comp.loopStep());
-                SqlWriter body = () -> visitConditionWithElement(iterVar, predicate, true);
                 // Only the failure tests written in the predicate count: those of the list it
-                // filters (an inner filter(), guarded already) do not.
+                // filters (an inner filter()) do not. The list and the predicate are written
+                // once, and their text kept, so that nested filters are written in linear time.
                 int[] predicateTests = {0};
-                SqlWriter countedBody = () -> {
+                int[] at = new int[4];
+                int start = str.length();
+                dialect.writeHigherOrderFunction(str, "filter", () -> {
+                    at[0] = str.length();
+                    writeList.write();
+                    at[1] = str.length();
+                }, iterVar, lambdaBody(iterVar, false, () -> {
                     int before = failureTestsWritten;
-                    body.write();
+                    at[2] = str.length();
+                    visitConditionWithElement(iterVar, predicate, true);
+                    at[3] = str.length();
                     predicateTests[0] += failureTestsWritten - before;
-                };
-                SqlWriter writeFilter = () -> dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
-                        lambdaBody(iterVar, false, countedBody));
+                }));
                 // filter() drops an element on which the predicate is NULL, where CEL fails: where
                 // the predicate has a failure test, or reads a field of an element of a list of
-                // objects, the filter is taken only where the predicate is decided on every
-                // element (SPEC.md, "Comprehensions on Spark"). Whether it has a test is known
-                // once it is written, so it is written, and if so written again in the guard, its
-                // parameters bound again.
-                int start = str.length();
-                int params = parameters.size();
-                int savedParamCount = paramCount;
-                writeFilter.write();
+                // objects, the filter is the single-pass aggregate() that is NULL unless the
+                // predicate is decided on every element (SPEC.md, "Comprehensions on Spark").
                 if (jsonElementsOf(comp) == null && predicateTests[0] == 0) {
                     return;
                 }
+                String listSql = str.substring(at[0], at[1]);
+                String predicateSql = str.substring(at[2], at[3]);
                 str.setLength(start);
-                parameters.subList(params, parameters.size()).clear();
-                paramCount = savedParamCount;
-                str.append("CASE WHEN ");
-                dialect.writeHigherOrderFunction(str, "forall", writeList, iterVar, lambdaBody(iterVar, false, () -> {
-                    str.append('(');
-                    body.write();
-                    str.append(") IS NOT NULL");
-                }));
-                str.append(" THEN ");
-                writeFilter.write();
-                str.append(" END");
+                String elemType = isJSONArrayRange(range) ? "TEXT"
+                        : getType(range) instanceof ListType lt ? celTypeToSqlTypeName(lt.elemType()) : "TEXT";
+                dialect.writeFilterAggregate(str, () -> str.append(listSql),
+                        () -> dialect.writeEmptyTypedArray(str, elemType), iterVar, () -> str.append(predicateSql));
             }
             default -> throw new ConversionException(
                     ErrorMessages.UNSUPPORTED_COMPREHENSION, "unsupported comprehension pattern");
@@ -5382,7 +5558,7 @@ class Converter {
         // l + [] is l: its empty literal operands are left out before it is classified.
         CelExpr list = withoutEmptyListOperands(written);
         return isJSONKeyList(list) || isRepeatedJSONField(list) || isJSONListVariable(list)
-                || (isNativeListColumn(list) && dialect.listColumnsCanBeNull());
+                || (isNativeListColumn(list) && (dialect.listColumnsCanBeNull() || testsEveryListColumn));
     }
 
     /**
@@ -5602,14 +5778,27 @@ class Converter {
                 }
             };
             Boolean jsonb = jsonElementVars.get(iterVar);
+            // Where the iteration variable has the name of a variable, the alias names the
+            // column of the table function too, jsonb_array_elements_text(...) AS page(page), as
+            // page would otherwise find the outer page (SPEC.md, "JSON lists").
+            String alias = dialect.namesJSONElementColumn() && namesVariable(iterVar)
+                    ? iterVar + "(" + iterVar + ")" : iterVar;
             if (jsonb != null) {
-                dialect.writeJSONArrayComprehensionSource(str, writeArray, jsonb, false, iterVar);
+                dialect.writeJSONArrayComprehensionSource(str, writeArray, jsonb, false, alias);
             } else {
-                dialect.writeJSONArrayComprehensionSource(str, writeArray, isJSONBValue(iterRange), iterVar);
+                dialect.writeJSONArrayComprehensionSource(str, writeArray, isJSONBValue(iterRange), alias);
             }
             return;
         }
         dialect.writeComprehensionSource(str, () -> visit(iterRange), iterVar);
+    }
+
+    /**
+     * Whether {@code name} is the name of a variable this converter knows of: a JSON variable or a
+     * row-typed variable, whose schema names it.
+     */
+    private boolean namesVariable(String name) {
+        return jsonVariables.contains(name) || (schemas != null && schemas.containsKey(name));
     }
 
     /**
