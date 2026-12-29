@@ -294,6 +294,19 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("'))");
     }
 
+    /** {@code is_variant_null(variant_get(parse_json(slots), '$[0]'))}: one path, the index in it. */
+    @Override
+    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
+                                             boolean isJSONB) throws ConversionException {
+        w.append("is_variant_null(variant_get(parse_json(");
+        writeBase.write();
+        w.append("), '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]'))");
+    }
+
     /** {@code NOT (x <=> v)}: {@code <=>} is the null-safe equality (SPEC.md, "NULL columns"). */
     @Override
     public void writeNullSafeNotEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
@@ -538,19 +551,28 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
      * {@code aggregate(L, CAST(array() AS ARRAY<T>), (__result__, x) -> CASE p WHEN TRUE THEN
      * concat(__result__, array(x)) WHEN FALSE THEN __result__ END)}: a NULL predicate on any
      * element makes the accumulator NULL, and then every later step, so the result is NULL; so
-     * is the aggregate of a NULL list. The accumulator is named after CEL's own.
+     * is the aggregate of a NULL list. The accumulator is named after CEL's own, or the first
+     * free name after it, as the converter chooses.
      */
     @Override
-    public void writeFilterAggregate(StringBuilder w, SqlWriter writeList, SqlWriter emptyArray, String iterVar,
-                                     SqlWriter writePredicate) throws ConversionException {
+    public void writeFilterAggregate(StringBuilder w, SqlWriter writeList, SqlWriter emptyArray, String accumulator,
+                                     String iterVar, SqlWriter writePredicate) throws ConversionException {
         w.append("aggregate(");
         writeList.write();
         w.append(", ");
         emptyArray.write();
-        w.append(", (__result__, ").append(iterVar).append(") -> CASE ");
+        w.append(", (").append(accumulator).append(", ").append(iterVar).append(") -> CASE ");
         writePredicate.write();
-        w.append(" WHEN TRUE THEN concat(__result__, array(").append(iterVar)
-            .append(")) WHEN FALSE THEN __result__ END)");
+        w.append(" WHEN TRUE THEN concat(").append(accumulator).append(", array(").append(iterVar)
+            .append(")) WHEN FALSE THEN ").append(accumulator).append(" END)");
+    }
+
+    /** {@code slice(L, 1, 0)}: no element of {@code L} from the first, NULL for a NULL {@code L}. */
+    @Override
+    public void writeEmptyArrayLike(StringBuilder w, SqlWriter writeList) throws ConversionException {
+        w.append("slice(");
+        writeList.write();
+        w.append(", 1, 0)");
     }
 
     @Override

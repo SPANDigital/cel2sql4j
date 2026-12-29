@@ -29,6 +29,7 @@ public final class ConvertOptions {
     private Dialect dialect;
     private Set<String> jsonVariables;
     private Map<String, String> columnAliases;
+    private Set<String> variables;
     private int paramStartIndex;
 
     private ConvertOptions() {
@@ -37,6 +38,7 @@ public final class ConvertOptions {
         this.maxOutputLength = DEFAULT_MAX_OUTPUT_LENGTH;
         this.jsonVariables = Collections.emptySet();
         this.columnAliases = Collections.emptyMap();
+        this.variables = Collections.emptySet();
         this.paramStartIndex = 1;
     }
 
@@ -119,6 +121,26 @@ public final class ConvertOptions {
     }
 
     /**
+     * Declares the names of the variables of the CEL environment the expression was compiled in.
+     * The converter knows of the variables an expression uses, the JSON variables and the
+     * row-typed variables of the schemas; this names the rest. On PostgreSQL an iteration
+     * variable over a JSON list that has the name of any of them names the column of the table
+     * function as well as its row, {@code jsonb_array_elements_text(x) AS age(age)}, so that
+     * {@code age} in the predicate is the element and not a column of the outer row
+     * (cel2sql-conformance SPEC.md, "JSON lists").
+     */
+    public ConvertOptions withVariables(String... names) {
+        if (names == null || names.length == 0) {
+            this.variables = Collections.emptySet();
+            return this;
+        }
+        Set<String> set = new HashSet<>(names.length);
+        Collections.addAll(set, names);
+        this.variables = Collections.unmodifiableSet(set);
+        return this;
+    }
+
+    /**
      * Sets the first placeholder index for {@link Cel2Sql#convertParameterized}.
      * Use this when embedding a CEL fragment into a larger parameterized query
      * so the placeholder numbers don't clash with existing parameters. Default
@@ -138,5 +160,6 @@ public final class ConvertOptions {
     public Dialect dialect() { return dialect; }
     public Set<String> jsonVariables() { return jsonVariables; }
     public Map<String, String> columnAliases() { return columnAliases; }
+    public Set<String> variables() { return variables; }
     public int paramStartIndex() { return paramStartIndex; }
 }

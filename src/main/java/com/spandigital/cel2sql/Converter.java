@@ -216,6 +216,10 @@ class Converter {
     private final boolean parameterize;
     private final Set<String> jsonVariables;
     private final Map<String, String> columnAliases;
+    // The variables of the environment named by ConvertOptions.withVariables.
+    private final Set<String> declaredVariables;
+    // The free identifiers of the expression, the variables it uses; computed when first needed.
+    private Set<String> freeIdents;
     private final List<Object> parameters = new ArrayList<>();
     private int depth = 0;
     private int comprehensionDepth = 0;
@@ -307,6 +311,7 @@ class Converter {
         this.parameterize = parameterize;
         this.jsonVariables = options.jsonVariables();
         this.columnAliases = options.columnAliases();
+        this.declaredVariables = options.variables();
         // paramCount is incremented before use, so start one below the configured index.
         this.paramCount = options.paramStartIndex() - 1;
     }
@@ -1670,7 +1675,33 @@ class Converter {
             return false;
         }
         return (expr.getKind() == Kind.SELECT && !expr.select().testOnly() && shouldUseJSONPath(expr))
-                || isSingleStepJSONIndex(expr);
+                || isSingleStepJSONIndex(expr) || isDynJSONListElement(expr);
+    }
+
+    /**
+     * Whether {@code expr} is an element, at an integer literal index, of a list held in JSON whose
+     * type says nothing of its elements, read as a step of the path ({@link #writeJSONListElement}):
+     * a {@code dyn} JSON variable or value ({@code slots[0]}) or a repeated JSON column. Such an
+     * element may be JSON null (SPEC.md, "Missing keys and JSON null").
+     */
+    private boolean isDynJSONListElement(CelExpr expr) {
+        if (expr.getKind() != Kind.CALL || !INDEX.equals(expr.call().function())
+                || expr.call().args().size() != 2) {
+            return false;
+        }
+        CelExpr operand = expr.call().args().get(0);
+        CelExpr index = expr.call().args().get(1);
+        if (index.getKind() != Kind.CONSTANT || index.constant().getKind() != CelConstant.Kind.INT64_VALUE
+                || index.constant().int64Value() < 0) {
+            return false;
+        }
+        CelType operandType = getType(operand);
+        if (isListType(operandType)) {
+            TableAndField tf = getTableAndFieldFromSelectChain(operand);
+            FieldSchema fieldSchema = tf == null ? null : findFieldSchema(tf.table, tf.field);
+            return fieldSchema != null && (fieldSchema.isJSON() || fieldSchema.isJSONB());
+        }
+        return !isMapType(operandType) && shouldUseJSONPath(operand);
     }
 
     /** The operand of a comparison that is a dyn JSON value ({@link #isDynJSONValue}) if exactly one is, else null. */
@@ -1694,6 +1725,28 @@ class Converter {
             throws ConversionException {
         List<String> path = new ArrayList<>();
         CelExpr base;
+        if (isDynJSONListElement(value)) {
+            // An index is a step of the path, as a key is.
+            long index = value.call().args().get(1).constant().int64Value();
+            base = value.call().args().get(0);
+            while (base.getKind() == Kind.SELECT && !base.select().testOnly() && shouldUseJSONPath(base)) {
+                path.add(0, base.select().field());
+                base = base.select().operand();
+            }
+            CelExpr root = base;
+            str.append("CASE WHEN ");
+            dialect.writeJSONListElementNullTest(str, () -> visit(root), path, index, isJSONBValue(value));
+            str.append(ifNull ? " THEN TRUE ELSE " : " THEN FALSE ELSE ");
+            CelExpr outer = wholeExpr;
+            wholeExpr = null;
+            try {
+                writeComparison.write();
+            } finally {
+                wholeExpr = outer;
+            }
+            str.append(" END");
+            return;
+        }
         if (value.getKind() == Kind.SELECT) {
             base = value;
             while (base.getKind() == Kind.SELECT && shouldUseJSONPath(base)) {
@@ -1984,8 +2037,19 @@ class Converter {
             String typed = typedJSONArrayElement(kept);
             if (typed != null) {
                 // A JSON list of numbers is a native array of its type (SPEC.md, "JSON lists").
-                dialect.writeTypedJSONArrayInConcat(str, () -> visitJSONArray(kept), isJSONBValue(kept), typed);
+                if (repeatedJSONColumnElementType(kept) != null) {
+                    // A column is one operand already, with no JSON operator to group.
+                    dialect.writeTypedJSONArray(str, () -> visitJSONArray(kept), isJSONBValue(kept), typed);
+                } else {
+                    dialect.writeTypedJSONArrayInConcat(str, () -> visitJSONArray(kept), isJSONBValue(kept), typed);
+                }
                 return;
+            }
+            if (dialect.jsonArrayInConcatIsText() && "".equals(repeatedJSONColumnElementType(kept))) {
+                // A repeated JSON column whose schema gives no element type has no type for a
+                // native array, as a dyn JSON list has none (SPEC.md, "JSON lists").
+                throw unsupportedFeature("a concatenation with a JSON list whose elements have no declared type "
+                        + "is not supported by the " + dialect.name() + " dialect");
             }
             if (dialect.jsonArrayInConcatIsText() && getType(kept) instanceof ListType listType
                     && listType.elemType().kind() != CelKind.STRING && listType.elemType().kind() != CelKind.DYN) {
@@ -2016,8 +2080,37 @@ class Converter {
         return switch (listType.elemType().kind()) {
             case INT -> "BIGINT";
             case DOUBLE -> "DOUBLE";
+            case DYN -> {
+                // A repeated JSON column whose schema declares a numeric element type
+                // (element_type: bigint) is read as a native array of that type too.
+                String declared = repeatedJSONColumnElementType(list);
+                yield declared == null ? null : switch (declared) {
+                    case "bigint", "int", "integer", "int8", "int64" -> "BIGINT";
+                    case "double precision", "double", "float8", "float64" -> "DOUBLE";
+                    default -> null;
+                };
+            }
             default -> null;
         };
+    }
+
+    /**
+     * The declared element type of the repeated JSON column {@code expr} reads directly
+     * ({@code product.codes}), lower case and without a parenthesized argument, {@code ""} where
+     * the schema gives none ({@code product.keywords}); null for anything else.
+     */
+    private String repeatedJSONColumnElementType(CelExpr expr) {
+        if (expr.getKind() != Kind.SELECT || expr.select().testOnly()
+                || expr.select().operand().getKind() != Kind.IDENT
+                || iterVars.contains(expr.select().operand().ident().name())) {
+            return null;
+        }
+        FieldSchema fieldSchema = findFieldSchema(expr.select().operand().ident().name(), expr.select().field());
+        if (fieldSchema == null || !fieldSchema.repeated() || !fieldSchema.isJSON()) {
+            return null;
+        }
+        return fieldSchema.elementType().replaceAll("\\s*\\(.*\\)\\s*$", "").strip()
+                .toLowerCase(java.util.Locale.ROOT);
     }
 
     /**
@@ -5275,14 +5368,17 @@ class Converter {
         CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
         boolean top = !isAll && topExprs.contains(id);
         boolean anyOf = !top && jsonElementsOf(comp) != null;
-        boolean guard = !top && isNullableList(iterRange);
+        // Over a map() or filter() the guard is that of the list it reads, whose subquery gives
+        // no rows for a NULL list (SPEC.md, "Missing keys and JSON null").
+        CelExpr guardList = rangeSourceList(iterRange);
+        boolean guard = !top && isNullableList(guardList);
         boolean parens = notOperands.contains(id) && (anyOf || guard);
         if (parens) {
             str.append('(');
         }
         if (guard) {
             str.append("CASE WHEN ");
-            writeNullableListGuard(iterRange);
+            writeNullableListGuard(guardList);
             str.append(" THEN ");
         }
         if (anyOf) {
@@ -5438,14 +5534,136 @@ class Converter {
                 String listSql = str.substring(at[0], at[1]);
                 String predicateSql = str.substring(at[2], at[3]);
                 str.setLength(start);
-                String elemType = isJSONArrayRange(range) ? "TEXT"
-                        : getType(range) instanceof ListType lt ? celTypeToSqlTypeName(lt.elemType()) : "TEXT";
-                dialect.writeFilterAggregate(str, () -> str.append(listSql),
-                        () -> dialect.writeEmptyTypedArray(str, elemType), iterVar, () -> str.append(predicateSql));
+                // The start is an empty array of the element type, or, where nothing declares
+                // it (a dyn JSON list, a repeated JSON column without an element type), an empty
+                // array of the list's own type (SPEC.md, "Comprehensions on Spark").
+                SqlWriter emptyArray;
+                if (isJSONArrayRange(range) && !declaresJSONElementType(range)) {
+                    emptyArray = () -> dialect.writeEmptyArrayLike(str, () -> str.append(listSql));
+                } else {
+                    String elemType = isJSONArrayRange(range) ? "TEXT"
+                            : getType(range) instanceof ListType lt ? celTypeToSqlTypeName(lt.elemType()) : "TEXT";
+                    emptyArray = () -> dialect.writeEmptyTypedArray(str, elemType);
+                }
+                dialect.writeFilterAggregate(str, () -> str.append(listSql), emptyArray,
+                        accumulatorName(iterVar, range, predicate), iterVar, () -> str.append(predicateSql));
             }
             default -> throw new ConversionException(
                     ErrorMessages.UNSUPPORTED_COMPREHENSION, "unsupported comprehension pattern");
         }
+    }
+
+    /**
+     * Whether the element type of the list held in JSON {@code range} is declared: by its CEL
+     * type ({@code map<string,list<string>>}) or by the schema of a repeated JSON column
+     * ({@code element_type: text}). A {@code dyn} list and a column without one say nothing.
+     */
+    private boolean declaresJSONElementType(CelExpr range) {
+        if (getType(range) instanceof ListType lt && lt.elemType().kind() != CelKind.DYN) {
+            return true;
+        }
+        String declared = repeatedJSONColumnElementType(range);
+        return declared != null && !declared.isEmpty();
+    }
+
+    /**
+     * The name of the accumulator of a {@code filter()} written as {@code aggregate()}
+     * (SPEC.md, "The name of the accumulator"): {@code __result__}, or the first of
+     * {@code __result_1__}, {@code __result_2__}, ... that is not taken. A name is taken by the
+     * iteration variable, by a parameter of a lambda around the aggregate, and by an identifier
+     * that the SQL of the list or the predicate references, a column or a field of a row; a
+     * name that a comprehension inside them binds is not. Only names of that form matter, so the
+     * expression is searched for them once, and the list and predicate only where it has one.
+     */
+    private String accumulatorName(String iterVar, CelExpr range, CelExpr predicate) {
+        Set<String> taken = new java.util.HashSet<>();
+        taken.add(iterVar);
+        for (Map.Entry<String, Boolean> binding : lambdaBindings) {
+            taken.add(binding.getKey());
+        }
+        if (!resultLikeNames().isEmpty()) {
+            taken.addAll(referencedNames(range, true));
+            taken.addAll(referencedNames(predicate, true));
+        }
+        String name = "__result__";
+        for (int i = 1; taken.contains(name); i++) {
+            name = "__result_" + i + "__";
+        }
+        return name;
+    }
+
+    private static final java.util.regex.Pattern RESULT_LIKE = java.util.regex.Pattern.compile("__result(_\\d+)?__");
+
+    // The identifiers and field names of the expression that have the form of an accumulator's
+    // name (accumulatorName); computed when first needed.
+    private Set<String> resultLikeNames;
+
+    private Set<String> resultLikeNames() {
+        if (resultLikeNames == null) {
+            Set<String> names = new java.util.HashSet<>();
+            for (String name : referencedNames(ast.getExpr(), true)) {
+                if (RESULT_LIKE.matcher(name).matches()) {
+                    names.add(name);
+                }
+            }
+            resultLikeNames = names;
+        }
+        return resultLikeNames;
+    }
+
+    /**
+     * The identifiers of {@code root} that no comprehension inside it binds where they are; with
+     * {@code sqlNames}, the names its SQL references instead: each such identifier by its column
+     * name ({@code withColumnAliases}), and the field of each select that is not a JSON key.
+     * Walked once, without recursion, so that it is linear and safe at any depth.
+     */
+    private Set<String> referencedNames(CelExpr root, boolean sqlNames) {
+        Set<String> names = new java.util.HashSet<>();
+        Deque<Map.Entry<CelExpr, Set<String>>> todo = new ArrayDeque<>();
+        todo.push(Map.entry(root, Set.of()));
+        while (!todo.isEmpty()) {
+            Map.Entry<CelExpr, Set<String>> next = todo.pop();
+            CelExpr e = next.getKey();
+            Set<String> bound = next.getValue();
+            switch (e.getKind()) {
+                case IDENT -> {
+                    String name = e.ident().name();
+                    if (!bound.contains(name)) {
+                        names.add(sqlNames ? columnAliases.getOrDefault(name, name) : name);
+                    }
+                }
+                case SELECT -> {
+                    if (sqlNames && !shouldUseJSONPath(e)) {
+                        names.add(e.select().field());
+                    }
+                    todo.push(Map.entry(e.select().operand(), bound));
+                }
+                case CALL -> {
+                    e.call().target().ifPresent(t -> todo.push(Map.entry(t, bound)));
+                    e.call().args().forEach(a -> todo.push(Map.entry(a, bound)));
+                }
+                case LIST -> e.list().elements().forEach(a -> todo.push(Map.entry(a, bound)));
+                case MAP -> e.map().entries().forEach(en -> {
+                    todo.push(Map.entry(en.key(), bound));
+                    todo.push(Map.entry(en.value(), bound));
+                });
+                case STRUCT -> e.struct().entries().forEach(en -> todo.push(Map.entry(en.value(), bound)));
+                case COMPREHENSION -> {
+                    CelComprehension c = e.comprehension();
+                    todo.push(Map.entry(c.iterRange(), bound));
+                    todo.push(Map.entry(c.accuInit(), bound));
+                    Set<String> inner = new java.util.HashSet<>(bound);
+                    inner.add(c.accuVar());
+                    todo.push(Map.entry(c.result(), Set.copyOf(inner)));
+                    inner.add(c.iterVar());
+                    Set<String> loop = Set.copyOf(inner);
+                    todo.push(Map.entry(c.loopCondition(), loop));
+                    todo.push(Map.entry(c.loopStep(), loop));
+                }
+                default -> { }
+            }
+        }
+        return names;
     }
 
     /**
@@ -5518,9 +5736,17 @@ class Converter {
     }
 
     /**
-     * The list a comprehension, or a chain of them such as {@code L.filter(x, p).map(y, e)},
-     * iterates over at its source ({@code L}), following each comprehension's range back while it
-     * is itself a comprehension; null when {@code expr} is not a comprehension.
+     * The list that the range of a comprehension reads at its source: the range itself, or, for
+     * a range that is a comprehension or a chain of them such as {@code L.filter(x, p).map(y, e)},
+     * {@code L}, following each comprehension's range back while it is itself a comprehension.
+     */
+    private static CelExpr rangeSourceList(CelExpr range) {
+        return range.getKind() == Kind.COMPREHENSION ? comprehensionSourceList(range) : range;
+    }
+
+    /**
+     * The list a comprehension, or a chain of them, iterates over at its source, as
+     * {@link #rangeSourceList}; null when {@code expr} is not a comprehension.
      */
     private static CelExpr comprehensionSourceList(CelExpr expr) {
         if (expr.getKind() != Kind.COMPREHENSION) {
@@ -5782,11 +6008,26 @@ class Converter {
     }
 
     /**
-     * Whether {@code name} is the name of a variable this converter knows of: a JSON variable or a
-     * row-typed variable, whose schema names it.
+     * Whether {@code name} is the name of a variable this converter knows of: a JSON variable, a
+     * row-typed variable, whose schema names it, a variable named by
+     * {@code ConvertOptions.withVariables}, one the expression uses ({@link #freeIdents}), or the
+     * iteration variable of an enclosing comprehension (SPEC.md, "JSON lists").
      */
     private boolean namesVariable(String name) {
-        return jsonVariables.contains(name) || (schemas != null && schemas.containsKey(name));
+        return jsonVariables.contains(name) || (schemas != null && schemas.containsKey(name))
+                || declaredVariables.contains(name) || iterVars.contains(name) || freeIdents().contains(name);
+    }
+
+    /**
+     * The identifiers of the expression that no comprehension binds where they are: the
+     * variables of the environment it uses. Walked once, without recursion, so that it is linear
+     * and safe at any depth.
+     */
+    private Set<String> freeIdents() {
+        if (freeIdents == null) {
+            freeIdents = referencedNames(ast.getExpr(), false);
+        }
+        return freeIdents;
     }
 
     /**
@@ -6404,6 +6645,10 @@ class Converter {
             dialect.validateFieldName(key);
             dialect.writeJSONComparisonOperand(str, () -> visit(base), List.of(key),
                     isJSONTextExtraction(operand));
+            return true;
+        }
+        if (isDynJSONListElement(operand)) {
+            dialect.writeJSONListIndexComparisonOperand(str, () -> visit(operand));
             return true;
         }
         return false;
