@@ -69,6 +69,43 @@ public interface Dialect {
     }
 
     /**
+     * The infix operator of CEL's {@code %}, or null to write it with {@link #writeModulo}. The
+     * default is null: {@code MOD()} has the sign of the dividend on every built-in dialect but
+     * OpenSearch, whose {@code MOD(-10, 7)} is 4 and which answers {@code "%"}
+     * (cel2sql-conformance SPEC.md, "Integer division"). The operator binds as tightly as
+     * {@code *}, and its operands are parenthesized as for {@code /}; the operands of
+     * {@link #writeModulo} are written as arguments, without parentheses of their own.
+     */
+    default String moduloOperator() {
+        return null;
+    }
+
+    /**
+     * The infix operator of CEL's {@code /} between two ints, which truncates toward zero, or
+     * null to write it with {@link #writeIntDivision} (cel2sql-conformance SPEC.md, "Integer
+     * division"). The default is {@code "/"}, which truncates two integers on PostgreSQL, SQLite
+     * and OpenSearch; MySQL answers {@code "DIV"}, DuckDB {@code "//"} and Spark {@code "div"},
+     * each binding as tightly as {@code *}. BigQuery answers null. A division of doubles is
+     * always {@code /}.
+     */
+    default String intDivisionOperator() {
+        return "/";
+    }
+
+    /**
+     * Writes CEL's {@code /} between two ints as a function, where {@link #intDivisionOperator}
+     * is null: {@code DIV(lhs, rhs)} (BigQuery). The operands are written as arguments, without
+     * parentheses of their own.
+     */
+    default void writeIntDivision(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {
+        w.append("DIV(");
+        writeLHS.write();
+        w.append(", ");
+        writeRHS.write();
+        w.append(')');
+    }
+
+    /**
      * Writes CEL's list concatenation {@code lhs + rhs}. The default is the infix operator
      * {@code lhs || rhs}, which joins native arrays. A dialect that stores lists as JSON, or
      * where {@code ||} means something else, overrides it: on MySQL {@code ||} is logical OR,
@@ -494,6 +531,47 @@ public interface Dialect {
         writeCastToNumeric(w);
     }
 
+    /**
+     * Writes a JSON value whose CEL type is {@code int}, such as a value of a
+     * {@code map<string, int>} variable, as the dialect's integer type, where an integer is needed:
+     * an operand of integer {@code /} or {@code %}, or in the argument of {@code timestamp()}, at
+     * any depth of the arithmetic that forms it (cel2sql-conformance SPEC.md, "JSON numbers").
+     * The default is {@code CAST(value AS <type>)} ({@link #writeTypeName} of {@code celTypeName},
+     * {@code "int"} or {@code "uint"}, so that a uint above the largest int does not overflow a
+     * signed type: MySQL {@code UNSIGNED}, DuckDB {@code UBIGINT}), one term. OpenSearch, whose
+     * value is a {@code long} already, writes {@link #writeJSONNumber}.
+     *
+     * @see #jsonIntIsOneTerm()
+     */
+    default void writeJSONInt(StringBuilder w, SqlWriter writeValue, String celTypeName) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS ");
+        writeTypeName(w, celTypeName);
+        w.append(')');
+    }
+
+    /**
+     * Whether a timestamp accessor ({@link #writeExtract}, with the {@code - 1} of a zero-based
+     * one) is of an integer type. The default is true. PostgreSQL answers false: from 14
+     * {@code EXTRACT} is {@code numeric}, which {@code /} divides exactly, so as an operand of
+     * integer division, at any depth of its arithmetic, the accessor is cast to the integer type,
+     * {@code CAST(EXTRACT(YEAR FROM x) AS BIGINT) / 100} (cel2sql-conformance SPEC.md, "Integer
+     * division").
+     */
+    default boolean accessorsAreIntegers() {
+        return true;
+    }
+
+    /**
+     * Whether {@link #writeJSONInt} writes one term, which takes no parentheses of its own as an
+     * operand of {@code *}, {@code /} or {@code %}. The default is true, for a cast; OpenSearch
+     * answers false and keeps the parentheses of {@link #writeJSONNumber}, {@code ((x.k)) / 2}.
+     */
+    default boolean jsonIntIsOneTerm() {
+        return true;
+    }
+
     /** Writes a type name for CAST expressions. */
     void writeTypeName(StringBuilder w, String celTypeName);
 
@@ -508,9 +586,11 @@ public interface Dialect {
      * Unix epoch (cel2sql-conformance SPEC.md, "Timestamps from numbers"). {@code writeExpr}
      * writes {@code n} as it stands, the argument of a function. The default is
      * {@link #writeTimestampCast}, which reads seconds on Spark only; every other dialect
-     * overrides it: {@code to_timestamp(n)} on PostgreSQL and DuckDB, {@code FROM_UNIXTIME(n)} on
-     * MySQL and OpenSearch, {@code TIMESTAMP_SECONDS(n)} on BigQuery and
-     * {@code datetime(n, 'unixepoch')} on SQLite.
+     * overrides it: {@code to_timestamp(n)} on PostgreSQL and DuckDB,
+     * {@code TIMESTAMP '1970-01-01 00:00:00' + INTERVAL n SECOND} on MySQL (an expression of
+     * {@code +}, which a move by a duration follows from the left), {@code FROM_UNIXTIME(n)} on
+     * OpenSearch, {@code TIMESTAMP_SECONDS(n)} on BigQuery and {@code datetime(n, 'unixepoch')}
+     * on SQLite.
      */
     default void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
         writeTimestampCast(w, writeExpr);
@@ -1028,6 +1108,19 @@ public interface Dialect {
 
     /** Writes timestamp arithmetic. */
     void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException;
+
+    /**
+     * Writes a timestamp moved by a duration that is not a literal, such as a conditional of
+     * durations, {@code created_at + (CASE ... END)} (cel2sql-conformance SPEC.md, "Durations");
+     * {@code writeDur} writes it in parentheses if it is an operator expression. The default is
+     * {@link #writeTimestampArithmetic}. BigQuery overrides it with the {@code TIMESTAMP +
+     * INTERVAL} operator, since {@code TIMESTAMP_ADD} takes only {@code INTERVAL n unit}; MySQL's
+     * {@link #writeTimestampArithmetic} refuses anything but an {@code INTERVAL} literal.
+     */
+    default void writeTimestampMoveByValue(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur)
+            throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeDur);
+    }
 
     /**
      * Writes a CEL timestamp plus or minus an interval from {@code interval(n, part)}

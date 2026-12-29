@@ -166,6 +166,12 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(" AS TIMESTAMP)");
     }
 
+    /** Null: {@code DIV(a, b)}, which truncates; {@code /} gives a {@code FLOAT64} (SPEC.md, "Integer division"). */
+    @Override
+    public String intDivisionOperator() {
+        return null;
+    }
+
     /** {@code TIMESTAMP_SECONDS(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
     @Override
     public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
@@ -344,6 +350,19 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             // BigQuery names the day-of-year field DAYOFYEAR.
             SqlEmitters.writeStandardExtract(w, "DOY".equals(part) ? "DAYOFYEAR" : part, writeExpr, writeTZ);
         }
+    }
+
+    /**
+     * {@code ts + d}, the {@code TIMESTAMP + INTERVAL} operator, for a duration that is not a
+     * literal, such as a conditional: {@code TIMESTAMP_ADD} takes only {@code INTERVAL n unit}
+     * with {@code n} an {@code INT64} (cel2sql-conformance SPEC.md, "Durations").
+     */
+    @Override
+    public void writeTimestampMoveByValue(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur)
+            throws ConversionException {
+        writeTS.write();
+        w.append(' ').append(op).append(' ');
+        writeDur.write();
     }
 
     @Override

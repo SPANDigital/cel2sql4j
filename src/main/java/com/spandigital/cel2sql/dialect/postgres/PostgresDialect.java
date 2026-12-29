@@ -99,6 +99,12 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append("::numeric");
     }
 
+    /** False: {@code EXTRACT} is {@code numeric} from PostgreSQL 14 (SPEC.md, "Integer division"). */
+    @Override
+    public boolean accessorsAreIntegers() {
+        return false;
+    }
+
     @Override
     public void writeTypeName(StringBuilder w, String celTypeName) {
         switch (celTypeName) {

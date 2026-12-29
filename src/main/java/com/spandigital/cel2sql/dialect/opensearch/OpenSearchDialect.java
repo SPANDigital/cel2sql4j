@@ -352,6 +352,27 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         w.append(" AS TIMESTAMP)");
     }
 
+    /**
+     * {@code %}, which has the sign of the dividend, where {@code MOD(-10, 7)} is 4 (SPEC.md,
+     * "Integer division").
+     */
+    @Override
+    public String moduloOperator() {
+        return "%";
+    }
+
+    /** {@link #writeJSONNumber}: a {@code map<string,int>} value is a {@code long} already (SPEC.md, "JSON numbers"). */
+    @Override
+    public void writeJSONInt(StringBuilder w, SqlWriter writeValue, String celTypeName) throws ConversionException {
+        writeJSONNumber(w, writeValue);
+    }
+
+    /** False: {@link #writeJSONInt} keeps the parentheses of {@code (x.k)}, {@code ((x.k)) / 2}. */
+    @Override
+    public boolean jsonIntIsOneTerm() {
+        return false;
+    }
+
     /** {@code FROM_UNIXTIME(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
     @Override
     public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {

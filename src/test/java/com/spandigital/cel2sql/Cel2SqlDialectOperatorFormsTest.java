@@ -113,7 +113,7 @@ class Cel2SqlDialectOperatorFormsTest {
             c("\"x\" in tags + string_list + [\"y\"]", "MySQL", MYSQL,
                 "JSON_OVERLAPS(JSON_ARRAY('x'), JSON_MERGE_PRESERVE(JSON_MERGE_PRESERVE(tags, string_list), JSON_ARRAY('y')))"),
             c("size(tags + string_list) == 2", "MySQL", MYSQL,
-                "COALESCE(JSON_LENGTH(JSON_MERGE_PRESERVE(tags, string_list)), 0) = 2")
+                "JSON_LENGTH(JSON_MERGE_PRESERVE(tags, string_list)) = 2")
         );
     }
 

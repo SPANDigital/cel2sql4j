@@ -16,10 +16,11 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.20.0 on every
-# dialect. The gaps that the sync to v0.20.0 found (timestamp(n) of an int, a CEL
-# timestamp plus or minus interval(), Spark list lengths as array_size(), the
-# NULL-list guard on size() of map() and filter(), Spark <=> against an
-# expression inside exists(), a dyn JSON element plus a string, and durations
-# outside timestamp arithmetic on MySQL, SQLite and OpenSearch) are fixed.
+# There are no entries: cel2sql4j passes every case of suite v0.21.0 on every
+# dialect. The gaps that the sync to v0.21.0 found (integer division and modulo,
+# JSON ints in division and timestamp(), the MySQL epoch form of timestamp(n),
+# size() of a conditional, a concatenation and [], the NULL-list guard for
+# repeated JSON columns and splits, timestamps moved by duration sums and
+# conditionals, durations in "in", and Spark's failure test for null-safe
+# element comparisons) are fixed.
 []

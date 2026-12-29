@@ -221,12 +221,24 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         SqlEmitters.writeCast(w, writeExpr, "DATETIME(6)");
     }
 
-    /** {@code FROM_UNIXTIME(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    /**
+     * {@code TIMESTAMP '1970-01-01 00:00:00' + INTERVAL n SECOND}: {@code timestamp(n)} of an int,
+     * the UTC {@code DATETIME} whatever the session's {@code time_zone}, and right for a negative
+     * {@code n}, where {@code FROM_UNIXTIME(n)} is neither (cel2sql-conformance SPEC.md,
+     * "Timestamps from numbers"). {@code n} is the quantity of the {@code INTERVAL}, which MySQL
+     * reads whole; a move by a duration follows the form from the left.
+     */
     @Override
     public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("FROM_UNIXTIME(");
+        w.append("TIMESTAMP '1970-01-01 00:00:00' + INTERVAL ");
         writeExpr.write();
-        w.append(')');
+        w.append(" SECOND");
+    }
+
+    /** {@code DIV}, which truncates; {@code /} gives a {@code DECIMAL} (SPEC.md, "Integer division"). */
+    @Override
+    public String intDivisionOperator() {
+        return "DIV";
     }
 
     /**

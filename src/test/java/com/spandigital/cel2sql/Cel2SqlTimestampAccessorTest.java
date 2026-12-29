@@ -167,8 +167,11 @@ class Cel2SqlTimestampAccessorTest {
             Arguments.of("2 * created_at.getDayOfMonth() == 4", pg, "2 * (EXTRACT(DAY FROM created_at) - 1) = 4"),
             Arguments.of("10 - created_at.getDayOfYear() == 4", pg, "10 - (EXTRACT(DOY FROM created_at) - 1) = 4"),
             Arguments.of("-created_at.getMonth() == -3", pg, "-(EXTRACT(MONTH FROM created_at) - 1) = -3"),
+            Arguments.of("created_at.getMilliseconds() * 100 == 1", pg,
+                "(FLOOR(EXTRACT(MILLISECONDS FROM created_at)) % 1000) * 100 = 1"),
+            // In integer division PostgreSQL's numeric accessor is cast, one term.
             Arguments.of("created_at.getMilliseconds() / 100 == 1", pg,
-                "(FLOOR(EXTRACT(MILLISECONDS FROM created_at)) % 1000) / 100 = 1"),
+                "CAST(FLOOR(EXTRACT(MILLISECONDS FROM created_at)) % 1000 AS BIGINT) / 100 = 1"),
             Arguments.of("created_at.getDayOfWeek() * 2 == 4", mysql, "(DAYOFWEEK(created_at) - 1) * 2 = 4"),
             Arguments.of("created_at.getMilliseconds() * 2 == 4", mysql,
                 "(EXTRACT(MICROSECOND FROM created_at) DIV 1000) * 2 = 4"),
@@ -251,11 +254,26 @@ class Cel2SqlTimestampAccessorTest {
             String call = calls.get(i);
             String sql = on(template, timestamps.get(i));
             String wrapped = operand(sql);
+            // In integer division an accessor that is not an integer (PostgreSQL's numeric
+            // EXTRACT) is cast to the integer type, one term (suite SPEC.md, "Integer division").
+            String divSql = dialect.accessorsAreIntegers() ? sql : "CAST(" + sql + " AS BIGINT)";
+            String divWrapped = dialect.accessorsAreIntegers() ? wrapped : divSql;
             for (String op : List.of("+", "-", "*", "/", "%")) {
                 if (op.equals("%")) {
-                    // % is MOD(x, y), with the operand as it would be beside %.
-                    assertThat(convert(call + " % 7 == 5", dialect)).isEqualTo("MOD(" + wrapped + ", 7) = 5");
-                    assertThat(convert("7 % " + call + " == 5", dialect)).isEqualTo("MOD(7, " + wrapped + ") = 5");
+                    // % is MOD(x, y), whose operands are arguments; a divisor that is not an int
+                    // literal is NULLIF(d, 0) (suite SPEC.md, "Integer division").
+                    assertThat(convert(call + " % 7 == 5", dialect)).isEqualTo("MOD(" + divSql + ", 7) = 5");
+                    assertThat(convert("7 % " + call + " == 5", dialect))
+                        .isEqualTo("MOD(7, NULLIF(" + divSql + ", 0)) = 5");
+                    continue;
+                }
+                if (op.equals("/")) {
+                    // Integer division: the dialect's truncating operator, or DIV(a, b) on BigQuery.
+                    String div = dialect.intDivisionOperator();
+                    assertThat(convert(call + " / 7 == 5", dialect)).isEqualTo(div == null
+                        ? "DIV(" + divSql + ", 7) = 5" : divWrapped + " " + div + " 7 = 5");
+                    assertThat(convert("7 / " + call + " == 5", dialect)).isEqualTo(div == null
+                        ? "DIV(7, NULLIF(" + divSql + ", 0)) = 5" : "7 " + div + " NULLIF(" + divSql + ", 0) = 5");
                     continue;
                 }
                 assertThat(convert(call + " " + op + " 7 == 5", dialect))

@@ -133,7 +133,7 @@ class Cel2SqlTimestampTest {
                 Arguments.of("timestamp_of_int", "created_at > timestamp(age * 60)", "PostgreSQL", PG,
                     "created_at > to_timestamp(age * 60)"),
                 Arguments.of("timestamp_of_int", "created_at > timestamp(age * 60)", "MySQL", MYSQL,
-                    "created_at > FROM_UNIXTIME(age * 60)"),
+                    "created_at > TIMESTAMP '1970-01-01 00:00:00' + INTERVAL age * 60 SECOND"),
                 Arguments.of("timestamp_of_int", "created_at > timestamp(age * 60)", "SQLite", SQLITE,
                     "julianday(created_at) > julianday(age * 60, 'unixepoch')"),
                 Arguments.of("timestamp_of_int", "created_at > timestamp(age * 60)", "DuckDB", DUCKDB,
