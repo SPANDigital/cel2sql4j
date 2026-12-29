@@ -5334,7 +5334,8 @@ class Converter {
     /**
      * Whether {@code list} is NULL where CEL fails: a list read from a JSON key
      * ({@link #isJSONKeyList}; SPEC.md, "Missing keys and JSON null"), a repeated JSON field of a
-     * row-typed variable ({@link #isRepeatedJSONField}), or a native list column or field
+     * row-typed variable ({@link #isRepeatedJSONField}), a JSON variable of list type
+     * ({@link #isJSONListVariable}), or a native list column or field
      * ({@link #isNativeListColumn}) where the dialect stores NULL lists
      * ({@link Dialect#listColumnsCanBeNull}). SPEC.md, "NULL list columns": every list that may
      * be NULL is guarded, whatever declares it.
@@ -5342,8 +5343,17 @@ class Converter {
     private boolean isNullableList(CelExpr written) {
         // l + [] is l: its empty literal operands are left out before it is classified.
         CelExpr list = withoutEmptyListOperands(written);
-        return isJSONKeyList(list) || isRepeatedJSONField(list)
+        return isJSONKeyList(list) || isRepeatedJSONField(list) || isJSONListVariable(list)
                 || (isNativeListColumn(list) && dialect.listColumnsCanBeNull());
+    }
+
+    /**
+     * Whether {@code list} is a JSON variable of list type ({@code labels: list<string>} named by
+     * {@link ConvertOptions#withJsonVariables}): a JSON column, which may be SQL NULL.
+     */
+    private boolean isJSONListVariable(CelExpr list) {
+        return list.getKind() == Kind.IDENT && jsonVariables.contains(list.ident().name())
+                && !iterVars.contains(list.ident().name()) && isListType(getType(list));
     }
 
     /**

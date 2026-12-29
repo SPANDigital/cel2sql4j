@@ -51,12 +51,13 @@ class Cel2SqlReviewFollowupsV0221Test {
         .addVar("doc", MapType.create(SimpleType.STRING, ListType.create(SimpleType.STRING)))
         .addVar("doubles_doc", MapType.create(SimpleType.STRING, ListType.create(SimpleType.DOUBLE)))
         .addVar("uints_doc", MapType.create(SimpleType.STRING, ListType.create(SimpleType.UINT)))
+        .addVar("labels", ListType.create(SimpleType.STRING))
         .addVar("name", SimpleType.STRING)
         .addVar("age", SimpleType.INT)
         .build();
 
     private static ConvertOptions options(Dialect dialect) {
-        return ConvertOptions.defaults().withDialect(dialect).withJsonVariables("page", "nums_doc", "labels_doc", "doc", "doubles_doc", "uints_doc");
+        return ConvertOptions.defaults().withDialect(dialect).withJsonVariables("page", "nums_doc", "labels_doc", "doc", "doubles_doc", "uints_doc", "labels");
     }
 
     private static String convert(String cel, Dialect dialect) throws Exception {
@@ -348,5 +349,27 @@ class Cel2SqlReviewFollowupsV0221Test {
         assertThat(convert("name in ([] + []) || age > 1", os)).isEqualTo("1 = 0 OR age > 1");
         assertThat(convert("name in ([] + [])", PG)).isEqualTo("FALSE");
         assertThat(convert("!(name in ([] + []))", PG)).isEqualTo(convert("!(name in [])", PG));
+    }
+
+    /**
+     * A JSON variable of list type may be SQL NULL: it keeps the NULL guard in a concatenation,
+     * where PostgreSQL's ARRAY(SELECT jsonb_array_elements_text(NULL)) is an empty array (size(labels
+     * + ["z"]) == 1 selected the NULL rows), in DuckDB's membership in one, and in comprehensions.
+     */
+    @Test
+    void jsonListVariableKeepsTheNullGuard() throws Exception {
+        assertThat(convert("size(labels + [\"z\"]) == 1", PG)).isEqualTo("CARDINALITY(CASE WHEN labels IS NOT NULL THEN "
+            + "ARRAY(SELECT jsonb_array_elements_text(labels)) || ARRAY['z'] END) = 1");
+        assertThat(convert("\"z\" in labels + [\"y\"]", PG)).isEqualTo("'z' = ANY(CASE WHEN labels IS NOT NULL THEN "
+            + "ARRAY(SELECT jsonb_array_elements_text(labels)) || ARRAY['y'] END)");
+        assertThat(convert("!(\"z\" in labels + [\"y\"])", PG)).isEqualTo("NOT ('z' = ANY(CASE WHEN labels IS NOT NULL "
+            + "THEN ARRAY(SELECT jsonb_array_elements_text(labels)) || ARRAY['y'] END))");
+        assertThat(convert("!(\"z\" in labels + [\"y\"])", DUCKDB)).isEqualTo("NOT (CASE WHEN labels IS NOT NULL THEN "
+            + "'z' = ANY(CAST(labels AS VARCHAR[]) || ['y']) END)");
+        assertThat(convert("!labels.exists(x, x == \"z\")", PG)).isEqualTo("NOT (CASE WHEN labels IS NOT NULL THEN "
+            + "EXISTS (SELECT 1 FROM jsonb_array_elements_text(labels) AS x WHERE x = 'z') END)");
+        assertThat(convert("size(labels.filter(x, x == \"z\")) == 0", PG)).startsWith("CASE WHEN labels IS NOT NULL THEN ");
+        assertThat(convert("size(labels + [\"z\"]) == 1", MYSQL))
+            .isEqualTo("JSON_LENGTH(JSON_MERGE_PRESERVE(labels, JSON_ARRAY('z'))) = 1");
     }
 }
