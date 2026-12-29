@@ -1116,6 +1116,16 @@ public interface Dialect {
 
     /**
      * Writes an element of a list held in JSON ({@link #writeJSONListIndex}, read as text) as an
+     * operand of a comparison that something may precede, as {@link #writeJSONComparisonOperand}
+     * writes a key. The default writes it as it is. DuckDB parenthesizes it, {@code (slots->>0)}.
+     */
+    default void writeJSONListIndexComparisonOperand(StringBuilder w, SqlWriter writeElement)
+            throws ConversionException {
+        writeElement.write();
+    }
+
+    /**
+     * Writes an element of a list held in JSON ({@link #writeJSONListIndex}, read as text) as an
      * operand of string concatenation; {@code leftOperand} says which side it is on. The default
      * writes it as it is. PostgreSQL parenthesizes a right operand, as
      * {@link #writeJSONConcatOperand} does: {@code ||}, {@code ->} and {@code ->>} bind alike, from
@@ -1196,6 +1206,20 @@ public interface Dialect {
      */
     default void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
             throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "comparing a JSON value that may be JSON null is not supported by the " + name() + " dialect");
+    }
+
+    /**
+     * Writes the test that element {@code index} (from 0) of the list at {@code path} (keys,
+     * possibly none) inside the JSON value {@code writeBase} is JSON null: the index is a step of
+     * the path, as for {@link #writeJSONListIndex}, and the test is that of
+     * {@link #writeJSONNullTest} (cel2sql-conformance SPEC.md, "Missing keys and JSON null"). An
+     * index past the end, or a missing list, gives a NULL type and so a NULL test. The default
+     * fails, as {@link #writeJSONNullTest} does.
+     */
+    default void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
+                                              boolean isJSONB) throws ConversionException {
         throw ConversionException.of("Unsupported dialect feature",
                 "comparing a JSON value that may be JSON null is not supported by the " + name() + " dialect");
     }
@@ -1527,12 +1551,26 @@ public interface Dialect {
      * element, or the list is NULL, and otherwise the elements on which it is true
      * (cel2sql-conformance SPEC.md, "Comprehensions on Spark"). The list and the predicate are
      * each written once, so that nested filters grow linearly. {@code emptyArray} writes an
-     * empty array of the element type. The default fails.
+     * empty array of the element type ({@link #writeEmptyTypedArray}, or
+     * {@link #writeEmptyArrayLike} where the element type is not known). {@code accumulator} is
+     * the name of the accumulator, one that neither {@code writeList} nor {@code writePredicate}
+     * references (SPEC.md, "The name of the accumulator"). The default fails.
      */
-    default void writeFilterAggregate(StringBuilder w, SqlWriter writeList, SqlWriter emptyArray, String iterVar,
-                                      SqlWriter writePredicate) throws ConversionException {
+    default void writeFilterAggregate(StringBuilder w, SqlWriter writeList, SqlWriter emptyArray, String accumulator,
+                                      String iterVar, SqlWriter writePredicate) throws ConversionException {
         throw ConversionException.of("Unsupported dialect feature",
                 "the " + name() + " dialect has no higher-order function aggregate()");
+    }
+
+    /**
+     * Writes an empty array of the type of the array {@code writeList} writes, NULL for a NULL
+     * array: the start of {@link #writeFilterAggregate} where the element type is not known
+     * (cel2sql-conformance SPEC.md, "Comprehensions on Spark"). Spark's {@code slice(L, 1, 0)}.
+     * The default fails.
+     */
+    default void writeEmptyArrayLike(StringBuilder w, SqlWriter writeList) throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no empty array of the type of another");
     }
 
     /**

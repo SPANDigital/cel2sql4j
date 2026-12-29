@@ -314,6 +314,19 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append(") = 'null'");
     }
 
+    /** {@code jsonb_typeof(slots->0) = 'null'}, {@code jsonb_typeof(doc->'labels'->0) = 'null'}. */
+    @Override
+    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
+                                             boolean isJSONB) throws ConversionException {
+        w.append(isJSONB ? "jsonb_typeof(" : "json_typeof(");
+        if (path.isEmpty()) {
+            writeBase.write();
+        } else {
+            writeJSONPathAccess(w, writeBase, path, false);
+        }
+        w.append("->").append(index).append(") = 'null'");
+    }
+
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
         // Not jsonb_extract_path_text: it gives SQL NULL for a key whose value is JSON null,

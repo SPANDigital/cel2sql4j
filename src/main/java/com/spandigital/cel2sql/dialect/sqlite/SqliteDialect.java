@@ -336,6 +336,19 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(", '$.").append(escapeJSONFieldName(path.get(path.size() - 1))).append("') = 'null'");
     }
 
+    /** {@code json_type(slots, '$[0]') = 'null'}: one path, the index in it. */
+    @Override
+    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
+                                             boolean isJSONB) throws ConversionException {
+        w.append("json_type(");
+        writeBase.write();
+        w.append(", '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]') = 'null'");
+    }
+
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
         SqlEmitters.writeJsonPathProbe(w, "json_type", writeRoot, pathSegments, " IS NOT NULL", SqliteDialect::escapeJSONFieldName);

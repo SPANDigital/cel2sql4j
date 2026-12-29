@@ -318,6 +318,19 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append(") = 'NULL'");
     }
 
+    /** {@code json_type(slots->0) = 'NULL'}, {@code json_type(doc->'labels'->0) = 'NULL'}. */
+    @Override
+    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
+                                             boolean isJSONB) throws ConversionException {
+        w.append("json_type(");
+        if (path.isEmpty()) {
+            writeBase.write();
+        } else {
+            Dialect.super.writeJSONPathAccess(w, writeBase, path, false);
+        }
+        w.append("->").append(index).append(") = 'NULL'");
+    }
+
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
         SqlEmitters.writeJsonPathProbe(w, "json_exists", writeRoot, pathSegments, "", DuckDbDialect::escapeJSONFieldName);
@@ -582,6 +595,17 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
     private static String sanitizeIndexName(String column) {
         String sanitized = column.replace(".", "_").replace(" ", "_").replace("-", "_");
         return sanitized.length() > 50 ? sanitized.substring(0, 50) : sanitized;
+    }
+
+    /** {@code (slots->>0)}: in parentheses, as a key is ("JSON access on DuckDB"). */
+    @Override
+    public void writeJSONListIndexComparisonOperand(StringBuilder w, SqlWriter writeElement)
+            throws ConversionException {
+        int start = w.length();
+        writeElement.write();
+        if (!isOneParenGroup(w, start)) {
+            w.insert(start, '(').append(')');
+        }
     }
 
     /** {@code (doc->'labels'->>0)}: a chain, so in parentheses ("JSON access on DuckDB"). */

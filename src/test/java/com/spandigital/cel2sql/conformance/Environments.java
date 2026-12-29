@@ -39,13 +39,15 @@ public final class Environments {
 
     /**
      * A CEL compiler, the schemas to pass to {@code ConvertOptions.withSchemas}, and the
-     * {@code map<K,V>} and {@code dyn} variables to name to {@code ConvertOptions.withJsonVariables}.
+     * {@code map<K,V>} and {@code dyn} variables to name to {@code ConvertOptions.withJsonVariables},
+     * and every variable, to name to {@code ConvertOptions.withVariables}.
      */
-    public record Built(CelCompiler compiler, Map<String, Schema> schemas, List<String> jsonVariables) {
+    public record Built(CelCompiler compiler, Map<String, Schema> schemas, List<String> jsonVariables,
+                        List<String> variables) {
 
         /**
          * The library's default options plus what the environment itself consists of: the
-         * dialect, the schemas, and the JSON variables. SPEC.md counts naming the map variables
+         * dialect, the schemas, the JSON variables and the names of all its variables. SPEC.md counts naming the map variables
          * as part of building the environment, not as a departure from the default options.
          */
         public ConvertOptions options(Dialect dialect) {
@@ -55,6 +57,9 @@ public final class Environments {
             }
             if (!jsonVariables.isEmpty()) {
                 opts.withJsonVariables(jsonVariables.toArray(String[]::new));
+            }
+            if (!variables.isEmpty()) {
+                opts.withVariables(variables.toArray(String[]::new));
             }
             return opts;
         }
@@ -175,7 +180,8 @@ public final class Environments {
                 CelOverloadDecl.newMemberOverload("string_format_list", SimpleType.STRING,
                     SimpleType.STRING, ListType.create(SimpleType.DYN))));
         }
-        return new Built(builder.build(), schemas, List.copyOf(jsonVariables));
+        return new Built(builder.build(), schemas, List.copyOf(jsonVariables),
+            List.copyOf(spec.variables().keySet()));
     }
 
     /** Maps a neutral type name from the suite to a cel-java type. */

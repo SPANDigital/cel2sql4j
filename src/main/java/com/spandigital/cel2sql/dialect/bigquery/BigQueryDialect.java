@@ -273,6 +273,19 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(") = 'null'");
     }
 
+    /** {@code JSON_TYPE(JSON_QUERY(slots, '$[0]')) = 'null'}: one path, the index in it. */
+    @Override
+    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
+                                             boolean isJSONB) throws ConversionException {
+        w.append("JSON_TYPE(JSON_QUERY(");
+        writeBase.write();
+        w.append(", '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]')) = 'null'");
+    }
+
     /** {@code JSON_QUERY(x, '$.a.b') IS NOT NULL}, as {@link #writeJSONExistence}. */
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
