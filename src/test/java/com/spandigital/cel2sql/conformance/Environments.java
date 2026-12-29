@@ -39,7 +39,7 @@ public final class Environments {
 
     /**
      * A CEL compiler, the schemas to pass to {@code ConvertOptions.withSchemas}, and the
-     * {@code map<K,V>} variables to name to {@code ConvertOptions.withJsonVariables}.
+     * {@code map<K,V>} and {@code dyn} variables to name to {@code ConvertOptions.withJsonVariables}.
      */
     public record Built(CelCompiler compiler, Map<String, Schema> schemas, List<String> jsonVariables) {
 
@@ -97,7 +97,8 @@ public final class Environments {
      * cel-java {@link StructType} whose fields are the columns of the table {@code name} under
      * {@code schemas}; the same schemas are returned for {@code ConvertOptions.withSchemas}.
      * A {@code map<K,V>} variable is one JSON column (SPEC.md, "Map variables are JSON columns"),
-     * so its name is returned for {@code ConvertOptions.withJsonVariables}. An environment that
+     * and so is a {@code dyn} variable (SPEC.md, "Environments"), so its name is returned for
+     * {@code ConvertOptions.withJsonVariables}. An environment that
      * requires {@code sql-date-types} gets {@code SqlTypes.library()}.</p>
      *
      * @param stringsExt adds the CEL strings extension, for cases that require the
@@ -150,7 +151,9 @@ public final class Environments {
             try {
                 CelType type = celType(typeName, structs);
                 builder.addVar(variable, type);
-                if (type instanceof MapType) {
+                // A map<K,V> variable is one JSON column, and so is a dyn variable (SPEC.md,
+                // "Environments").
+                if (type instanceof MapType || type == SimpleType.DYN) {
                     jsonVariables.add(variable);
                 }
             } catch (UnknownTypeException e) {

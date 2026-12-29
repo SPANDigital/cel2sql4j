@@ -588,9 +588,52 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
             throws ConversionException {
+        if (path.isEmpty()) {
+            // One step, labels->>0, parenthesized where it is a comparison operand as any is.
+            writeBase.write();
+            w.append("->>").append(index);
+            return;
+        }
         w.append('(');
         Dialect.super.writeJSONPathAccess(w, writeBase, path, false);
         w.append("->>").append(index).append(')');
+    }
+
+    /**
+     * {@code (v)::DOUBLE}; a chain written in parentheses already serves as the parentheses of
+     * the cast, {@code (nums_doc->'nums'->>0)::DOUBLE} (SPEC.md, "JSON lists").
+     */
+    @Override
+    public void writeJSONNumber(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        int start = w.length();
+        writeValue.write();
+        if (!isOneParenGroup(w, start)) {
+            w.insert(start, '(').append(')');
+        }
+        writeCastToNumeric(w);
+    }
+
+    /** Whether {@code w} from {@code start} is one parenthesized group, outside string literals. */
+    private static boolean isOneParenGroup(StringBuilder w, int start) {
+        if (w.length() - start < 2 || w.charAt(start) != '(' || w.charAt(w.length() - 1) != ')') {
+            return false;
+        }
+        int depth = 0;
+        boolean quoted = false;
+        for (int i = start; i < w.length(); i++) {
+            char c = w.charAt(i);
+            if (c == '\'') {
+                quoted = !quoted;
+            } else if (!quoted && c == '(') {
+                depth++;
+            } else if (!quoted && c == ')') {
+                depth--;
+                if (depth == 0 && i < w.length() - 1) {
+                    return false;
+                }
+            }
+        }
+        return depth == 0;
     }
 
     /** {@code CAST(x->>'k' AS UBIGINT)}. */
@@ -607,18 +650,56 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         return true;
     }
 
-    /** False: {@code TRUNC(EXTRACT(EPOCH FROM d))} is a DOUBLE, which {@code //} divides exactly. */
+    /**
+     * {@code epoch_us(d) // 60000000}: {@code epoch_us} is the length of {@code d} in whole
+     * microseconds, a BIGINT, and {@code //} truncates toward zero. {@code EXTRACT(EPOCH ...)} is
+     * a DOUBLE, which lost the last digit of 1001 ms (cel2sql-conformance SPEC.md, "Duration
+     * accessors"). {@code d} is a function argument and takes no parentheses.
+     */
     @Override
-    public boolean durationTotalIsInteger() {
-        return false;
+    public void writeDurationTotal(StringBuilder w, String part, SqlWriter writeDuration, boolean compound)
+            throws ConversionException {
+        w.append("epoch_us(");
+        writeDuration.write();
+        w.append(") // ").append(Dialect.durationPartMicros(part));
     }
 
-    /** {@code CAST(x AS VARCHAR[])}, NULL for a NULL value. */
+    /** True: {@code ... // n}, parenthesized as an operand of arithmetic. */
+    @Override
+    public boolean isCompoundDurationTotal() {
+        return true;
+    }
+
+    /** {@code (CAST(x AS VARCHAR[]))}, NULL for a NULL value, in parentheses as an operand of {@code ||}. */
     @Override
     public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
             throws ConversionException {
+        w.append('(');
+        writeTypedJSONArray(w, writeArray, isJSONB, "VARCHAR");
+        w.append(')');
+    }
+
+    /** {@code CAST(x AS BIGINT[])}, {@code CAST(x AS DOUBLE[])}. */
+    @Override
+    public void writeTypedJSONArray(StringBuilder w, SqlWriter writeArray, boolean isJSONB, String elemType)
+            throws ConversionException {
         w.append("CAST(");
         writeArray.write();
-        w.append(" AS VARCHAR[])");
+        w.append(" AS ").append(elemType).append("[])");
+    }
+
+    /** {@code (CAST(x AS BIGINT[]))}: in parentheses as an operand of {@code ||}. */
+    @Override
+    public void writeTypedJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB, String elemType)
+            throws ConversionException {
+        w.append('(');
+        writeTypedJSONArray(w, writeArray, isJSONB, elemType);
+        w.append(')');
+    }
+
+    /** True: a JSON list of numbers is a native array of its type (SPEC.md, "JSON lists"). */
+    @Override
+    public boolean supportsTypedJSONArrays() {
+        return true;
     }
 }

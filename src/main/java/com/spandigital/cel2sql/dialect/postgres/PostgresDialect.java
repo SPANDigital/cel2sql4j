@@ -219,6 +219,12 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         return true;
     }
 
+    /** {@code '{}'}: an untyped literal that takes the array type of the other branches. */
+    @Override
+    public void writeEmptyBranchArray(StringBuilder w) {
+        w.append("'{}'");
+    }
+
     @Override
     public void writeEmptyTypedArray(StringBuilder w, String typeName) {
         w.append("ARRAY[]::").append(typeName).append("[]");
@@ -661,5 +667,26 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append("ARRAY(SELECT ");
         writeJSONArrayElements(w, isJSONB, true, writeArray);
         w.append(')');
+    }
+
+    /** {@code CAST(ARRAY(SELECT jsonb_array_elements_text(x)) AS BIGINT[])}, {@code DOUBLE PRECISION[]}. */
+    @Override
+    public void writeTypedJSONArray(StringBuilder w, SqlWriter writeArray, boolean isJSONB, String elemType)
+            throws ConversionException {
+        w.append("CAST(");
+        writeJSONArrayInConcat(w, writeArray, isJSONB);
+        w.append(" AS ").append("DOUBLE".equals(elemType) ? "DOUBLE PRECISION" : elemType).append("[])");
+    }
+
+    /** True: a JSON list of numbers is a native array of its type (SPEC.md, "JSON lists"). */
+    @Override
+    public boolean supportsTypedJSONArrays() {
+        return true;
+    }
+
+    /** True: {@code jsonb_array_elements_text(x) AS page(page)} (SPEC.md, "JSON lists"). */
+    @Override
+    public boolean namesJSONElementColumn() {
+        return true;
     }
 }

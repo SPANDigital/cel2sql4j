@@ -256,6 +256,12 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     public void writeLikeEscape(StringBuilder w) {
     }
 
+    /** A {@code CASE} script reads one value of a list field (SPEC.md, "Limits"). */
+    @Override
+    public boolean supportsConditionalListMembership() {
+        return false;
+    }
+
     /**
      * Writes {@code elem IN (v1, v2, ...)}.
      *
