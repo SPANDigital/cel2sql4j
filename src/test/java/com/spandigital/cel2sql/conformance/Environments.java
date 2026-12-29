@@ -267,8 +267,13 @@ public final class Environments {
      * type outside that table is an error, so that a suite that adds one is noticed.
      */
     private static CelType columnType(String env, String table, String field, String sqlType) {
-        return switch (sqlType == null ? "" : sqlType) {
-            case "text" -> SimpleType.STRING;
+        String base = sqlType == null ? "" : sqlType.replaceAll("\\s*\\(.*\\)\\s*$", "").strip()
+            .toLowerCase(java.util.Locale.ROOT);
+        return switch (base) {
+            // The text family (SPEC.md, "Addition and concatenation").
+            case "string", "text", "varchar", "char", "character", "character varying", "bpchar",
+                "tinytext", "mediumtext", "longtext", "keyword" -> SimpleType.STRING;
+            case "bigint" -> SimpleType.INT;
             case "double precision" -> SimpleType.DOUBLE;
             case "json", "jsonb" -> SimpleType.DYN;
             default -> throw new UnknownTypeException("environment " + env + ", schema " + table + ", column "
