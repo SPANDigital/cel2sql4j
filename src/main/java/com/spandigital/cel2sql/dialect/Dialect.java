@@ -924,6 +924,16 @@ public interface Dialect {
     }
 
     /**
+     * Whether {@link #writeDurationTotal} is of an integer type. The default is true. PostgreSQL
+     * ({@code numeric}) and DuckDB ({@code DOUBLE}, which {@code //} divides exactly:
+     * {@code 30.0 // 4} is 7.5) answer false: as an operand of integer {@code /} or {@code %},
+     * at any depth of its arithmetic, the total is cast to the integer type.
+     */
+    default boolean durationTotalIsInteger() {
+        return true;
+    }
+
+    /**
      * Whether {@link #writeDurationTotal} has an operator at its top level, so that as an operand
      * of arithmetic it is parenthesized. The default is false; Spark's {@code ... div n} is.
      */
@@ -1048,6 +1058,19 @@ public interface Dialect {
     default void writeJSONConcatOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal,
                                         boolean leftOperand) throws ConversionException {
         writeJSONPathAccess(w, writeBase, path, isFinal);
+    }
+
+    /**
+     * Writes an element of a list held in JSON ({@link #writeJSONListIndex}, read as text) as an
+     * operand of string concatenation; {@code leftOperand} says which side it is on. The default
+     * writes it as it is. PostgreSQL parenthesizes a right operand, as
+     * {@link #writeJSONConcatOperand} does: {@code ||}, {@code ->} and {@code ->>} bind alike, from
+     * the left, so {@code 'prefix' || doc->'labels'->>0} would concatenate {@code 'prefix'} with
+     * the document.
+     */
+    default void writeJSONListIndexConcatOperand(StringBuilder w, SqlWriter writeElement, boolean leftOperand)
+            throws ConversionException {
+        writeElement.write();
     }
 
     private static void writeJSONPathStep(Dialect dialect, StringBuilder w, SqlWriter writeBase, List<String> path,
@@ -1452,6 +1475,28 @@ public interface Dialect {
     default void writeJSONArrayValue(StringBuilder w, SqlWriter writeArray) throws ConversionException {
         throw ConversionException.of("Unsupported dialect feature",
                 "the " + name() + " dialect has no array value of a JSON array");
+    }
+
+    /**
+     * Writes a list held in JSON (a repeated JSON column, or a list read from a JSON key) as an
+     * operand of list concatenation: the dialect's native list of its elements as text, as
+     * membership reads them. {@code writeArray} writes the list as JSON. The concatenation's NULL
+     * test still guards it. The default refuses it.
+     */
+    /**
+     * Whether {@link #writeJSONArrayInConcat} reads the elements as text, so that a list of
+     * numbers held in JSON cannot be concatenated with a native list ({@code text[] || integer[]}
+     * on PostgreSQL) and is refused. The default is true; MySQL, which keeps the JSON array,
+     * answers false.
+     */
+    default boolean jsonArrayInConcatIsText() {
+        return true;
+    }
+
+    default void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no concatenation with a list held in JSON");
     }
 
     /** Writes the UNNEST source for comprehensions. */

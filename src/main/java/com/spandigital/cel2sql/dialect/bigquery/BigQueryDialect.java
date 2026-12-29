@@ -642,4 +642,13 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     public boolean supportsListsOfLists() {
         return false;
     }
+
+    /** {@code JSON_VALUE_ARRAY(x)}: each element as text. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        w.append("JSON_VALUE_ARRAY(");
+        writeArray.write();
+        w.append(')');
+    }
 }
