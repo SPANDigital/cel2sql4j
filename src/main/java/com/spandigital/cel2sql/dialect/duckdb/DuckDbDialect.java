@@ -606,4 +606,10 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
     public boolean guardsConcatenationAggregates() {
         return true;
     }
+
+    /** False: {@code TRUNC(EXTRACT(EPOCH FROM d))} is a DOUBLE, which {@code //} divides exactly. */
+    @Override
+    public boolean durationTotalIsInteger() {
+        return false;
+    }
 }

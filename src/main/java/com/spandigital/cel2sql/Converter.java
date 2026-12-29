@@ -1107,11 +1107,18 @@ class Converter {
     /**
      * Whether {@code expr} is a timestamp accessor in the arithmetic of an operand of integer
      * division ({@link #intDivisionOperand}) on a dialect whose accessors are not integers
-     * ({@link Dialect#accessorsAreIntegers}): it is cast to the integer type, one term.
+     * ({@link Dialect#accessorsAreIntegers}), or a duration accessor where the duration's total
+     * is not ({@link Dialect#durationTotalIsInteger}): it is cast to the integer type, one term.
      */
     private boolean isCastAccessor(CelExpr expr) {
-        return intDivisionOperand && !dialect.accessorsAreIntegers() && expr.getKind() == Kind.CALL
-                && ACCESSORS.contains(expr.call().function()) && expr.call().target().isPresent();
+        if (!intDivisionOperand || expr.getKind() != Kind.CALL
+                || !ACCESSORS.contains(expr.call().function()) || expr.call().target().isEmpty()) {
+            return false;
+        }
+        // A duration accessor is a total (Dialect#writeDurationTotal), of its own type.
+        return isDurationType(getType(expr.call().target().get()))
+                ? !dialect.durationTotalIsInteger()
+                : !dialect.accessorsAreIntegers();
     }
 
     /**
@@ -1904,8 +1911,11 @@ class Converter {
      * argument, written without parentheses of its own.
      */
     private void visitListConcatOperand(CelExpr concat, CelExpr operand) throws ConversionException {
-        if (dialect.guardsConcatenationAggregates() && containsAggregateBranch(operand)) {
-            writeGuardedConcatOperand(operand);
+        // An empty literal operand is left out before the operand is classified:
+        // (l.filter(...) + []) + r is guarded as l.filter(...) + r is.
+        CelExpr kept = withoutEmptyListOperands(operand);
+        if (dialect.guardsConcatenationAggregates() && containsAggregateBranch(kept)) {
+            writeGuardedConcatOperand(kept);
             return;
         }
         if (dialect.listConcatIsFunction()) {
@@ -1915,8 +1925,12 @@ class Converter {
         }
     }
 
-    /** Whether {@code operand} is a {@code map()}/{@code filter()}, or a conditional with one as a branch. */
-    private boolean containsAggregateBranch(CelExpr operand) {
+    /**
+     * Whether {@code written}, its empty literal operands left out ({@link #withoutEmptyListOperands}),
+     * is a {@code map()}/{@code filter()}, or a conditional with one as a branch.
+     */
+    private boolean containsAggregateBranch(CelExpr written) {
+        CelExpr operand = withoutEmptyListOperands(written);
         if (operand.getKind() == Kind.COMPREHENSION) {
             return true;
         }
@@ -1931,7 +1945,9 @@ class Converter {
      * function, whose branches are written so. The conditional counts one level toward the depth
      * limit, as visiting it would.
      */
-    private void writeGuardedConcatOperand(CelExpr operand) throws ConversionException {
+    private void writeGuardedConcatOperand(CelExpr written) throws ConversionException {
+        // A branch's empty literal operands are left out, as the operand's are.
+        CelExpr operand = withoutEmptyListOperands(written);
         if (operand.getKind() == Kind.COMPREHENSION) {
             CelExpr source = comprehensionSourceList(operand);
             SqlWriter test = source == null ? null : nullTest(source);
@@ -2562,7 +2578,10 @@ class Converter {
     }
 
     /** Writes {@code elem in collection}; {@code top} when it is at the top ({@link #topExprs}). */
-    private void writeIn(CelExpr expr, CelExpr elem, CelExpr collection, boolean top) throws ConversionException {
+    private void writeIn(CelExpr expr, CelExpr elem, CelExpr written, boolean top) throws ConversionException {
+        // x in l + [] is x in l: the empty literal operands are left out before the list is
+        // classified, so that it keeps the guard of a NULL list (SPEC.md, "NULL list columns").
+        CelExpr collection = withoutEmptyListOperands(written);
         CelType collectionType = getType(collection);
 
         // x in [] is false whatever x is (SPEC.md, "Empty lists"); where it is a condition at
@@ -5156,8 +5175,16 @@ class Converter {
             case FILTER -> {
                 CelExpr predicate = extractFilterPredicate(comp.loopStep());
                 SqlWriter body = () -> visitConditionWithElement(iterVar, predicate, true);
+                // Only the failure tests written in the predicate count: those of the list it
+                // filters (an inner filter(), guarded already) do not.
+                int[] predicateTests = {0};
+                SqlWriter countedBody = () -> {
+                    int before = failureTestsWritten;
+                    body.write();
+                    predicateTests[0] += failureTestsWritten - before;
+                };
                 SqlWriter writeFilter = () -> dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
-                        lambdaBody(iterVar, false, body));
+                        lambdaBody(iterVar, false, countedBody));
                 // filter() drops an element on which the predicate is NULL, where CEL fails: where
                 // the predicate has a failure test, or reads a field of an element of a list of
                 // objects, the filter is taken only where the predicate is decided on every
@@ -5167,9 +5194,8 @@ class Converter {
                 int start = str.length();
                 int params = parameters.size();
                 int savedParamCount = paramCount;
-                int tests = failureTestsWritten;
                 writeFilter.write();
-                if (jsonElementsOf(comp) == null && failureTestsWritten == tests) {
+                if (jsonElementsOf(comp) == null && predicateTests[0] == 0) {
                     return;
                 }
                 str.setLength(start);
@@ -5283,7 +5309,9 @@ class Converter {
      * ({@link Dialect#listColumnsCanBeNull}). SPEC.md, "NULL list columns": every list that may
      * be NULL is guarded, whatever declares it.
      */
-    private boolean isNullableList(CelExpr list) {
+    private boolean isNullableList(CelExpr written) {
+        // l + [] is l: its empty literal operands are left out before it is classified.
+        CelExpr list = withoutEmptyListOperands(written);
         return isJSONKeyList(list) || isRepeatedJSONField(list)
                 || (isNativeListColumn(list) && dialect.listColumnsCanBeNull());
     }
@@ -5337,7 +5365,8 @@ class Converter {
     }
 
     /** Writes {@code <list> IS NOT NULL} for a list that {@link #isNullableList}. */
-    private void writeNullableListGuard(CelExpr list) throws ConversionException {
+    private void writeNullableListGuard(CelExpr written) throws ConversionException {
+        CelExpr list = withoutEmptyListOperands(written);
         if (isJSONKeyList(list)) {
             writeJSONKeyListGuard(list);
             return;
@@ -6182,7 +6211,26 @@ class Converter {
                     leftOperand);
             return;
         }
+        if (isJSONListElement(operand)) {
+            dialect.writeJSONListIndexConcatOperand(str, () -> visit(operand), leftOperand);
+            return;
+        }
         visitMaybeNested(concat, operand);
+    }
+
+    /**
+     * Whether {@code expr} is {@code doc.labels[0]}: a constant index into a list held in JSON,
+     * which {@link #visitCallListIndex} writes as a step of the path ({@link Dialect#writeJSONListIndex}).
+     */
+    private boolean isJSONListElement(CelExpr expr) {
+        if (expr.getKind() != Kind.CALL || !INDEX.equals(expr.call().function()) || expr.call().args().size() != 2) {
+            return false;
+        }
+        CelExpr list = expr.call().args().get(0);
+        CelExpr index = expr.call().args().get(1);
+        return index.getKind() == Kind.CONSTANT && index.constant().getKind() == CelConstant.Kind.INT64_VALUE
+                && list.getKind() == Kind.SELECT && !list.select().testOnly() && shouldUseJSONPath(list)
+                && isListType(getType(list));
     }
 
     /**

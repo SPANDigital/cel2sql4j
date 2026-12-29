@@ -100,6 +100,12 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
     }
 
     /** False: {@code EXTRACT} is {@code numeric} from PostgreSQL 14 (SPEC.md, "Integer division"). */
+    /** False: {@code TRUNC(EXTRACT(EPOCH FROM d))} is numeric. */
+    @Override
+    public boolean durationTotalIsInteger() {
+        return false;
+    }
+
     @Override
     public boolean accessorsAreIntegers() {
         return false;
@@ -239,6 +245,18 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         }
         w.append('(');
         writeJSONPathAccess(w, writeBase, path, isFinal);
+        w.append(')');
+    }
+
+    @Override
+    public void writeJSONListIndexConcatOperand(StringBuilder w, SqlWriter writeElement, boolean leftOperand)
+            throws ConversionException {
+        if (leftOperand) {
+            writeElement.write();
+            return;
+        }
+        w.append('(');
+        writeElement.write();
         w.append(')');
     }
 

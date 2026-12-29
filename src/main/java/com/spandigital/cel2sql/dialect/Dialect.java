@@ -924,6 +924,16 @@ public interface Dialect {
     }
 
     /**
+     * Whether {@link #writeDurationTotal} is of an integer type. The default is true. PostgreSQL
+     * ({@code numeric}) and DuckDB ({@code DOUBLE}, which {@code //} divides exactly:
+     * {@code 30.0 // 4} is 7.5) answer false: as an operand of integer {@code /} or {@code %},
+     * at any depth of its arithmetic, the total is cast to the integer type.
+     */
+    default boolean durationTotalIsInteger() {
+        return true;
+    }
+
+    /**
      * Whether {@link #writeDurationTotal} has an operator at its top level, so that as an operand
      * of arithmetic it is parenthesized. The default is false; Spark's {@code ... div n} is.
      */
@@ -1048,6 +1058,19 @@ public interface Dialect {
     default void writeJSONConcatOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal,
                                         boolean leftOperand) throws ConversionException {
         writeJSONPathAccess(w, writeBase, path, isFinal);
+    }
+
+    /**
+     * Writes an element of a list held in JSON ({@link #writeJSONListIndex}, read as text) as an
+     * operand of string concatenation; {@code leftOperand} says which side it is on. The default
+     * writes it as it is. PostgreSQL parenthesizes a right operand, as
+     * {@link #writeJSONConcatOperand} does: {@code ||}, {@code ->} and {@code ->>} bind alike, from
+     * the left, so {@code 'prefix' || doc->'labels'->>0} would concatenate {@code 'prefix'} with
+     * the document.
+     */
+    default void writeJSONListIndexConcatOperand(StringBuilder w, SqlWriter writeElement, boolean leftOperand)
+            throws ConversionException {
+        writeElement.write();
     }
 
     private static void writeJSONPathStep(Dialect dialect, StringBuilder w, SqlWriter writeBase, List<String> path,
