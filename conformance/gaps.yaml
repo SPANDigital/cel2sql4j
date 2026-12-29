@@ -65,15 +65,6 @@
 - id: json/json_dyn_list_nested_exists_negated_concat
   dialects: [spark]
   reason: 'spark: writes exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), y -> NOT exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), x -> x <=> concat(y, ''!'')))'
-- id: json/json_int_divided
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: 'postgresql: writes ((string_int_map->>''one'')::numeric) / 2 = 0 | mysql: writes ((string_int_map->>''$.one'') + 0) / 2 = 0 | sqlite: writes ((json_extract(string_int_map, ''$.one'')) + 0) / 2 = 0 | duckdb: writes ((string_int_map->>''one'')::DOUBLE) / 2 = 0 | bigquery: writes (CAST(JSON_VALUE(string_int_map, ''$.one'') AS FLOAT64)) / 2 = 0 | spark: writes ((get_json_object(string_int_map, ''$.one'')) + 0) / 2 = 0'
-- id: json/json_int_divided_negative
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: 'postgresql: writes ((string_int_map->>''one'')::numeric - 4) / 2 = -1 | mysql: writes ((string_int_map->>''$.one'') + 0 - 4) / 2 = -1 | sqlite: writes ((json_extract(string_int_map, ''$.one'')) + 0 - 4) / 2 = -1 | duckdb: writes ((string_int_map->>''one'')::DOUBLE - 4) / 2 = -1 | bigquery: writes (CAST(JSON_VALUE(string_int_map, ''$.one'') AS FLOAT64) - 4) / 2 = -1 | spark: writes ((get_json_object(string_int_map, ''$.one'')) + 0 - 4) / 2 = -1'
-- id: json/json_int_in_timestamp
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: 'postgresql: writes to_timestamp((string_int_map->>''one'')::numeric + 1704103199) = created_at | mysql: writes FROM_UNIXTIME((string_int_map->>''$.one'') + 0 + 1704103199) = created_at | sqlite: writes julianday((json_extract(string_int_map, ''$.one'')) + 0 + 1704103199, ''unixepoch'') = julianday(created_at) | duckdb: writes to_timestamp((string_int_map->>''one'')::DOUBLE + 1704103199) = created_at | bigquery: writes TIMESTAMP_SECONDS(CAST(JSON_VALUE(string_int_map, ''$.one'') AS FLOAT64) + 1704103199) = created_at | spark: writes CAST((get_json_object(string_int_map, ''$.one'')) + 0 + 1704103199 AS TIMESTAMP) = created_at'
 - id: json/json_dyn_list_exists_not_equals_expression
   dialects: [spark]
   reason: 'spark: writes exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), l -> l != concat(''ne'', ''w''))'
@@ -83,51 +74,6 @@
 - id: json/json_repeated_list_map_size_zero_null
   dialects: [postgresql, mysql, sqlite, duckdb, bigquery]
   reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY(SELECT n || ''!'' FROM jsonb_array_elements_text(product.notes) AS n), 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(CONCAT(n.value, ''!'')) FROM JSON_TABLE(product.notes, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS n)), 0) = 0 | sqlite: writes COALESCE(json_array_length((SELECT json_group_array(n.value || ''!'') FROM json_each(product.notes) AS n)), 0) = 0 | duckdb: writes COALESCE(array_length(ARRAY(SELECT n || ''!'' FROM UNNEST(CAST(product.notes AS VARCHAR[])) AS _t(n))), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY(SELECT n || ''!'' FROM UNNEST(JSON_VALUE_ARRAY(product.notes)) AS n)) = 0'
-- id: json/json_int_timestamp
-  dialects: [mysql, opensearch]
-  reason: 'mysql: writes FROM_UNIXTIME(CAST(string_int_map->>''$.one'' AS SIGNED)) < created_at | opensearch: writes FROM_UNIXTIME(CAST(string_int_map.one AS LONG)) < created_at'
-- id: operators/modulo
-  dialects: [opensearch]
-  reason: 'opensearch: writes MOD(5, 3) = 2'
-- id: operators/int_division
-  dialects: [mysql, duckdb, bigquery, spark]
-  reason: 'mysql: writes age / 7 = 4 | duckdb: writes age / 7 = 4 | bigquery: writes age / 7 = 4 | spark: writes age / 7 = 4'
-- id: operators/int_division_negative
-  dialects: [mysql, duckdb, bigquery, spark]
-  reason: 'mysql: writes (age - 40) / 7 = -1 | duckdb: writes (age - 40) / 7 = -1 | bigquery: writes (age - 40) / 7 = -1 | spark: writes (age - 40) / 7 = -1'
-- id: operators/int_division_in_arithmetic
-  dialects: [mysql, duckdb, bigquery, spark]
-  reason: 'mysql: writes age / 2 * 2 = age - 1 | duckdb: writes age / 2 * 2 = age - 1 | bigquery: writes age / 2 * 2 = age - 1 | spark: writes age / 2 * 2 = age - 1'
-- id: operators/int_modulo_negative
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
-  reason: 'postgresql: writes MOD((age - 40), 7) = -3 | mysql: writes MOD((age - 40), 7) = -3 | sqlite: writes MOD((age - 40), 7) = -3 | duckdb: writes MOD((age - 40), 7) = -3 | bigquery: writes MOD((age - 40), 7) = -3 | spark: writes MOD((age - 40), 7) = -3 | opensearch: writes MOD((age - 40), 7) = -3'
-- id: operators/int_division_by_expression
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
-  reason: 'postgresql: writes age / (age - 30) = 0 | mysql: writes age / (age - 30) = 0 | sqlite: writes age / (age - 30) = 0 | duckdb: writes age / (age - 30) = 0 | bigquery: writes age / (age - 30) = 0 | spark: writes age / (age - 30) = 0 | opensearch: writes age / (age - 30) = 0'
-- id: operators/int_modulo_by_expression
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
-  reason: 'postgresql: writes MOD(age, (age - 30)) = 0 | mysql: writes MOD(age, (age - 30)) = 0 | sqlite: writes MOD(age, (age - 30)) = 0 | duckdb: writes MOD(age, (age - 30)) = 0 | bigquery: writes MOD(age, (age - 30)) = 0 | spark: writes MOD(age, (age - 30)) = 0 | opensearch: writes MOD(age, (age - 30)) = 0'
-- id: operators/int_division_by_zero
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
-  reason: 'postgresql: converts instead of failing: age / 0 = 0 | mysql: converts instead of failing: age / 0 = 0 | sqlite: converts instead of failing: age / 0 = 0 | duckdb: converts instead of failing: age / 0 = 0 | bigquery: converts instead of failing: age / 0 = 0 | spark: converts instead of failing: age / 0 = 0 | opensearch: converts instead of failing: age / 0 = 0'
-- id: operators/int_modulo_by_zero
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
-  reason: 'postgresql: converts instead of failing: MOD(age, 0) = 0 | mysql: converts instead of failing: MOD(age, 0) = 0 | sqlite: converts instead of failing: MOD(age, 0) = 0 | duckdb: converts instead of failing: MOD(age, 0) = 0 | bigquery: converts instead of failing: MOD(age, 0) = 0 | spark: converts instead of failing: MOD(age, 0) = 0 | opensearch: converts instead of failing: MOD(age, 0) = 0'
 - id: strings/split_filter_size_zero_null
   dialects: [postgresql, duckdb, bigquery]
   reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY(SELECT w FROM UNNEST(regexp_split_to_array(name, ''***='' || '' '')) AS w WHERE w IS DISTINCT FROM ''a''), 1), 0) = 0 | duckdb: writes COALESCE(array_length(ARRAY(SELECT w FROM UNNEST(STRING_SPLIT(name, '' '')) AS _t(w) WHERE w IS DISTINCT FROM ''a'')), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY(SELECT w FROM UNNEST(SPLIT(name, '' '')) AS w WHERE w IS DISTINCT FROM ''a'')) = 0'
-- id: timestamps/timestamp_of_int_compare
-  dialects: [mysql]
-  reason: 'mysql: writes created_at > FROM_UNIXTIME(1704067200)'
-- id: timestamps/timestamp_of_int_expression
-  dialects: [mysql]
-  reason: 'mysql: writes FROM_UNIXTIME(age * 60000000) < created_at'
-- id: timestamps/timestamp_of_int_getFullYear
-  dialects: [mysql]
-  reason: 'mysql: writes EXTRACT(YEAR FROM FROM_UNIXTIME(age * 60000000)) = 2002'
-- id: timestamps/timestamp_of_int_division
-  dialects: [mysql, duckdb, bigquery, spark]
-  reason: 'mysql: writes FROM_UNIXTIME(3408138001 / 2) = created_at | duckdb: writes to_timestamp(3408138001 / 2) = created_at | bigquery: writes TIMESTAMP_SECONDS(3408138001 / 2) = created_at | spark: writes CAST(3408138001 / 2 AS TIMESTAMP) = created_at'
-- id: timestamps/timestamp_of_negative_int_getFullYear
-  dialects: [mysql]
-  reason: 'mysql: writes EXTRACT(YEAR FROM FROM_UNIXTIME(age - 100)) = 1969'

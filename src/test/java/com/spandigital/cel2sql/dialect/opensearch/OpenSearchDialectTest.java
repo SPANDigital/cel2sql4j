@@ -290,7 +290,7 @@ class OpenSearchDialectTest {
             Arguments.of("name.endsWith(\"z\")", "LOCATE(REVERSE('z'), REVERSE(name)) = 1"),
             Arguments.of("name.matches(\"^a.*z$\")", "(name REGEXP '[\\\\s\\\\S]*(?:^a.*z$)[\\\\s\\\\S]*') = 1"),
             Arguments.of("name in [\"a\", \"b\"]", "name IN ('a', 'b')"),
-            Arguments.of("age % 2 == 0", "MOD(age, 2) = 0"),
+            Arguments.of("age % 2 == 0", "age % 2 = 0"),
             Arguments.of("created_at.getDayOfWeek() == 1", "DAYOFWEEK(created_at) - 1 = 1"),
             Arguments.of("created_at + duration(\"1h\") > timestamp(\"2024-01-01T00:00:00Z\")",
                 "DATE_ADD(created_at, INTERVAL 1 HOUR) > CAST('2024-01-01T00:00:00Z' AS TIMESTAMP)"),

@@ -58,12 +58,21 @@ class Cel2SqlOperatorTest {
                 "age - (age - 1) = 1"),
             allDialects("subtraction", "10 - 5 == 5", "10 - 5 = 5"),
             allDialects("multiplication", "3 * 4 == 12", "3 * 4 = 12"),
-            allDialects("division", "10 / 2 == 5", "10 / 2 = 5"),
-            // % is MOD(x, y) on every dialect (BigQuery has no % operator). The operands, and the
-            // call, keep the parentheses they would have beside %: redundant, but valid.
+            // Integer division truncates toward zero: / where it does, DIV on MySQL, // on DuckDB,
+            // DIV(a, b) on BigQuery (suite SPEC.md, "Integer division").
+            Stream.of(
+                Arguments.of("division", "10 / 2 == 5", "PostgreSQL", PG, "10 / 2 = 5"),
+                Arguments.of("division", "10 / 2 == 5", "MySQL", MYSQL, "10 DIV 2 = 5"),
+                Arguments.of("division", "10 / 2 == 5", "SQLite", SQLITE, "10 / 2 = 5"),
+                Arguments.of("division", "10 / 2 == 5", "DuckDB", DUCKDB, "10 // 2 = 5"),
+                Arguments.of("division", "10 / 2 == 5", "BigQuery", BQ, "DIV(10, 2) = 5")),
+            allDialects("double_division", "height / 2.0 == 0.8", "height / 2.0 = 0.8"),
+            // % is MOD(x, y) on every dialect but OpenSearch (BigQuery has no % operator). The
+            // operands are arguments, without parentheses of their own; the call keeps the
+            // parentheses it would have beside %: redundant, but valid.
             allDialects("modulo", "5 % 3 == 2", "MOD(5, 3) = 2"),
             allDialects("modulo_nested", "(age + 1) % 3 == 2 * (age % 2)",
-                "MOD((age + 1), 3) = 2 * (MOD(age, 2))")
+                "MOD(age + 1, 3) = 2 * (MOD(age, 2))")
         ).flatMap(s -> s);
     }
 

@@ -150,6 +150,12 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /** {@code div}, which truncates with and without ANSI mode; {@code /} gives a {@code DOUBLE} (SPEC.md, "Integer division"). */
+    @Override
+    public String intDivisionOperator() {
+        return "div";
+    }
+
     @Override
     public void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
         w.append("CAST(");

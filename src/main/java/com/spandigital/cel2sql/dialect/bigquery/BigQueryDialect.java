@@ -166,6 +166,12 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(" AS TIMESTAMP)");
     }
 
+    /** Null: {@code DIV(a, b)}, which truncates; {@code /} gives a {@code FLOAT64} (SPEC.md, "Integer division"). */
+    @Override
+    public String intDivisionOperator() {
+        return null;
+    }
+
     /** {@code TIMESTAMP_SECONDS(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
     @Override
     public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {

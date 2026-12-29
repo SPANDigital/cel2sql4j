@@ -1040,7 +1040,8 @@ class Cel2SqlDialectSemanticsTest {
     void timestampOfAJsonIntCastsItToAnInteger() throws Exception {
         String cel = "timestamp(string_int_map.one) < created_at";
         assertThat(convertReview(cel, PG)).isEqualTo("to_timestamp(CAST(string_int_map->>'one' AS BIGINT)) < created_at");
-        assertThat(convertReview(cel, MYSQL)).isEqualTo("FROM_UNIXTIME(CAST(string_int_map->>'$.one' AS SIGNED)) < created_at");
+        assertThat(convertReview(cel, MYSQL))
+            .isEqualTo("TIMESTAMP '1970-01-01 00:00:00' + INTERVAL CAST(string_int_map->>'$.one' AS SIGNED) SECOND < created_at");
         assertThat(convertReview(cel, SQLITE))
             .isEqualTo("julianday(CAST(json_extract(string_int_map, '$.one') AS INTEGER), 'unixepoch') < julianday(created_at)");
         assertThat(convertReview(cel, DUCKDB)).isEqualTo("to_timestamp(CAST(string_int_map->>'one' AS BIGINT)) < created_at");
@@ -1049,7 +1050,7 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convertReview(cel, SPARK))
             .isEqualTo("CAST(CAST(get_json_object(string_int_map, '$.one') AS BIGINT) AS TIMESTAMP) < created_at");
         assertThat(convertReview(cel, new OpenSearchDialect()))
-            .isEqualTo("FROM_UNIXTIME(CAST(string_int_map.one AS LONG)) < created_at");
+            .isEqualTo("FROM_UNIXTIME((string_int_map.one)) < created_at");
         assertThat(convertReview("timestamp(string_int_map.one).getHours() == 1", SQLITE))
             .isEqualTo("CAST(strftime('%H', datetime(CAST(json_extract(string_int_map, '$.one') AS INTEGER), 'unixepoch')) AS INTEGER) = 1");
     }

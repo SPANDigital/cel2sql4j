@@ -154,6 +154,15 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append(" AS TIMESTAMPTZ)");
     }
 
+    /**
+     * {@code //}, which truncates toward zero, also for negatives, and is exact for a
+     * {@code BIGINT} beyond 2^53; {@code /} gives a {@code DOUBLE} (SPEC.md, "Integer division").
+     */
+    @Override
+    public String intDivisionOperator() {
+        return "//";
+    }
+
     /** {@code to_timestamp(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
     @Override
     public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {

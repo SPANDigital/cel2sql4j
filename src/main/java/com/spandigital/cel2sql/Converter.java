@@ -258,6 +258,13 @@ class Converter {
     // timestamps by value (Dialect.comparesTimestampsByValue); visit writes such an operand
     // through Dialect.writeTimestampComparisonOperand.
     private final Set<Long> timestampComparisonOperands = new java.util.HashSet<>();
+    /**
+     * True while an operand of integer {@code /} or {@code %}, or the argument of
+     * {@code timestamp()} of an int, is written: a JSON int in the arithmetic that forms it is
+     * cast to the dialect's integer type ({@link Dialect#writeJSONInt}; cel2sql-conformance
+     * SPEC.md, "JSON numbers"). {@link #visit} clears it below anything but arithmetic.
+     */
+    private boolean jsonIntCast;
     // How many of the expressions being written, where the dialect writes exists() as a field
     // predicate (OpenSearch), have their value taken rather than run as a query: a conditional,
     // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
@@ -433,6 +440,12 @@ class Converter {
      */
     private void visit(CelExpr expr) throws ConversionException {
         depth++;
+        boolean cast = jsonIntCast;
+        if (cast && !(expr.getKind() == Kind.CALL && ARITHMETIC_OPERATORS.contains(expr.call().function()))) {
+            // A JSON int is cast in the arithmetic that forms the operand or argument, not in a
+            // function, comprehension or condition below it (jsonIntCast).
+            jsonIntCast = false;
+        }
         try {
             checkLimits();
             if (timestampComparisonOperands.contains(expr.id())) {
@@ -441,6 +454,7 @@ class Converter {
             }
             visitKind(expr);
         } finally {
+            jsonIntCast = cast;
             depth--;
         }
     }
@@ -963,9 +977,8 @@ class Converter {
             }
         }
 
-        if (MODULO.equals(fun)) {
-            dialect.writeModulo(str, () -> visitNumericOperand(expr, lhs, rhs, true),
-                    () -> visitNumericOperand(expr, rhs, lhs, true));
+        if (MODULO.equals(fun) || (DIVIDE.equals(fun) && isIntDivision(expr, lhs, rhs))) {
+            writeIntDivision(expr, lhs, rhs, MODULO.equals(fun));
             return;
         }
 
@@ -990,6 +1003,116 @@ class Converter {
         visitNumericOperand(expr, lhs, rhs, tight);
         str.append(' ').append(sqlOp).append(' ');
         visitNumericOperand(expr, rhs, lhs, tight);
+    }
+
+    /**
+     * Whether the {@code /} call {@code expr} divides ints: its checked type, or that of an
+     * operand, is {@code int} or {@code uint}. CEL has no arithmetic between an int and a double,
+     * so an int operand makes it integer division whatever the other's type (a {@code dyn} value).
+     */
+    private boolean isIntDivision(CelExpr expr, CelExpr lhs, CelExpr rhs) {
+        return isIntegerType(getType(expr)) || isIntegerType(getType(lhs)) || isIntegerType(getType(rhs));
+    }
+
+    /**
+     * Writes CEL's {@code /} between two ints, or {@code %}, in the dialect's form that truncates
+     * toward zero (cel2sql-conformance SPEC.md, "Integer division"): an infix operator
+     * ({@link Dialect#intDivisionOperator}, {@link Dialect#moduloOperator}), whose operands are
+     * parenthesized as for {@code /}, or a function ({@link Dialect#writeIntDivision},
+     * {@link Dialect#writeModulo}), whose operands are arguments. A divisor that is the literal 0
+     * fails, as CEL does on every row; any divisor but an int literal is {@code NULLIF(d, 0)},
+     * NULL where CEL fails. A JSON int in either operand, at any depth of its arithmetic, is cast
+     * to the dialect's integer type ({@link #jsonIntCast}).
+     */
+    private void writeIntDivision(CelExpr expr, CelExpr lhs, CelExpr rhs, boolean modulo) throws ConversionException {
+        Long divisor = intLiteralValue(rhs);
+        if (divisor != null && divisor == 0) {
+            throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
+                    "division by zero: the divisor of " + (modulo ? "%" : "/") + " is the literal 0");
+        }
+        String op = modulo ? dialect.moduloOperator() : dialect.intDivisionOperator();
+        boolean outer = jsonIntCast;
+        jsonIntCast = true;
+        try {
+            SqlWriter writeDivisor = divisor != null
+                    ? (op != null ? () -> visitNumericOperand(expr, rhs, lhs, true)
+                                  : () -> writeDivisionArgument(rhs, lhs))
+                    : () -> {
+                        str.append("NULLIF(");
+                        writeDivisionArgument(rhs, lhs);
+                        str.append(", 0)");
+                    };
+            if (op != null) {
+                visitNumericOperand(expr, lhs, rhs, true);
+                str.append(' ').append(op).append(' ');
+                writeDivisor.write();
+            } else if (modulo) {
+                dialect.writeModulo(str, () -> writeDivisionArgument(lhs, rhs), writeDivisor);
+            } else {
+                dialect.writeIntDivision(str, () -> writeDivisionArgument(lhs, rhs), writeDivisor);
+            }
+        } finally {
+            jsonIntCast = outer;
+        }
+    }
+
+    /**
+     * Writes an operand of integer {@code /} or {@code %} as a function argument
+     * ({@code DIV(a, b)}, {@code MOD(a, b)}, {@code NULLIF(d, 0)}): a whole expression, without
+     * parentheses of its own, a JSON value converted as in arithmetic.
+     */
+    private void writeDivisionArgument(CelExpr operand, CelExpr other) throws ConversionException {
+        if (jsonIntCast && isJSONInt(operand)) {
+            valueDepth++;
+            try {
+                dialect.writeJSONInt(str, () -> visit(operand));
+            } finally {
+                valueDepth--;
+            }
+            return;
+        }
+        if (isJSONFieldRequiringCast(operand, other)) {
+            valueDepth++;
+            try {
+                dialect.writeJSONNumber(str, () -> visit(operand));
+            } finally {
+                valueDepth--;
+            }
+            return;
+        }
+        visitWhole(operand);
+    }
+
+    /** The value of {@code expr} if it is an int or uint literal, or unary minus of one; null otherwise. */
+    private static Long intLiteralValue(CelExpr expr) {
+        long sign = 1;
+        CelExpr e = expr;
+        if (e.getKind() == Kind.CALL && NEGATE.equals(e.call().function()) && e.call().args().size() == 1) {
+            sign = -1;
+            e = e.call().args().get(0);
+        }
+        if (e.getKind() != Kind.CONSTANT) {
+            return null;
+        }
+        return switch (e.constant().getKind()) {
+            case INT64_VALUE -> sign * e.constant().int64Value();
+            case UINT64_VALUE -> sign * e.constant().uint64Value().longValue();
+            default -> null;
+        };
+    }
+
+    /**
+     * Whether {@code expr} is a JSON value whose CEL type is {@code int} or {@code uint}, such as
+     * a value of a {@code map<string, int>} variable: a field or string-keyed index of a JSON
+     * value.
+     */
+    private boolean isJSONInt(CelExpr expr) {
+        if (!isIntegerType(getType(expr))) {
+            return false;
+        }
+        boolean access = (expr.getKind() == Kind.SELECT && !expr.select().testOnly())
+                || (expr.getKind() == Kind.CALL && INDEX.equals(expr.call().function()));
+        return access && shouldUseJSONPath(expr);
     }
 
     // ========================================================================
@@ -1373,6 +1496,19 @@ class Converter {
 
     private void writeNumericOperand(CelExpr parent, CelExpr operand, CelExpr other, boolean tight)
             throws ConversionException {
+        if (jsonIntCast && isJSONInt(operand)) {
+            // In integer division or timestamp(): the dialect's integer type, one term
+            // (CAST(x->>'k' AS BIGINT) / 2) unless the dialect says otherwise.
+            boolean parens = tight && !dialect.jsonIntIsOneTerm();
+            if (parens) {
+                str.append('(');
+            }
+            dialect.writeJSONInt(str, () -> visitMaybeNested(parent, operand));
+            if (parens) {
+                str.append(')');
+            }
+            return;
+        }
         if (!isJSONFieldRequiringCast(operand, other)) {
             visitMaybeNested(parent, operand);
             return;
@@ -3118,21 +3254,30 @@ class Converter {
     }
 
     /**
-     * Writes {@code n}, the int argument of {@code timestamp(n)}. An int read from JSON, such as a
-     * value of a {@code map<string, int>} JSON variable, is JSON text, which the Unix-seconds
-     * functions would read as a date or reject: it is cast to the dialect's integer type first,
-     * {@code CAST(string_int_map->>'one' AS BIGINT)}.
+     * Writes {@code n}, the int argument of {@code timestamp(n)}, as a whole expression. A JSON
+     * int anywhere in its arithmetic, such as a value of a {@code map<string, int>} JSON
+     * variable, is cast to the dialect's integer type ({@link Dialect#writeJSONInt},
+     * {@link #jsonIntCast}), {@code CAST(string_int_map->>'one' AS BIGINT)}: BigQuery's
+     * {@code TIMESTAMP_SECONDS} takes an {@code INT64} only (cel2sql-conformance SPEC.md, "JSON
+     * numbers").
      */
     private void writeUnixSeconds(CelExpr arg) throws ConversionException {
-        if (!shouldUseJSONPath(arg) && !isSingleStepJSONIndex(arg)) {
+        boolean outer = jsonIntCast;
+        jsonIntCast = true;
+        try {
+            if (isJSONInt(arg)) {
+                valueDepth++;
+                try {
+                    dialect.writeJSONInt(str, () -> visit(arg));
+                } finally {
+                    valueDepth--;
+                }
+                return;
+            }
             visitWhole(arg);
-            return;
+        } finally {
+            jsonIntCast = outer;
         }
-        str.append("CAST(");
-        visitWhole(arg);
-        str.append(" AS ");
-        dialect.writeTypeName(str, TYPE_CONVERT_INT);
-        str.append(')');
     }
 
     /** Whether {@code type} is an int or a uint. */

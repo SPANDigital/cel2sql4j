@@ -253,9 +253,20 @@ class Cel2SqlTimestampAccessorTest {
             String wrapped = operand(sql);
             for (String op : List.of("+", "-", "*", "/", "%")) {
                 if (op.equals("%")) {
-                    // % is MOD(x, y), with the operand as it would be beside %.
-                    assertThat(convert(call + " % 7 == 5", dialect)).isEqualTo("MOD(" + wrapped + ", 7) = 5");
-                    assertThat(convert("7 % " + call + " == 5", dialect)).isEqualTo("MOD(7, " + wrapped + ") = 5");
+                    // % is MOD(x, y), whose operands are arguments; a divisor that is not an int
+                    // literal is NULLIF(d, 0) (suite SPEC.md, "Integer division").
+                    assertThat(convert(call + " % 7 == 5", dialect)).isEqualTo("MOD(" + sql + ", 7) = 5");
+                    assertThat(convert("7 % " + call + " == 5", dialect))
+                        .isEqualTo("MOD(7, NULLIF(" + sql + ", 0)) = 5");
+                    continue;
+                }
+                if (op.equals("/")) {
+                    // Integer division: the dialect's truncating operator, or DIV(a, b) on BigQuery.
+                    String div = dialect.intDivisionOperator();
+                    assertThat(convert(call + " / 7 == 5", dialect)).isEqualTo(div == null
+                        ? "DIV(" + sql + ", 7) = 5" : wrapped + " " + div + " 7 = 5");
+                    assertThat(convert("7 / " + call + " == 5", dialect)).isEqualTo(div == null
+                        ? "DIV(7, NULLIF(" + sql + ", 0)) = 5" : "7 " + div + " NULLIF(" + sql + ", 0) = 5");
                     continue;
                 }
                 assertThat(convert(call + " " + op + " 7 == 5", dialect))
