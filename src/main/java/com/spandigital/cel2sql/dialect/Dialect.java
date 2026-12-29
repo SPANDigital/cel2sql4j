@@ -1483,6 +1483,16 @@ public interface Dialect {
      * membership reads them. {@code writeArray} writes the list as JSON. The concatenation's NULL
      * test still guards it. The default refuses it.
      */
+    /**
+     * Whether {@link #writeJSONArrayInConcat} reads the elements as text, so that a list of
+     * numbers held in JSON cannot be concatenated with a native list ({@code text[] || integer[]}
+     * on PostgreSQL) and is refused. The default is true; MySQL, which keeps the JSON array,
+     * answers false.
+     */
+    default boolean jsonArrayInConcatIsText() {
+        return true;
+    }
+
     default void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
             throws ConversionException {
         throw ConversionException.of("Unsupported dialect feature",

@@ -1920,7 +1920,15 @@ class Converter {
         }
         if (isJSONArrayValue(kept)) {
             // A list held in JSON is the dialect's native list of its elements (PostgreSQL has no
-            // jsonb || text[]); the concatenation's NULL test guards it.
+            // jsonb || text[]); the concatenation's NULL test guards it. Those elements are text:
+            // a list of numbers would be text[] || integer[], so it is refused where the dialect
+            // converts the list.
+            if (dialect.jsonArrayInConcatIsText() && getType(kept) instanceof ListType listType
+                    && listType.elemType().kind() != CelKind.STRING && listType.elemType().kind() != CelKind.DYN) {
+                throw unsupportedFeature("a concatenation with a list of " + listType.elemType().name()
+                        + " held in JSON is not supported by the " + dialect.name()
+                        + " dialect, which reads its elements as text");
+            }
             dialect.writeJSONArrayInConcat(str, () -> visitJSONArray(kept), isJSONBValue(kept));
             return;
         }
@@ -6048,7 +6056,9 @@ class Converter {
      * Whether {@code expr} is the empty list: the literal {@code []}, or {@code map()} or
      * {@code filter()} of one (SPEC.md, "Empty lists").
      */
-    private boolean isEmptyListValue(CelExpr expr) {
+    private boolean isEmptyListValue(CelExpr written) {
+        // [] + [] is []: empty literal operands of a concatenation are left out first.
+        CelExpr expr = withoutEmptyListOperands(written);
         if (expr.getKind() == Kind.LIST) {
             return expr.list().elements().isEmpty();
         }

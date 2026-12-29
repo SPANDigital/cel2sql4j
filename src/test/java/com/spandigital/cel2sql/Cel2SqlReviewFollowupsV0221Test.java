@@ -4,6 +4,8 @@ import com.spandigital.cel2sql.dialect.Dialect;
 import com.spandigital.cel2sql.dialect.bigquery.BigQueryDialect;
 import com.spandigital.cel2sql.dialect.duckdb.DuckDbDialect;
 import com.spandigital.cel2sql.dialect.mysql.MySqlDialect;
+import com.spandigital.cel2sql.dialect.opensearch.OpenSearchDialect;
+import com.spandigital.cel2sql.error.ConversionException;
 import com.spandigital.cel2sql.dialect.postgres.PostgresDialect;
 import com.spandigital.cel2sql.dialect.spark.SparkDialect;
 import com.spandigital.cel2sql.dialect.sqlite.SqliteDialect;
@@ -19,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Follow-ups to the suite v0.22.1 round, from the review of the other ports: forms the suite does
@@ -46,10 +49,14 @@ class Cel2SqlReviewFollowupsV0221Test {
         .addVar("created_at", SimpleType.TIMESTAMP)
         .addVar("updated_at", SimpleType.TIMESTAMP)
         .addVar("doc", MapType.create(SimpleType.STRING, ListType.create(SimpleType.STRING)))
+        .addVar("doubles_doc", MapType.create(SimpleType.STRING, ListType.create(SimpleType.DOUBLE)))
+        .addVar("uints_doc", MapType.create(SimpleType.STRING, ListType.create(SimpleType.UINT)))
+        .addVar("name", SimpleType.STRING)
+        .addVar("age", SimpleType.INT)
         .build();
 
     private static ConvertOptions options(Dialect dialect) {
-        return ConvertOptions.defaults().withDialect(dialect).withJsonVariables("page", "nums_doc", "labels_doc", "doc");
+        return ConvertOptions.defaults().withDialect(dialect).withJsonVariables("page", "nums_doc", "labels_doc", "doc", "doubles_doc", "uints_doc");
     }
 
     private static String convert(String cel, Dialect dialect) throws Exception {
@@ -305,5 +312,41 @@ class Cel2SqlReviewFollowupsV0221Test {
             + "'y' = ANY(CAST(product.notes AS VARCHAR[]) || ['z']) END)");
         assertThat(Cel2Sql.convert(in, env.options(PG))).isEqualTo("NOT ('y' = ANY(CASE WHEN product.notes IS NOT NULL "
             + "THEN ARRAY(SELECT jsonb_array_elements_text(product.notes)) || ARRAY['z'] END))");
+    }
+
+    /**
+     * A list of numbers held in JSON would be read as text and concatenated with a list of
+     * numbers ({@code text[] || integer[]} on PostgreSQL, STRING and INT64 arrays on BigQuery): it
+     * is refused where the dialect converts the list. MySQL keeps the JSON array.
+     */
+    @Test
+    void jsonListOfNumbersInConcatenationIsRefused() throws Exception {
+        for (String cel : List.of("size(nums_doc.nums + [1]) == 3", "1 in nums_doc.nums + [7]",
+                "size(doubles_doc.xs + [1.5]) == 3", "size(uints_doc.us + [1u]) == 3")) {
+            for (Dialect d : List.of(PG, DUCKDB, BQ, SPARK)) {
+                assertThatThrownBy(() -> convert(cel, d)).as(d.name() + ": " + cel)
+                    .isInstanceOf(ConversionException.class)
+                    .hasMessage("Unsupported dialect feature");
+            }
+        }
+        assertThat(convert("size(nums_doc.nums + [1]) == 3", MYSQL))
+            .isEqualTo("JSON_LENGTH(JSON_MERGE_PRESERVE(nums_doc->'$.nums', JSON_ARRAY(1))) = 3");
+        // A list of strings is still converted.
+        assertThat(convert("size(labels_doc.labels + [\"z\"]) == 1", PG)).contains("jsonb_array_elements_text");
+    }
+
+    /**
+     * {@code [] + []} is the empty list wherever an empty list is classified: on OpenSearch
+     * {@code name in ([] + [])} is the condition {@code 1 = 0}, as {@code name in []} is, not a
+     * literal FALSE the plugin drops (which selected every row).
+     */
+    @Test
+    void membershipInAnEmptyConcatenationIsAConstantCondition() throws Exception {
+        Dialect os = new OpenSearchDialect();
+        assertThat(convert("name in ([] + [])", os)).isEqualTo("1 = 0").isEqualTo(convert("name in []", os));
+        assertThat(convert("!(name in ([] + []))", os)).isEqualTo("1 = 1").isEqualTo(convert("!(name in [])", os));
+        assertThat(convert("name in ([] + []) || age > 1", os)).isEqualTo("1 = 0 OR age > 1");
+        assertThat(convert("name in ([] + [])", PG)).isEqualTo("FALSE");
+        assertThat(convert("!(name in ([] + []))", PG)).isEqualTo(convert("!(name in [])", PG));
     }
 }

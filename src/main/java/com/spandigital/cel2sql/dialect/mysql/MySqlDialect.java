@@ -825,6 +825,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         return true;
     }
 
+    /** False: the JSON array is kept, whatever its elements. */
+    @Override
+    public boolean jsonArrayInConcatIsText() {
+        return false;
+    }
+
     /** The JSON array itself: MySQL's lists are JSON arrays already. */
     @Override
     public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
