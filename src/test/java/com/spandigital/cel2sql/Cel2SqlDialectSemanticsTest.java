@@ -895,17 +895,36 @@ class Cel2SqlDialectSemanticsTest {
     }
 
     /**
-     * Spark: inside exists() away from the top an element compared with any expression is
-     * null-safe; at the top it is not (suite SPEC.md, "Comprehensions on Spark").
+     * Spark: inside exists() away from the top an element compared by == with any expression is
+     * null-safe, and by != in any lambda; at the top == is not. Beside an operand that CEL may
+     * reject the comparison is NULL where it fails, CASE WHEN F(e) THEN ... END; a literal, a
+     * column or an element has no test, and a conditional tests its condition (suite SPEC.md,
+     * "Comprehensions on Spark").
      */
     @Test
     void sparkElementComparedWithAnExpressionInsideExists() throws Exception {
         assertThat(convert("!tags.exists(t, t == name + \"!\")", SPARK))
-            .isEqualTo("NOT exists(tags, t -> t <=> concat(name, '!'))");
+            .isEqualTo("NOT exists(tags, t -> CASE WHEN concat(name, '!') IS NOT NULL THEN t <=> concat(name, '!') END)");
         assertThat(convert("!tags.exists(t, t != name + \"!\")", SPARK))
-            .isEqualTo("NOT exists(tags, t -> NOT (t <=> concat(name, '!')))");
+            .isEqualTo("NOT exists(tags, t -> CASE WHEN concat(name, '!') IS NOT NULL THEN NOT (t <=> concat(name, '!')) END)");
         assertThat(convert("tags.exists(t, t == name + \"!\")", SPARK))
             .isEqualTo("exists(tags, t -> t = concat(name, '!'))");
+        assertThat(convert("tags.exists(t, t != name + \"!\")", SPARK))
+            .isEqualTo("exists(tags, t -> CASE WHEN concat(name, '!') IS NOT NULL THEN NOT (t <=> concat(name, '!')) END)");
+        assertThat(convert("!tags.exists(t, t == name)", SPARK)).isEqualTo("NOT exists(tags, t -> t <=> name)");
+        assertThat(convert("!tags.exists(t, (adult ? name : \"x\") == t)", SPARK))
+            .isEqualTo("NOT exists(tags, t -> CASE WHEN adult IS NOT NULL THEN (CASE adult WHEN TRUE THEN name "
+                + "WHEN FALSE THEN 'x' END) <=> t END)");
+        assertThat(convert("!tags.exists(t, t == (age > 1 ? name : name + \"!\"))", SPARK))
+            .isEqualTo("NOT exists(tags, t -> CASE WHEN CASE age > 1 WHEN TRUE THEN TRUE WHEN FALSE THEN "
+                + "concat(name, '!') IS NOT NULL END THEN t <=> (CASE age > 1 WHEN TRUE THEN name "
+                + "WHEN FALSE THEN concat(name, '!') END) END)");
+        assertThat(convert("!tags.exists(t, t == (age > 1 ? name : \"x\"))", SPARK))
+            .isEqualTo("NOT exists(tags, t -> CASE WHEN (age > 1) IS NOT NULL THEN t <=> (CASE age > 1 WHEN TRUE "
+                + "THEN name WHEN FALSE THEN 'x' END) END)");
+        // The other dialects keep their forms: the test is Spark's.
+        assertThat(convert("!tags.exists(t, t == name + \"!\")", PG))
+            .isEqualTo("NOT (CASE WHEN tags IS NOT NULL THEN EXISTS (SELECT 1 FROM UNNEST(tags) AS t WHERE t = name || '!') END)");
     }
 
     /**
@@ -975,7 +994,15 @@ class Cel2SqlDialectSemanticsTest {
     @Test
     void sparkBelowTopExistsFlagIsScopedToItsLambdaBody() throws Exception {
         assertThat(convert("!tags.exists(x, [1].all(x, x == age + 1))", SPARK))
-            .isEqualTo("NOT exists(tags, x -> forall(array(1), x -> x = age + 1))");
+            .isEqualTo("NOT exists(tags, x -> forall(array(1), x -> CASE WHEN age + 1 IS NOT NULL THEN x <=> age + 1 END))");
+        // At the top the rule holds in no lambda, and a filter() lambda inside an exists() at the
+        // top is not under it.
+        assertThat(convert("tags.exists(x, tags.filter(y, y == x + \"!\").size() > 0)", SPARK))
+            .isEqualTo("exists(tags, x -> array_size(filter(tags, y -> y = concat(x, '!'))) > 0)");
+        // Inside an exists() away from the top every lambda is, an outer element included.
+        assertThat(convert("!tags.exists(x, tags.exists(y, x == y + \"!\"))", SPARK))
+            .isEqualTo("NOT exists(tags, x -> exists(tags, y -> CASE WHEN concat(y, '!') IS NOT NULL "
+                + "THEN x <=> concat(y, '!') END))");
         assertThat(convert("!tags.filter(t, !(name == t + \"!\")).exists(name, name == \"a\")", SPARK))
             .isEqualTo("NOT exists(filter(tags, t -> NOT (name = concat(t, '!'))), name -> name <=> 'a')");
     }

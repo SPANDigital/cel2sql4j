@@ -16,31 +16,11 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# Failures found by the sync to suite v0.21.0, text checks (./gradlew test).
-- id: comprehensions/exists_negated_element_vs_missing_key
-  dialects: [spark]
-  reason: 'spark: writes NOT exists(string_list, x -> x <=> get_json_object(page, ''$.title''))'
-- id: comprehensions/exists_negated_element_vs_missing_key_arithmetic
-  dialects: [spark]
-  reason: 'spark: writes NOT exists(scores, s -> s <=> (get_json_object(string_int_map, ''$.two'')) + 0 + 88)'
-- id: comprehensions/exists_not_equals_missing_key
-  dialects: [spark]
-  reason: 'spark: writes exists(string_list, x -> x != get_json_object(page, ''$.title''))'
-- id: comprehensions/exists_negated_list_elements
-  dialects: [spark]
-  reason: 'spark: writes NOT exists(array(array(''a'', ''b''), array(''x'')), l -> l = string_list)'
-- id: comprehensions/exists_negated_element_vs_conditional
-  dialects: [spark]
-  reason: 'spark: writes NOT exists(array(''a''), x -> x <=> (CASE active WHEN TRUE THEN name WHEN FALSE THEN ''x'' END))'
-- id: comprehensions/exists_negated_element_vs_conditional_null_condition
-  dialects: [spark]
-  reason: 'spark: writes NOT exists(array(''a''), x -> x <=> (CASE adult WHEN TRUE THEN name WHEN FALSE THEN ''x'' END))'
-- id: json/json_dyn_list_exists_negated_concat
-  dialects: [spark]
-  reason: 'spark: writes NOT exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), l -> l <=> concat(product.name, ''!''))'
-- id: json/json_dyn_list_nested_exists_negated_concat
-  dialects: [spark]
-  reason: 'spark: writes exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), y -> NOT exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), x -> x <=> concat(y, ''!'')))'
-- id: json/json_dyn_list_exists_not_equals_expression
-  dialects: [spark]
-  reason: 'spark: writes exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), l -> l != concat(''ne'', ''w''))'
+# There are no entries: cel2sql4j passes every case of suite v0.21.0 on every
+# dialect. The gaps that the sync to v0.21.0 found (integer division and modulo,
+# JSON ints in division and timestamp(), the MySQL epoch form of timestamp(n),
+# size() of a conditional, a concatenation and [], the NULL-list guard for
+# repeated JSON columns and splits, timestamps moved by duration sums and
+# conditionals, durations in "in", and Spark's failure test for null-safe
+# element comparisons) are fixed.
+[]

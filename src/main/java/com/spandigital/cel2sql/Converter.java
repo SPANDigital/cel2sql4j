@@ -228,9 +228,9 @@ class Converter {
     private final Map<String, Boolean> jsonElementVars = new HashMap<>();
     // The lambda variables of the higher-order functions whose bodies are being written
     // (Dialect.writesComprehensionsAsHigherOrderFunctions), innermost first, each with whether its
-    // lambda is that of an exists() away from the top. An element of such an exists() compared
-    // with any expression is null-safe (see nullSafeOperands); the nearest binding of a name
-    // decides, so a nested lambda that reuses the name shadows it.
+    // body is under the null-safe rule: the lambda of an exists() away from the top or of a
+    // forall(), or any lambda inside one. There an element of any enclosing lambda compared by ==
+    // with any expression is null-safe, and by != in any lambda (see nullSafeOperands).
     private final Deque<Map.Entry<String, Boolean>> lambdaBindings = new ArrayDeque<>();
     private int paramCount;
     // The ids of the operands of AND being written: a disjunction that a negation pushed down to
@@ -1171,18 +1171,30 @@ class Converter {
         // A column or an element of a list of scalars, whose NULL is CEL's null, compared with a
         // literal or another such value: != is null-safe wherever it is, and == below the top
         // (SPEC.md, "NULL columns"), where FALSE and NULL do not select the same rows.
-        if (nullSafeOperands(lhs, rhs)) {
+        if (nullSafeOperands(lhs, rhs, !isEquals)) {
             SqlWriter writeLHS = () -> visitComparisonOperand(expr, lhs, true);
             SqlWriter writeRHS = () -> visitComparisonOperand(expr, rhs, false);
-            if (!isEquals) {
-                dialect.writeNullSafeNotEquals(str, writeLHS, writeRHS);
-                return;
-            }
-            boolean below = dialect.nullSafeEqualsInConditionalOnly()
+            boolean below = !isEquals || (dialect.nullSafeEqualsInConditionalOnly()
                     ? conditionalConditions.contains(expr.id())
-                    : !top;
+                    : !top);
             if (below) {
-                dialect.writeNullSafeEquals(str, writeLHS, writeRHS);
+                // Beside an operand that CEL may reject, a lambda element's comparison is NULL
+                // where that operand fails: CASE WHEN F(e) THEN x <=> e END (SPEC.md,
+                // "Comprehensions on Spark").
+                SqlWriter test = elementFailureTest(expr, lhs, rhs);
+                if (test != null) {
+                    str.append("CASE WHEN ");
+                    test.write();
+                    str.append(" THEN ");
+                }
+                if (isEquals) {
+                    dialect.writeNullSafeEquals(str, writeLHS, writeRHS);
+                } else {
+                    dialect.writeNullSafeNotEquals(str, writeLHS, writeRHS);
+                }
+                if (test != null) {
+                    str.append(" END");
+                }
                 return;
             }
         }
@@ -1294,48 +1306,166 @@ class Converter {
     /**
      * Whether a comparison of {@code lhs} and {@code rhs} is written null-safe (SPEC.md, "NULL
      * columns"): one is a column or an element ({@link #isNullableColumn}) and the other a literal
-     * other than {@code null} or a boolean, or another such value. Inside a higher-order
-     * {@code exists()} away from the top, the element of that {@code exists()} compared with any
-     * expression but a {@code null} or boolean literal is null-safe as well (SPEC.md,
-     * "Comprehensions on Spark"): {@code l = concat(...)} is NULL on a NULL element, where CEL
-     * gives false.
+     * other than {@code null} or a boolean, or another such value. On Spark a lambda element
+     * ({@link #isLambdaElement}) compared with any expression but a {@code null} or boolean
+     * literal is null-safe as well (SPEC.md, "Comprehensions on Spark"), for {@code ==} under the
+     * null-safe rule and for {@code !=} ({@code ne}) in any lambda: {@code l = concat(...)} is
+     * NULL on a NULL element, where CEL gives false.
      */
-    private boolean nullSafeOperands(CelExpr lhs, CelExpr rhs) {
+    private boolean nullSafeOperands(CelExpr lhs, CelExpr rhs, boolean ne) {
         boolean lhsColumn = isNullableColumn(lhs);
         boolean rhsColumn = isNullableColumn(rhs);
         if ((lhsColumn && (rhsColumn || isValueLiteral(rhs))) || (rhsColumn && isValueLiteral(lhs))) {
             return true;
         }
-        return (lhsColumn && isBelowTopExistsElement(lhs) && !isNullLiteral(rhs) && !isBoolLiteral(rhs))
-                || (rhsColumn && isBelowTopExistsElement(rhs) && !isNullLiteral(lhs) && !isBoolLiteral(lhs));
+        return (isLambdaElement(lhs, ne) && !isNullLiteral(rhs) && !isBoolLiteral(rhs))
+                || (isLambdaElement(rhs, ne) && !isNullLiteral(lhs) && !isBoolLiteral(lhs));
     }
 
     /**
-     * Whether {@code expr} is the element of a higher-order {@code exists()} written away from the
-     * top: its name's nearest lambda binding ({@link #lambdaBindings}) is that of such an
-     * {@code exists()}, whose body is being written.
+     * Whether {@code expr} is an element compared null-safely with any expression on Spark: the
+     * variable of a higher-order lambda around it ({@link #isLambdaVariable}), of a scalar or list
+     * type, for {@code !=} ({@code ne}) wherever it is and for {@code ==} where the innermost
+     * lambda being written is under the null-safe rule ({@link #lambdaBindings}): an
+     * {@code exists()} away from the top, a {@code forall()}, or any lambda inside one.
      */
-    private boolean isBelowTopExistsElement(CelExpr expr) {
+    private boolean isLambdaElement(CelExpr expr, boolean ne) {
+        if (!isLambdaVariable(expr)) {
+            return false;
+        }
+        return ne || lambdaBindings.peek().getValue();
+    }
+
+    /**
+     * Whether {@code expr} is the variable of a higher-order lambda whose body is being written
+     * ({@link #lambdaBindings}), an element of a list of scalars or of lists, not of objects whose
+     * fields the comprehension reads ({@link #jsonElementVars}).
+     */
+    private boolean isLambdaVariable(CelExpr expr) {
         if (lambdaBindings.isEmpty() || expr.getKind() != Kind.IDENT) {
             return false;
         }
         String name = expr.ident().name();
+        if (isJSONElementVar(name)) {
+            return false;
+        }
         for (Map.Entry<String, Boolean> binding : lambdaBindings) {
             if (binding.getKey().equals(name)) {
-                return binding.getValue();
+                return true;
             }
         }
         return false;
     }
 
     /**
+     * The writer of the failure test {@code F(e)} of the operand {@code e} that a lambda element
+     * ({@link #isLambdaVariable}) is compared with by {@code comparison} on Spark, or null where
+     * {@code e} needs none or neither operand is such an element ({@link #failureTest}).
+     */
+    private SqlWriter elementFailureTest(CelExpr comparison, CelExpr lhs, CelExpr rhs) throws ConversionException {
+        if (!dialect.writesComprehensionsAsHigherOrderFunctions()) {
+            return null;
+        }
+        if (isLambdaVariable(lhs)) {
+            return failureTest(comparison, rhs);
+        }
+        if (isLambdaVariable(rhs)) {
+            return failureTest(comparison, lhs);
+        }
+        return null;
+    }
+
+    /**
+     * The failure test {@code F(e)} of SPEC.md's "Comprehensions on Spark": a condition TRUE where
+     * CEL evaluates {@code e} without error and NULL where it fails, read from the form of
+     * {@code e}. Null for a literal, a variable of the environment or an element, or a field of a
+     * row-typed variable ({@link #hasNoFailureTest}); for a conditional {@code c ? a : b},
+     * {@code c IS NOT NULL} where neither branch has a test, otherwise
+     * {@code CASE c WHEN TRUE THEN F(a) WHEN FALSE THEN F(b) END} with {@code TRUE} for a branch
+     * that has none; for anything else {@code e IS NOT NULL}. {@code e} is written as an operand of
+     * {@code comparison} is, its parameters bound again. Each conditional is read once.
+     */
+    private SqlWriter failureTest(CelExpr comparison, CelExpr e) {
+        if (hasNoFailureTest(e)) {
+            return null;
+        }
+        if (e.getKind() == Kind.CALL && CONDITIONAL.equals(e.call().function())) {
+            CelExpr condition = e.call().args().get(0);
+            SqlWriter testA = failureTest(comparison, e.call().args().get(1));
+            SqlWriter testB = failureTest(comparison, e.call().args().get(2));
+            SqlWriter writeCondition = () -> {
+                conditionalConditions.add(condition.id());
+                visitPredicate(condition);
+            };
+            return () -> {
+                // The conditional counts one level toward the depth limit, as visiting it would.
+                depth++;
+                valueDepth++;
+                try {
+                    checkLimits();
+                    if (testA == null && testB == null) {
+                        boolean parens = !hasNoFailureTest(condition);
+                        if (parens) {
+                            str.append('(');
+                        }
+                        writeCondition.write();
+                        if (parens) {
+                            str.append(')');
+                        }
+                        str.append(" IS NOT NULL");
+                        return;
+                    }
+                    str.append("CASE ");
+                    writeCondition.write();
+                    str.append(" WHEN TRUE THEN ");
+                    if (testA == null) {
+                        str.append("TRUE");
+                    } else {
+                        testA.write();
+                    }
+                    str.append(" WHEN FALSE THEN ");
+                    if (testB == null) {
+                        str.append("TRUE");
+                    } else {
+                        testB.write();
+                    }
+                    str.append(" END");
+                } finally {
+                    valueDepth--;
+                    depth--;
+                }
+            };
+        }
+        return () -> {
+            visitComparisonOperand(comparison, e, false);
+            str.append(" IS NOT NULL");
+        };
+    }
+
+    /**
+     * Whether {@code e} needs no failure test ({@link #failureTest}): it does not fail in CEL, and
+     * its NULL is CEL's {@code null}. A literal (a parameter in the parameterized conversion), a
+     * variable of the environment or an element, or a field of a row-typed variable
+     * ({@code product.name}) that is not a step into JSON.
+     */
+    private boolean hasNoFailureTest(CelExpr e) {
+        return switch (e.getKind()) {
+            case CONSTANT, IDENT -> true;
+            case SELECT -> !e.select().testOnly() && !shouldUseJSONPath(e) && isFieldOfRowVariable(e);
+            default -> false;
+        };
+    }
+
+    /**
      * Writes the body of a higher-order function's lambda with {@code iterVar} bound
      * ({@link #lambdaBindings}) while it is written, and only then: the function's list is written
-     * outside the binding.
+     * outside the binding. The body is under the null-safe rule where {@code nullSafe} says so (an
+     * {@code exists()} away from the top, a {@code forall()}) or the lambda is inside one that is.
      */
-    private SqlWriter lambdaBody(String iterVar, boolean belowTopExists, SqlWriter body) {
+    private SqlWriter lambdaBody(String iterVar, boolean nullSafe, SqlWriter body) {
         return () -> {
-            lambdaBindings.push(Map.entry(iterVar, belowTopExists));
+            boolean inherited = !lambdaBindings.isEmpty() && lambdaBindings.peek().getValue();
+            lambdaBindings.push(Map.entry(iterVar, nullSafe || inherited));
             try {
                 body.write();
             } finally {
@@ -4556,7 +4686,7 @@ class Converter {
             case ALL -> {
                 CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
                 dialect.writeHigherOrderFunction(str, "forall", writeList, iterVar,
-                        lambdaBody(iterVar, false, () -> visitConditionWithElement(iterVar, predicate, false)));
+                        lambdaBody(iterVar, true, () -> visitConditionWithElement(iterVar, predicate, false)));
             }
             case EXISTS_ONE -> {
                 CelExpr predicate = extractExistsOnePredicate(comp.loopStep());
