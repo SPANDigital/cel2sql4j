@@ -103,6 +103,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         writePattern.write();
     }
 
+    /** True: {@code JSON_ARRAYAGG} of no rows is NULL. */
+    @Override
+    public boolean emptyListAggregateIsNull() {
+        return true;
+    }
+
     /** {@code ||} is logical OR on MySQL; lists are JSON arrays, joined by {@code JSON_MERGE_PRESERVE}. */
     @Override
     public void writeListConcat(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS) throws ConversionException {

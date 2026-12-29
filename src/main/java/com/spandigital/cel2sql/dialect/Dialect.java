@@ -768,6 +768,39 @@ public interface Dialect {
     }
 
     /**
+     * Writes {@code size()} of a computed list of lists, such as a concatenation: the number of
+     * its elements, its first dimension, NULL for a NULL list. The default is
+     * {@link #writeListColumnLength}, which counts the top-level elements on every dialect but
+     * PostgreSQL, whose {@code CARDINALITY} counts every scalar of a multidimensional array
+     * (6 for {@code ARRAY[[1,2],[3,4]] || ARRAY[[5,6]]}); it writes
+     * {@code COALESCE(ARRAY_LENGTH(x, 1), CARDINALITY(x))}, 0 for an empty array, with
+     * {@code writeList} written twice.
+     */
+    default void writeNestedListLength(StringBuilder w, SqlWriter writeList) throws ConversionException {
+        writeListColumnLength(w, writeList);
+    }
+
+    /**
+     * Whether the aggregate that builds the result of {@code map()} or {@code filter()} is NULL
+     * over no rows. The default is false; MySQL answers true, as {@code JSON_ARRAYAGG} of no rows
+     * is NULL: an operand of list concatenation that is such a result is then written
+     * {@code COALESCE(..., JSON_ARRAY())}, guarded so that a NULL source list stays NULL.
+     */
+    default boolean emptyListAggregateIsNull() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #writeModulo} gives an integer for integer operands. The default is true.
+     * SQLite answers false: its {@code MOD()} is a {@code REAL}, so as an operand of integer
+     * division, at any depth of its arithmetic, it is cast to the integer type,
+     * {@code CAST(MOD(7, 4) AS INTEGER) / 2} (cel2sql-conformance SPEC.md, "Integer division").
+     */
+    default boolean moduloIsInteger() {
+        return true;
+    }
+
+    /**
      * Whether a duration outside timestamp arithmetic is a value that compares by length: either
      * side of {@code duration("10s") > duration("9s")}, or the difference of two timestamps
      * (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). The default is
