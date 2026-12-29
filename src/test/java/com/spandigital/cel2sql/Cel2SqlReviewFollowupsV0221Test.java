@@ -45,10 +45,11 @@ class Cel2SqlReviewFollowupsV0221Test {
         .addVar("adult", SimpleType.BOOL)
         .addVar("created_at", SimpleType.TIMESTAMP)
         .addVar("updated_at", SimpleType.TIMESTAMP)
+        .addVar("doc", MapType.create(SimpleType.STRING, ListType.create(SimpleType.STRING)))
         .build();
 
     private static ConvertOptions options(Dialect dialect) {
-        return ConvertOptions.defaults().withDialect(dialect).withJsonVariables("page", "nums_doc", "labels_doc");
+        return ConvertOptions.defaults().withDialect(dialect).withJsonVariables("page", "nums_doc", "labels_doc", "doc");
     }
 
     private static String convert(String cel, Dialect dialect) throws Exception {
@@ -236,5 +237,73 @@ class Cel2SqlReviewFollowupsV0221Test {
         assertThat(convert("size([] + string_list) == 0", MYSQL)).isEqualTo("JSON_LENGTH(string_list) = 0");
         assertThat(convert("size(string_list + []) == 0", SQLITE)).isEqualTo("json_array_length(string_list) = 0");
         assertThat(convert("size(string_list + []) == 0", DUCKDB)).isEqualTo("array_length(string_list) = 0");
+    }
+
+    /**
+     * A list held in JSON is the dialect's native list of its elements before it is concatenated
+     * (PostgreSQL has no {@code jsonb || text[]}, DuckDB no JSON || VARCHAR[]); MySQL keeps the
+     * JSON array. The concatenation's NULL test still guards it.
+     */
+    @Test
+    void jsonListKeyInConcatenationIsANativeList() throws Exception {
+        assertThat(convert("size(doc.labels + [\"z\"]) == 1", PG)).isEqualTo("CARDINALITY(CASE WHEN doc->'labels' IS "
+            + "NOT NULL THEN ARRAY(SELECT jsonb_array_elements_text(doc->'labels')) || ARRAY['z'] END) = 1");
+        assertThat(convert("size(doc.labels + string_list) == 1", PG)).isEqualTo("CARDINALITY(CASE WHEN doc->'labels' "
+            + "IS NOT NULL AND string_list IS NOT NULL THEN ARRAY(SELECT jsonb_array_elements_text(doc->'labels')) "
+            + "|| string_list END) = 1");
+        assertThat(convert("size(doc.labels + [\"z\"]) == 1", DUCKDB))
+            .isEqualTo("array_length(CAST(doc->'labels' AS VARCHAR[]) || ['z']) = 1");
+        assertThat(convert("size(doc.labels + [\"z\"]) == 1", BQ))
+            .isEqualTo("ARRAY_LENGTH(JSON_VALUE_ARRAY(JSON_QUERY(doc, '$.labels')) || ['z']) = 1");
+        assertThat(convert("size(doc.labels + [\"z\"]) == 1", SPARK))
+            .isEqualTo("array_size(from_json(get_json_object(doc, '$.labels'), 'ARRAY<STRING>') || array('z')) = 1");
+        assertThat(convert("size(doc.labels + [\"z\"]) == 1", MYSQL))
+            .isEqualTo("JSON_LENGTH(JSON_MERGE_PRESERVE(doc->'$.labels', JSON_ARRAY('z'))) = 1");
+        assertThat(convert("\"y\" in doc.labels + [\"z\"]", PG)).isEqualTo("'y' = ANY(CASE WHEN doc->'labels' IS NOT "
+            + "NULL THEN ARRAY(SELECT jsonb_array_elements_text(doc->'labels')) || ARRAY['z'] END)");
+        assertThat(convert("\"y\" in doc.labels + [\"z\"]", DUCKDB))
+            .isEqualTo("'y' = ANY(CAST(doc->'labels' AS VARCHAR[]) || ['z'])");
+    }
+
+    /**
+     * Away from the top, DuckDB's {@code = ANY(NULL)} is false: membership in a concatenation is
+     * guarded by its NULL test, as membership in a list column is.
+     */
+    @Test
+    void duckDbMembershipInAConcatenationKeepsTheNullGuard() throws Exception {
+        assertThat(convert("!(\"y\" in doc.labels + [\"z\"])", DUCKDB)).isEqualTo("NOT (CASE WHEN (doc->'labels') IS NOT "
+            + "NULL THEN 'y' = ANY(CAST(doc->'labels' AS VARCHAR[]) || ['z']) END)");
+        assertThat(convert("!(\"y\" in string_list + [\"z\"])", DUCKDB))
+            .isEqualTo("NOT (CASE WHEN string_list IS NOT NULL THEN 'y' = ANY(string_list || ['z']) END)");
+        // A literal concatenation has no NULL test.
+        assertThat(convert("!(\"y\" in [\"a\"] + [\"z\"])", DUCKDB)).doesNotContain("CASE");
+    }
+
+    /**
+     * The same for a repeated JSON column of a row-typed variable, in the suite's {@code product}
+     * environment: {@code product.notes} is jsonb.
+     */
+    @Test
+    void repeatedJsonColumnInConcatenationIsANativeList() throws Exception {
+        com.spandigital.cel2sql.conformance.Suite suite = com.spandigital.cel2sql.conformance.Suite.load(
+            com.spandigital.cel2sql.conformance.Suite.defaultDir());
+        com.spandigital.cel2sql.conformance.Environments.Built env = com.spandigital.cel2sql.conformance.Environments
+            .build("product", suite.environments().get("product"), false);
+        var ast = env.compiler().compile("size(product.notes + [\"x\"]) == 1").getAst();
+        assertThat(Cel2Sql.convert(ast, env.options(PG))).isEqualTo("CARDINALITY(CASE WHEN product.notes IS NOT NULL "
+            + "THEN ARRAY(SELECT jsonb_array_elements_text(product.notes)) || ARRAY['x'] END) = 1");
+        assertThat(Cel2Sql.convert(ast, env.options(DUCKDB)))
+            .isEqualTo("array_length(CAST(product.notes AS VARCHAR[]) || ['x']) = 1");
+        assertThat(Cel2Sql.convert(ast, env.options(BQ)))
+            .isEqualTo("ARRAY_LENGTH(JSON_VALUE_ARRAY(product.notes) || ['x']) = 1");
+        assertThat(Cel2Sql.convert(ast, env.options(SPARK)))
+            .isEqualTo("array_size(from_json(product.notes, 'ARRAY<STRING>') || array('x')) = 1");
+        assertThat(Cel2Sql.convert(ast, env.options(MYSQL)))
+            .isEqualTo("JSON_LENGTH(JSON_MERGE_PRESERVE(product.notes, JSON_ARRAY('x'))) = 1");
+        var in = env.compiler().compile("!(\"y\" in product.notes + [\"z\"])").getAst();
+        assertThat(Cel2Sql.convert(in, env.options(DUCKDB))).isEqualTo("NOT (CASE WHEN product.notes IS NOT NULL THEN "
+            + "'y' = ANY(CAST(product.notes AS VARCHAR[]) || ['z']) END)");
+        assertThat(Cel2Sql.convert(in, env.options(PG))).isEqualTo("NOT ('y' = ANY(CASE WHEN product.notes IS NOT NULL "
+            + "THEN ARRAY(SELECT jsonb_array_elements_text(product.notes)) || ARRAY['z'] END))");
     }
 }

@@ -824,4 +824,11 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     public boolean listConcatIsFunction() {
         return true;
     }
+
+    /** The JSON array itself: MySQL's lists are JSON arrays already. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        writeArray.write();
+    }
 }

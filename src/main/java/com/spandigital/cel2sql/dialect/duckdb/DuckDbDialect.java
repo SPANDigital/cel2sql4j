@@ -612,4 +612,13 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
     public boolean durationTotalIsInteger() {
         return false;
     }
+
+    /** {@code CAST(x AS VARCHAR[])}, NULL for a NULL value. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        w.append("CAST(");
+        writeArray.write();
+        w.append(" AS VARCHAR[])");
+    }
 }

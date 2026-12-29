@@ -653,4 +653,13 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
     public boolean concatenationTakesNullAsEmpty() {
         return true;
     }
+
+    /** {@code ARRAY(SELECT jsonb_array_elements_text(x))}: PostgreSQL has no {@code jsonb || text[]}. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        w.append("ARRAY(SELECT ");
+        writeJSONArrayElements(w, isJSONB, true, writeArray);
+        w.append(')');
+    }
 }

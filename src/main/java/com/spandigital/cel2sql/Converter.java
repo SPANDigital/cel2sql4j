@@ -1918,6 +1918,12 @@ class Converter {
             writeGuardedConcatOperand(kept);
             return;
         }
+        if (isJSONArrayValue(kept)) {
+            // A list held in JSON is the dialect's native list of its elements (PostgreSQL has no
+            // jsonb || text[]); the concatenation's NULL test guards it.
+            dialect.writeJSONArrayInConcat(str, () -> visitJSONArray(kept), isJSONBValue(kept));
+            return;
+        }
         if (dialect.listConcatIsFunction()) {
             visitWhole(operand);
         } else {
@@ -2625,6 +2631,22 @@ class Converter {
             writeIn(expr, elem, collection, true);
             str.append(" END");
             return;
+        }
+
+        // Membership in a concatenation away from the top, where the dialect's form is false for
+        // a NULL list (DuckDB's = ANY(NULL)), and its || takes a NULL list to NULL: guarded by
+        // the concatenation's NULL test, as a list column is.
+        if (!top && dialect.listColumnMembershipNeedsGuard() && collection.getKind() == Kind.CALL
+                && ADD.equals(collection.call().function()) && isListType(collectionType)) {
+            SqlWriter test = nullTest(collection);
+            if (test != null) {
+                str.append("CASE WHEN ");
+                test.write();
+                str.append(" THEN ");
+                writeIn(expr, elem, collection, true);
+                str.append(" END");
+                return;
+            }
         }
 
         // Check if the collection is a regular array field

@@ -1477,6 +1477,18 @@ public interface Dialect {
                 "the " + name() + " dialect has no array value of a JSON array");
     }
 
+    /**
+     * Writes a list held in JSON (a repeated JSON column, or a list read from a JSON key) as an
+     * operand of list concatenation: the dialect's native list of its elements as text, as
+     * membership reads them. {@code writeArray} writes the list as JSON. The concatenation's NULL
+     * test still guards it. The default refuses it.
+     */
+    default void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "the " + name() + " dialect has no concatenation with a list held in JSON");
+    }
+
     /** Writes the UNNEST source for comprehensions. */
     void writeUnnest(StringBuilder w, SqlWriter writeSource) throws ConversionException;
 

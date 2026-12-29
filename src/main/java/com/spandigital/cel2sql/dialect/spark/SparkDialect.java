@@ -743,4 +743,11 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     public boolean jsonColumnMembershipNeedsGuard() {
         return false;
     }
+
+    /** {@code from_json(x, 'ARRAY<STRING>')}, as {@link #writeJSONArrayValue}. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        writeJSONArrayValue(w, writeArray);
+    }
 }
