@@ -1053,6 +1053,7 @@ class Cel2SqlDialectSemanticsTest {
         .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
         .addLibraries(com.spandigital.cel2sql.sqltypes.SqlTypes.library())
         .addVar("string_int_map", MapType.create(SimpleType.STRING, SimpleType.INT))
+        .addVar("string_uint_map", MapType.create(SimpleType.STRING, SimpleType.UINT))
         .addVar("tags", ListType.create(SimpleType.STRING))
         .addVar("adult", SimpleType.BOOL)
         .addVar("birthday", com.spandigital.cel2sql.sqltypes.SqlTypes.DATE)
@@ -1062,7 +1063,66 @@ class Cel2SqlDialectSemanticsTest {
 
     private static String convertReview(String cel, Dialect dialect) throws Exception {
         return Cel2Sql.convert(REVIEW_COMPILER.compile(cel).getAst(),
-            ConvertOptions.defaults().withDialect(dialect).withJsonVariables("string_int_map"));
+            ConvertOptions.defaults().withDialect(dialect).withJsonVariables("string_int_map", "string_uint_map"));
+    }
+
+    /**
+     * A JSON uint in integer division is cast to the dialect's uint type, so that a value above
+     * the largest int does not overflow a signed one: MySQL CAST(... AS SIGNED) of
+     * 9223372036854775808 is negative (8.0, 8.4), where UNSIGNED gives 4611686018427387904
+     * divided by 2; DuckDB's BIGINT cast fails (1.4.5, 1.5.6, 2.0.0).
+     */
+    @Test
+    void jsonUintInDivisionIsCastToTheUintType() throws Exception {
+        String cel = "string_uint_map.one / 2u == 0u";
+        assertThat(convertReview(cel, MYSQL)).isEqualTo("CAST(string_uint_map->>'$.one' AS UNSIGNED) DIV 2 = 0");
+        assertThat(convertReview(cel, DUCKDB)).isEqualTo("CAST(string_uint_map->>'one' AS UBIGINT) // 2 = 0");
+        assertThat(convertReview("string_uint_map.one % 10u == 8u", MYSQL))
+            .isEqualTo("MOD(CAST(string_uint_map->>'$.one' AS UNSIGNED), 10) = 8");
+        assertThat(convertReview("string_int_map.one / 2 == 0", MYSQL))
+            .isEqualTo("CAST(string_int_map->>'$.one' AS SIGNED) DIV 2 = 0");
+    }
+
+    /**
+     * An accessor whose SQL is more than one term keeps its grouping as an operand of integer
+     * division: SQLite (CAST(strftime('%m', created_at) AS INTEGER) - 1) / 2, not ... - 1 / 2.
+     */
+    @Test
+    void compoundAccessorKeepsItsGroupingInIntegerDivision() throws Exception {
+        assertThat(convertReview("created_at.getMonth() / 2 == 1", SQLITE))
+            .isEqualTo("(CAST(strftime('%m', created_at) AS INTEGER) - 1) / 2 = 1");
+        assertThat(convertReview("created_at.getMonth() / 2 == 1", MYSQL))
+            .isEqualTo("(EXTRACT(MONTH FROM created_at) - 1) DIV 2 = 1");
+        assertThat(convertReview("created_at.getMonth() / 2 == 1", BQ))
+            .isEqualTo("DIV(EXTRACT(MONTH FROM created_at) - 1, 2) = 1");
+        assertThat(convertReview("created_at.getDayOfWeek() / 2 == 1", new OpenSearchDialect()))
+            .isEqualTo("(DAYOFWEEK(created_at) - 1) / 2 = 1");
+    }
+
+    /**
+     * PostgreSQL's EXTRACT is numeric (14 and later), which / divides exactly: 2024 / 100 is
+     * 20.24 (16, 17). As an operand of integer division, at any depth of its arithmetic, an
+     * accessor is cast to BIGINT, one term. Elsewhere it keeps its form; the other dialects'
+     * accessors are integers (DuckDB BIGINT, OpenSearch long or integer, 3.5.0).
+     */
+    @Test
+    void postgresAccessorIsCastInIntegerDivision() throws Exception {
+        assertThat(convertReview("created_at.getFullYear() / 100 == 20", PG))
+            .isEqualTo("CAST(EXTRACT(YEAR FROM created_at) AS BIGINT) / 100 = 20");
+        assertThat(convertReview("(created_at.getFullYear() + 1) / 100 == 20", PG))
+            .isEqualTo("(CAST(EXTRACT(YEAR FROM created_at) AS BIGINT) + 1) / 100 = 20");
+        assertThat(convertReview("created_at.getMonth() / 2 == 2", PG))
+            .isEqualTo("CAST(EXTRACT(MONTH FROM created_at) - 1 AS BIGINT) / 2 = 2");
+        assertThat(convertReview("2 / created_at.getMonth() == 0", PG))
+            .isEqualTo("2 / NULLIF(CAST(EXTRACT(MONTH FROM created_at) - 1 AS BIGINT), 0) = 0");
+        assertThat(convertReview("created_at.getMilliseconds() / 2 == 125", PG))
+            .isEqualTo("CAST(FLOOR(EXTRACT(MILLISECONDS FROM created_at)) % 1000 AS BIGINT) / 2 = 125");
+        assertThat(convertReview("created_at.getFullYear() % 100 == 24", PG))
+            .isEqualTo("MOD(CAST(EXTRACT(YEAR FROM created_at) AS BIGINT), 100) = 24");
+        assertThat(convertReview("created_at.getFullYear() * 2 == 4048", PG))
+            .isEqualTo("EXTRACT(YEAR FROM created_at) * 2 = 4048");
+        assertThat(convertReview("created_at.getFullYear() / 100 == 20", DUCKDB))
+            .isEqualTo("EXTRACT(YEAR FROM created_at) // 100 = 20");
     }
 
     /** timestamp(n) of an int read from JSON casts the JSON text to the dialect's integer type first. */

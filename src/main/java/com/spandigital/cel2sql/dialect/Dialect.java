@@ -536,17 +536,31 @@ public interface Dialect {
      * {@code map<string, int>} variable, as the dialect's integer type, where an integer is needed:
      * an operand of integer {@code /} or {@code %}, or in the argument of {@code timestamp()}, at
      * any depth of the arithmetic that forms it (cel2sql-conformance SPEC.md, "JSON numbers").
-     * The default is {@code CAST(value AS <int type>)} ({@link #writeTypeName}), one term.
-     * OpenSearch, whose value is a {@code long} already, writes {@link #writeJSONNumber}.
+     * The default is {@code CAST(value AS <type>)} ({@link #writeTypeName} of {@code celTypeName},
+     * {@code "int"} or {@code "uint"}, so that a uint above the largest int does not overflow a
+     * signed type: MySQL {@code UNSIGNED}, DuckDB {@code UBIGINT}), one term. OpenSearch, whose
+     * value is a {@code long} already, writes {@link #writeJSONNumber}.
      *
      * @see #jsonIntIsOneTerm()
      */
-    default void writeJSONInt(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+    default void writeJSONInt(StringBuilder w, SqlWriter writeValue, String celTypeName) throws ConversionException {
         w.append("CAST(");
         writeValue.write();
         w.append(" AS ");
-        writeTypeName(w, "int");
+        writeTypeName(w, celTypeName);
         w.append(')');
+    }
+
+    /**
+     * Whether a timestamp accessor ({@link #writeExtract}, with the {@code - 1} of a zero-based
+     * one) is of an integer type. The default is true. PostgreSQL answers false: from 14
+     * {@code EXTRACT} is {@code numeric}, which {@code /} divides exactly, so as an operand of
+     * integer division, at any depth of its arithmetic, the accessor is cast to the integer type,
+     * {@code CAST(EXTRACT(YEAR FROM x) AS BIGINT) / 100} (cel2sql-conformance SPEC.md, "Integer
+     * division").
+     */
+    default boolean accessorsAreIntegers() {
+        return true;
     }
 
     /**

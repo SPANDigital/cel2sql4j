@@ -265,6 +265,13 @@ class Converter {
      * SPEC.md, "JSON numbers"). {@link #visit} clears it below anything but arithmetic.
      */
     private boolean jsonIntCast;
+    /**
+     * True while an operand of integer {@code /} or {@code %} is written: where the dialect's
+     * accessors are not integers ({@link Dialect#accessorsAreIntegers}), an accessor in the
+     * arithmetic that forms it is cast to the integer type ({@link #isCastAccessor}). Cleared by
+     * {@link #visit} as {@link #jsonIntCast} is.
+     */
+    private boolean intDivisionOperand;
     // How many of the expressions being written, where the dialect writes exists() as a field
     // predicate (OpenSearch), have their value taken rather than run as a query: a conditional,
     // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
@@ -441,10 +448,13 @@ class Converter {
     private void visit(CelExpr expr) throws ConversionException {
         depth++;
         boolean cast = jsonIntCast;
-        if (cast && !(expr.getKind() == Kind.CALL && ARITHMETIC_OPERATORS.contains(expr.call().function()))) {
-            // A JSON int is cast in the arithmetic that forms the operand or argument, not in a
-            // function, comprehension or condition below it (jsonIntCast).
+        boolean division = intDivisionOperand;
+        boolean castAccessor = isCastAccessor(expr);
+        if (!(expr.getKind() == Kind.CALL && ARITHMETIC_OPERATORS.contains(expr.call().function()))) {
+            // A JSON int or an accessor is cast in the arithmetic that forms the operand or
+            // argument, not in a function, comprehension or condition below it (jsonIntCast).
             jsonIntCast = false;
+            intDivisionOperand = false;
         }
         try {
             checkLimits();
@@ -452,9 +462,18 @@ class Converter {
                 writeTimestampComparisonOperand(expr);
                 return;
             }
+            if (castAccessor) {
+                str.append("CAST(");
+                visitKind(expr);
+                str.append(" AS ");
+                dialect.writeTypeName(str, TYPE_CONVERT_INT);
+                str.append(')');
+                return;
+            }
             visitKind(expr);
         } finally {
             jsonIntCast = cast;
+            intDivisionOperand = division;
             depth--;
         }
     }
@@ -1032,7 +1051,9 @@ class Converter {
         }
         String op = modulo ? dialect.moduloOperator() : dialect.intDivisionOperator();
         boolean outer = jsonIntCast;
+        boolean outerDivision = intDivisionOperand;
         jsonIntCast = true;
+        intDivisionOperand = true;
         try {
             SqlWriter writeDivisor = divisor != null
                     ? (op != null ? () -> visitNumericOperand(expr, rhs, lhs, true)
@@ -1053,7 +1074,24 @@ class Converter {
             }
         } finally {
             jsonIntCast = outer;
+            intDivisionOperand = outerDivision;
         }
+    }
+
+    /** {@code "uint"} for an expression whose CEL type is {@code uint}, {@code "int"} otherwise. */
+    private String integerTypeName(CelExpr expr) {
+        CelType type = getType(expr);
+        return type != null && type.kind() == CelKind.UINT ? TYPE_CONVERT_UINT : TYPE_CONVERT_INT;
+    }
+
+    /**
+     * Whether {@code expr} is a timestamp accessor in the arithmetic of an operand of integer
+     * division ({@link #intDivisionOperand}) on a dialect whose accessors are not integers
+     * ({@link Dialect#accessorsAreIntegers}): it is cast to the integer type, one term.
+     */
+    private boolean isCastAccessor(CelExpr expr) {
+        return intDivisionOperand && !dialect.accessorsAreIntegers() && expr.getKind() == Kind.CALL
+                && ACCESSORS.contains(expr.call().function()) && expr.call().target().isPresent();
     }
 
     /**
@@ -1065,7 +1103,7 @@ class Converter {
         if (jsonIntCast && isJSONInt(operand)) {
             valueDepth++;
             try {
-                dialect.writeJSONInt(str, () -> visit(operand));
+                dialect.writeJSONInt(str, () -> visit(operand), integerTypeName(operand));
             } finally {
                 valueDepth--;
             }
@@ -1633,7 +1671,7 @@ class Converter {
             if (parens) {
                 str.append('(');
             }
-            dialect.writeJSONInt(str, () -> visitMaybeNested(parent, operand));
+            dialect.writeJSONInt(str, () -> visitMaybeNested(parent, operand), integerTypeName(operand));
             if (parens) {
                 str.append(')');
             }
@@ -3423,7 +3461,7 @@ class Converter {
             if (isJSONInt(arg)) {
                 valueDepth++;
                 try {
-                    dialect.writeJSONInt(str, () -> visit(arg));
+                    dialect.writeJSONInt(str, () -> visit(arg), integerTypeName(arg));
                 } finally {
                     valueDepth--;
                 }
@@ -3869,6 +3907,7 @@ class Converter {
         CelCall call = child.call();
         String fun = call.function();
         if (!ACCESSORS.contains(fun) || call.target().isEmpty()) return false;
+        if (isCastAccessor(child)) return false;
         return ZERO_BASED_ACCESSORS.contains(fun) || dialect.isCompoundExtract(mapTimeFunctionToPart(fun));
     }
 

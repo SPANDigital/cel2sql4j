@@ -363,7 +363,7 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
 
     /** {@link #writeJSONNumber}: a {@code map<string,int>} value is a {@code long} already (SPEC.md, "JSON numbers"). */
     @Override
-    public void writeJSONInt(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+    public void writeJSONInt(StringBuilder w, SqlWriter writeValue, String celTypeName) throws ConversionException {
         writeJSONNumber(w, writeValue);
     }
 
