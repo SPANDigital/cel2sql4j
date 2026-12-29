@@ -122,12 +122,14 @@ public final class ConvertOptions {
 
     /**
      * Declares the names of the variables of the CEL environment the expression was compiled in.
-     * The converter knows of the variables an expression uses, the JSON variables and the
-     * row-typed variables of the schemas; this names the rest. On PostgreSQL an iteration
-     * variable over a JSON list that has the name of any of them names the column of the table
-     * function as well as its row, {@code jsonb_array_elements_text(x) AS age(age)}, so that
-     * {@code age} in the predicate is the element and not a column of the outer row
-     * (cel2sql-conformance SPEC.md, "JSON lists").
+     * On PostgreSQL an iteration variable over a JSON list that has the name of a variable, compared
+     * without regard to ASCII case, names the column of the table function as well as its row,
+     * {@code jsonb_array_elements_text(x) AS age(age)}, so that {@code age} in the predicate is
+     * the element and not a column of the outer row (cel2sql-conformance SPEC.md, "JSON lists").
+     * With declared names, these, the JSON variables and the row-typed variables of the schemas
+     * count, besides the variables the expression uses and its enclosing iteration variables.
+     * Without them only the expression's own names count, so that the SQL depends only on the
+     * expression and the schemas it reads (SPEC.md, "Environments", "Variable names").
      */
     public ConvertOptions withVariables(String... names) {
         if (names == null || names.length == 0) {

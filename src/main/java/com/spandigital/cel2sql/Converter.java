@@ -220,6 +220,8 @@ class Converter {
     private final Set<String> declaredVariables;
     // The free identifiers of the expression, the variables it uses; computed when first needed.
     private Set<String> freeIdents;
+    // The names namesVariable counts as taken, in ASCII lower case; computed when first needed.
+    private Set<String> takenVariableNames;
     private final List<Object> parameters = new ArrayList<>();
     private int depth = 0;
     private int comprehensionDepth = 0;
@@ -1302,10 +1304,27 @@ class Converter {
         // == of a dyn JSON value away from the top, and its != everywhere, test for JSON null
         // first (SPEC.md, "Missing keys and JSON null"): CEL's null == "x" is false and
         // null != "x" true, where SQL gives NULL.
-        CelExpr dyn = jsonNullOperand(lhs, rhs);
-        if (dyn != null && (!isEquals || !top)) {
-            writeJSONNullGuarded(dyn, !isEquals, () -> writeEquality(expr, lhs, rhs, isEquals));
-            return;
+        boolean lhsDyn = isDynJSONValue(lhs);
+        boolean rhsDyn = isDynJSONValue(rhs);
+        if (lhsDyn || rhsDyn) {
+            CelExpr other = lhsDyn ? rhs : lhs;
+            if (lhsDyn == rhsDyn || isNullableColumn(other)) {
+                // Two values that can be null: the nulls are compared before the values, wherever
+                // the comparison is (SPEC.md, "Two values that can be null").
+                writeTwoNullableEquality(expr, lhs, rhs, isEquals);
+                return;
+            }
+            if (!isEquals || !top) {
+                // Beside an operand that is never null but may fail, the null branch is taken
+                // only where that operand is present ("Beside an operand that may fail").
+                SqlWriter present = other.getKind() == Kind.CONSTANT ? null : () -> {
+                    visitComparisonOperand(expr, other, false);
+                    str.append(" IS NOT NULL");
+                };
+                writeJSONNullGuarded(lhsDyn ? lhs : rhs, !isEquals, present,
+                        () -> writeEquality(expr, lhs, rhs, isEquals));
+                return;
+            }
         }
 
         // A column or an element of a list of scalars, whose NULL is CEL's null, compared with a
@@ -1704,25 +1723,48 @@ class Converter {
         return !isMapType(operandType) && shouldUseJSONPath(operand);
     }
 
-    /** The operand of a comparison that is a dyn JSON value ({@link #isDynJSONValue}) if exactly one is, else null. */
-    private CelExpr jsonNullOperand(CelExpr lhs, CelExpr rhs) {
-        boolean lhsDyn = isDynJSONValue(lhs);
-        boolean rhsDyn = isDynJSONValue(rhs);
-        if (lhsDyn == rhsDyn) {
-            return null;
+    /**
+     * Writes {@code CASE WHEN <value is JSON null>[ AND e IS NOT NULL] THEN <ifNull> ELSE
+     * <comparison> END} (SPEC.md, "Missing keys and JSON null") for the dyn JSON value
+     * {@code value}. A missing key gives a NULL type, so the {@code ELSE}, and NULL, as CEL fails
+     * there. {@code present}, where not null, writes {@code e IS NOT NULL} for the other operand,
+     * one that is never null in CEL but may fail ("Beside an operand that may fail"). The test is
+     * {@link Dialect#writeJSONNullTest}, which fails where the dialect has none (OpenSearch). The
+     * comparison is not at the start of a condition ({@link #wholeExpr}).
+     */
+    private void writeJSONNullGuarded(CelExpr value, boolean ifNull, SqlWriter present, SqlWriter writeComparison)
+            throws ConversionException {
+        str.append("CASE WHEN ");
+        writeDynNullTest(value, false);
+        if (present != null) {
+            str.append(" AND ");
+            notAtStart(present);
+            // The operand is written twice, so a chain of them doubles the output at each step:
+            // the limit is checked as it grows, before the second copy.
+            checkOutputLength();
         }
-        return lhsDyn ? lhs : rhs;
+        str.append(ifNull ? " THEN TRUE ELSE " : " THEN FALSE ELSE ");
+        notAtStart(writeComparison);
+        str.append(" END");
+    }
+
+    /** Runs {@code writer} with no whole expression ({@link #wholeExpr}): something precedes it. */
+    private void notAtStart(SqlWriter writer) throws ConversionException {
+        CelExpr outer = wholeExpr;
+        wholeExpr = null;
+        try {
+            writer.write();
+        } finally {
+            wholeExpr = outer;
+        }
     }
 
     /**
-     * Writes {@code CASE WHEN <value is JSON null> THEN <ifNull> ELSE <comparison> END}
-     * (SPEC.md, "Missing keys and JSON null") for the dyn JSON value {@code value}. A missing key
-     * gives a NULL type, so the {@code ELSE}, and NULL, as CEL fails there. The test is
-     * {@link Dialect#writeJSONNullTest}, which fails where the dialect has none (OpenSearch).
-     * The comparison is not at the start of a condition ({@link #wholeExpr}).
+     * Writes the JSON null test of the dyn JSON value {@code value} ({@link #isDynJSONValue}).
+     * Where {@code valueTest}, it is the null test of a value beside another value that can be
+     * null, NULL for a missing key on every dialect ({@link Dialect#writeJSONNullValueTest}).
      */
-    private void writeJSONNullGuarded(CelExpr value, boolean ifNull, SqlWriter writeComparison)
-            throws ConversionException {
+    private void writeDynNullTest(CelExpr value, boolean valueTest) throws ConversionException {
         List<String> path = new ArrayList<>();
         CelExpr base;
         if (isDynJSONListElement(value)) {
@@ -1734,17 +1776,11 @@ class Converter {
                 base = base.select().operand();
             }
             CelExpr root = base;
-            str.append("CASE WHEN ");
-            dialect.writeJSONListElementNullTest(str, () -> visit(root), path, index, isJSONBValue(value));
-            str.append(ifNull ? " THEN TRUE ELSE " : " THEN FALSE ELSE ");
-            CelExpr outer = wholeExpr;
-            wholeExpr = null;
-            try {
-                writeComparison.write();
-            } finally {
-                wholeExpr = outer;
+            if (valueTest) {
+                dialect.writeJSONListElementNullValueTest(str, () -> visit(root), path, index, isJSONBValue(value));
+            } else {
+                dialect.writeJSONListElementNullTest(str, () -> visit(root), path, index, isJSONBValue(value));
             }
-            str.append(" END");
             return;
         }
         if (value.getKind() == Kind.SELECT) {
@@ -1758,16 +1794,48 @@ class Converter {
             path.add(value.call().args().get(1).constant().stringValue());
         }
         CelExpr root = base;
-        str.append("CASE WHEN ");
-        dialect.writeJSONNullTest(str, () -> visit(root), path, isJSONBValue(value));
-        str.append(ifNull ? " THEN TRUE ELSE " : " THEN FALSE ELSE ");
-        CelExpr outer = wholeExpr;
-        wholeExpr = null;
-        try {
-            writeComparison.write();
-        } finally {
-            wholeExpr = outer;
+        if (valueTest) {
+            dialect.writeJSONNullValueTest(str, () -> visit(root), path, isJSONBValue(value));
+        } else {
+            dialect.writeJSONNullTest(str, () -> visit(root), path, isJSONBValue(value));
         }
+    }
+
+    /**
+     * Writes the null test of {@code operand}, a value that can be null: the JSON null test of a
+     * dyn JSON value ({@link #writeDynNullTest}), {@code c IS NULL} of a column.
+     */
+    private void writeNullTestOf(CelExpr comparison, CelExpr operand) throws ConversionException {
+        if (isDynJSONValue(operand)) {
+            writeDynNullTest(operand, true);
+        } else {
+            visitComparisonOperand(comparison, operand, false);
+            str.append(" IS NULL");
+        }
+    }
+
+    /**
+     * Writes {@code ==} or {@code !=} of two values that can be null, one of them a dyn JSON value
+     * (SPEC.md, "Missing keys and JSON null", "Two values that can be null"), wherever it is:
+     * {@code CASE WHEN Na OR Nb THEN Na AND Nb ELSE a = b END} and
+     * {@code CASE WHEN Na OR Nb THEN NOT (Na AND Nb) ELSE a != b END}. A missing key makes its
+     * null test NULL, and so the result NULL, as CEL fails there. The {@code ELSE} compares with
+     * the plain operators. Each operand is written three times.
+     */
+    private void writeTwoNullableEquality(CelExpr expr, CelExpr lhs, CelExpr rhs, boolean isEquals)
+            throws ConversionException {
+        str.append("CASE WHEN ");
+        notAtStart(() -> {
+            writeNullTestOf(expr, lhs);
+            str.append(" OR ");
+            writeNullTestOf(expr, rhs);
+            str.append(isEquals ? " THEN " : " THEN NOT (");
+            writeNullTestOf(expr, lhs);
+            str.append(" AND ");
+            writeNullTestOf(expr, rhs);
+            str.append(isEquals ? " ELSE " : ") ELSE ");
+            writeEquality(expr, lhs, rhs, isEquals);
+        });
         str.append(" END");
     }
 
@@ -2595,7 +2663,7 @@ class Converter {
         };
         if (isDynJSONValue(elem)) {
             // CEL's !(null in [...]) is true.
-            writeJSONNullGuarded(elem, true, writeConjunction);
+            writeJSONNullGuarded(elem, true, null, writeConjunction);
             return;
         }
         writeConjunction.write();
@@ -2819,7 +2887,7 @@ class Converter {
         boolean top = topExprs.contains(expr.id());
         if (!top && isDynJSONValue(elem)) {
             // x in list is false for a JSON null x (SPEC.md, "Missing keys and JSON null").
-            writeJSONNullGuarded(elem, false, () -> writeIn(expr, elem, collection, false));
+            writeJSONNullGuarded(elem, false, null, () -> writeIn(expr, elem, collection, false));
             return;
         }
         writeIn(expr, elem, collection, top);
@@ -5572,18 +5640,21 @@ class Converter {
      * {@code __result_1__}, {@code __result_2__}, ... that is not taken. A name is taken by the
      * iteration variable, by a parameter of a lambda around the aggregate, and by an identifier
      * that the SQL of the list or the predicate references, a column or a field of a row; a
-     * name that a comprehension inside them binds is not. Only names of that form matter, so the
+     * name that a comprehension inside them binds is not. Names are compared without regard to
+     * ASCII case: {@code __RESULT__} takes {@code __result__}. Only names of that form matter, so the
      * expression is searched for them once, and the list and predicate only where it has one.
      */
     private String accumulatorName(String iterVar, CelExpr range, CelExpr predicate) {
+        // Spark resolves lambda parameters and columns without regard to case, so the names are
+        // compared in ASCII lower case (SPEC.md, "Comprehensions on Spark").
         Set<String> taken = new java.util.HashSet<>();
-        taken.add(iterVar);
+        taken.add(asciiLower(iterVar));
         for (Map.Entry<String, Boolean> binding : lambdaBindings) {
-            taken.add(binding.getKey());
+            taken.add(asciiLower(binding.getKey()));
         }
         if (!resultLikeNames().isEmpty()) {
-            taken.addAll(referencedNames(range, true));
-            taken.addAll(referencedNames(predicate, true));
+            referencedNames(range, true).forEach(n -> taken.add(asciiLower(n)));
+            referencedNames(predicate, true).forEach(n -> taken.add(asciiLower(n)));
         }
         String name = "__result__";
         for (int i = 1; taken.contains(name); i++) {
@@ -5592,7 +5663,8 @@ class Converter {
         return name;
     }
 
-    private static final java.util.regex.Pattern RESULT_LIKE = java.util.regex.Pattern.compile("__result(_\\d+)?__");
+    private static final java.util.regex.Pattern RESULT_LIKE = java.util.regex.Pattern.compile("__result(_\\d+)?__",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
 
     // The identifiers and field names of the expression that have the form of an accumulator's
     // name (accumulatorName); computed when first needed.
@@ -5695,21 +5767,25 @@ class Converter {
      * ({@link #jsonElementsOf}), wherever it is, {@code (SELECT CASE WHEN COUNT(*) = COUNT(p) THEN
      * COUNT(CASE WHEN p THEN 1 END) = 1 END FROM <source>)}: NULL unless {@code p} is not NULL on
      * every element, as CEL fails if it fails on any; {@code p} is written, and its parameters
-     * bound, twice. Away from the top a list that may be NULL ({@link #isNullableList}) is guarded
-     * as {@code exists()} is (SPEC.md, "Missing keys and JSON null", "NULL list columns").</p>
+     * bound, twice. Away from the top a list that may be NULL ({@link #isNullableList}), or the list
+     * a {@code map()} or {@code filter()} range reads ({@link #rangeSourceList}), is guarded as
+     * {@code exists()} is (SPEC.md, "Missing keys and JSON null", "NULL list columns").</p>
      */
     private void visitComprehensionExistsOne(CelComprehension comp, long id) throws ConversionException {
         CelExpr iterRange = comp.iterRange();
         String iterVar = comp.iterVar();
         CelExpr predicate = extractExistsOnePredicate(comp.loopStep());
-        boolean guard = !topExprs.contains(id) && isNullableList(iterRange);
+        // Over a map() or filter() the guard is that of the list it reads, whose subquery gives
+        // no rows when it is NULL (SPEC.md, "NULL list columns").
+        CelExpr guardList = rangeSourceList(iterRange);
+        boolean guard = !topExprs.contains(id) && isNullableList(guardList);
         boolean parens = guard && notOperands.contains(id);
         if (parens) {
             str.append('(');
         }
         if (guard) {
             str.append("CASE WHEN ");
-            writeNullableListGuard(iterRange);
+            writeNullableListGuard(guardList);
             str.append(" THEN ");
         }
         if (jsonElementsOf(comp) != null) {
@@ -6008,14 +6084,50 @@ class Converter {
     }
 
     /**
-     * Whether {@code name} is the name of a variable this converter knows of: a JSON variable, a
-     * row-typed variable, whose schema names it, a variable named by
-     * {@code ConvertOptions.withVariables}, one the expression uses ({@link #freeIdents}), or the
-     * iteration variable of an enclosing comprehension (SPEC.md, "JSON lists").
+     * Whether {@code name} is the name of a variable this converter knows of, compared without
+     * regard to ASCII case, as PostgreSQL folds an unquoted name to lower case (SPEC.md, "JSON
+     * lists", "Names that differ only in case"): one the expression uses ({@link #freeIdents}), the
+     * iteration variable of an enclosing comprehension, and, where
+     * {@code ConvertOptions.withVariables} names the variables of the environment, those, the JSON
+     * variables and the row-typed variables of the schemas. Without declared names only the
+     * expression's own names count, so that the SQL depends only on the expression and the
+     * schemas it reads (SPEC.md, "Environments", "Variable names").
      */
     private boolean namesVariable(String name) {
-        return jsonVariables.contains(name) || (schemas != null && schemas.containsKey(name))
-                || declaredVariables.contains(name) || iterVars.contains(name) || freeIdents().contains(name);
+        String key = asciiLower(name);
+        for (String iterVar : iterVars) {
+            if (asciiLower(iterVar).equals(key)) {
+                return true;
+            }
+        }
+        if (takenVariableNames == null) {
+            Set<String> names = new java.util.HashSet<>();
+            if (!declaredVariables.isEmpty()) {
+                declaredVariables.forEach(n -> names.add(asciiLower(n)));
+                jsonVariables.forEach(n -> names.add(asciiLower(n)));
+                if (schemas != null) {
+                    schemas.keySet().forEach(n -> names.add(asciiLower(n)));
+                }
+            }
+            freeIdents().forEach(n -> names.add(asciiLower(n)));
+            takenVariableNames = names;
+        }
+        return takenVariableNames.contains(key);
+    }
+
+    /** {@code name} with {@code A} to {@code Z} turned to {@code a} to {@code z}, and nothing else. */
+    static String asciiLower(String name) {
+        char[] chars = null;
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                if (chars == null) {
+                    chars = name.toCharArray();
+                }
+                chars[i] = (char) (c + ('a' - 'A'));
+            }
+        }
+        return chars == null ? name : new String(chars);
     }
 
     /**

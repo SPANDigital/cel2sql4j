@@ -1225,6 +1225,27 @@ public interface Dialect {
     }
 
     /**
+     * Writes the <em>null test</em> of the JSON value at {@code path} inside {@code writeBase}
+     * beside another value that can be null (cel2sql-conformance SPEC.md, "Missing keys and JSON
+     * null", "Two values that can be null"): TRUE where it is JSON null, FALSE where it is another
+     * value and NULL where the key is missing. The default is {@link #writeJSONNullTest}, which is
+     * NULL for a missing key already on every dialect but Spark.
+     */
+    default void writeJSONNullValueTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
+            throws ConversionException {
+        writeJSONNullTest(w, writeBase, path, isJSONB);
+    }
+
+    /**
+     * The null test of an element of a JSON list at an index, as {@link #writeJSONNullValueTest}
+     * is of a key. The default is {@link #writeJSONListElementNullTest}.
+     */
+    default void writeJSONListElementNullValueTest(StringBuilder w, SqlWriter writeBase, List<String> path,
+                                                   long index, boolean isJSONB) throws ConversionException {
+        writeJSONListElementNullTest(w, writeBase, path, index, isJSONB);
+    }
+
+    /**
      * Whether membership in a list held in JSON ({@link #writeJSONArrayMembership},
      * {@link #writeNestedJSONArrayMembership}, {@link #writeJSONValueInJSONArray}) is NULL when
      * the list, or the JSON value sought, is NULL. Where it is not, the converter guards

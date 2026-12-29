@@ -307,6 +307,36 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append('[').append(index).append("]'))");
     }
 
+    /**
+     * {@code schema_of_variant(variant_get(parse_json(x), '$.k')) = 'VOID'} (Spark 4.0 or later):
+     * {@code VOID} for a JSON null and NULL for a missing key, where {@code is_variant_null()} is
+     * false (SPEC.md, "Two values that can be null").
+     */
+    @Override
+    public void writeJSONNullValueTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
+            throws ConversionException {
+        w.append("schema_of_variant(variant_get(parse_json(");
+        writeBase.write();
+        w.append("), '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append("')) = 'VOID'");
+    }
+
+    /** {@code schema_of_variant(variant_get(parse_json(slots), '$[0]')) = 'VOID'}. */
+    @Override
+    public void writeJSONListElementNullValueTest(StringBuilder w, SqlWriter writeBase, List<String> path,
+                                                  long index, boolean isJSONB) throws ConversionException {
+        w.append("schema_of_variant(variant_get(parse_json(");
+        writeBase.write();
+        w.append("), '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]')) = 'VOID'");
+    }
+
     /** {@code NOT (x <=> v)}: {@code <=>} is the null-safe equality (SPEC.md, "NULL columns"). */
     @Override
     public void writeNullSafeNotEquals(StringBuilder w, SqlWriter writeLHS, SqlWriter writeRHS)
