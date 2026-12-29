@@ -31,6 +31,12 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         return DialectName.SQLITE;
     }
 
+    /** No interval value compares by length here (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). */
+    @Override
+    public boolean supportsDurationValues() {
+        return false;
+    }
+
     // --- Literals ---
 
     @Override
@@ -120,7 +126,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("INTEGER");
             case "string" -> w.append("TEXT");
             case "uint" -> w.append("INTEGER");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -146,6 +152,17 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     }
 
     /**
+     * {@code datetime(n, 'unixepoch')}: {@code timestamp(n)} of an int. {@code datetime(n)} reads
+     * {@code n} as a Julian day number (cel2sql-conformance SPEC.md, "Timestamps from numbers").
+     */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("datetime(");
+        writeExpr.write();
+        w.append(", 'unixepoch')");
+    }
+
+    /**
      * {@code datetime(s)} for a literal of whole seconds, whose text then equals a stored whole
      * second; {@code strftime('%Y-%m-%d %H:%M:%f', s)} for a fraction of one to three digits,
      * which {@code datetime()} would drop. {@code %f} keeps milliseconds only, so a finer fraction
@@ -168,9 +185,59 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     }
 
     /**
+     * {@code %}: SQLite's {@code MOD()} is a {@code REAL}, which reads its operands as doubles,
+     * so {@code MOD(9007199254741025, 4)} is 0.0; {@code %} takes two {@code INTEGER}s and has the
+     * sign of the dividend (cel2sql-conformance SPEC.md, "Integer division").
+     */
+    @Override
+    public String moduloOperator() {
+        return "%";
+    }
+
+    /** True: SQLite compares two timestamps by their {@code julianday()}. */
+    @Override
+    public boolean comparesTimestampsByValue() {
+        return true;
+    }
+
+    /**
+     * Writes one side of a comparison of two timestamps as its {@code julianday()}:
+     * {@code julianday(x)} for a column or another timestamp expression, {@code julianday(s)}
+     * for a literal {@code timestamp(s)}, written as it is, and {@code julianday(x, m1, m2, ...)}
+     * for {@code x} moved by durations whose modifiers are {@code m1, m2, ...}. SQLite holds a
+     * timestamp as text, which compares as time only when both sides have as many digits in
+     * their fraction, and {@code julianday()} reads either to the millisecond
+     * (cel2sql-conformance SPEC.md, "Timestamp comparisons on SQLite"). A literal with a
+     * fraction finer than a millisecond fails, as in {@link #writeTimestampLiteralCast}.
+     */
+    @Override
+    public void writeTimestampComparisonOperand(StringBuilder w, TimestampOperand operand)
+            throws ConversionException {
+        if (operand.literal() != null && SqlEmitters.timestampFractionDigits(operand.literal()) > 3) {
+            throw ConversionException.of("Unsupported dialect feature",
+                    "a timestamp literal with a fraction of a second finer than a millisecond is not supported in SQLite");
+        }
+        w.append("julianday(");
+        operand.write().write();
+        if (operand.unixSeconds()) {
+            // julianday(n) reads n as a Julian day number (SPEC.md, "Timestamps from numbers").
+            w.append(", 'unixepoch'");
+        }
+        for (TimestampMove move : operand.moves()) {
+            w.append(", ");
+            int moveStart = w.length();
+            move.write().write();
+            if ("-".equals(move.op())) {
+                negateModifier(w, moveStart);
+            }
+        }
+        w.append(')');
+    }
+
+    /**
      * Opens the form of a timestamp with a fraction of a second: a timestamp literal with one
-     * ({@link #writeTimestampLiteralCast}), and arithmetic on such a value
-     * ({@link #writeModified}).
+     * ({@link #writeTimestampLiteralCast}), and arithmetic on a timestamp
+     * ({@link #writeTimestampArithmetic}).
      */
     private static final String FRACTIONAL_TIMESTAMP_OPEN = "strftime('%Y-%m-%d %H:%M:%f', ";
 
@@ -286,9 +353,37 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
 
     // --- Timestamps ---
 
+    /**
+     * A modifier such as {@code '+90 seconds'} or {@code '-1 hours'}. SQLite has no millisecond
+     * or microsecond modifier ({@code '+100 milliseconds'} makes {@code datetime()} and
+     * {@code julianday()} NULL), so a duration in milliseconds or microseconds is a number of
+     * seconds with its fraction, in the fewest digits: {@code '+0.1 seconds'},
+     * {@code '-1.5 seconds'} (cel2sql-conformance SPEC.md, "Durations").
+     */
+    /**
+     * A millisecond: SQLite computes a time to the millisecond, so
+     * {@code strftime('%Y-%m-%d %H:%M:%f', '2024-05-01 08:00:07.1', '+0.0015 seconds')} is
+     * {@code 07.102}, and a duration that is not a whole number of milliseconds fails
+     * (cel2sql-conformance SPEC.md, "Durations finer than a dialect keeps").
+     */
+    @Override
+    public long durationResolutionNanos() {
+        return 1_000_000L;
+    }
+
     @Override
     public void writeDuration(StringBuilder w, long value, String unit) {
-        w.append(String.format("'%+d %ss'", value, unit.toLowerCase()));
+        int digits = switch (unit) {
+            case "MILLISECOND" -> 3;
+            case "MICROSECOND" -> 6;
+            default -> 0;
+        };
+        if (digits == 0) {
+            w.append(String.format(java.util.Locale.ROOT, "'%+d %ss'", value, unit.toLowerCase(java.util.Locale.ROOT)));
+            return;
+        }
+        java.math.BigDecimal seconds = java.math.BigDecimal.valueOf(value, digits).stripTrailingZeros();
+        w.append('\'').append(value < 0 ? "" : "+").append(seconds.toPlainString()).append(" seconds'");
     }
 
     /**
@@ -311,7 +406,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         } else {
             w.append('(').append(quantity).append(')');
         }
-        w.append("||' ").append(unit.toLowerCase()).append("s'");
+        w.append("||' ").append(unit.toLowerCase(java.util.Locale.ROOT)).append("s'");
     }
 
     private static final java.util.regex.Pattern UNSIGNED_INTEGER = java.util.regex.Pattern.compile("[0-9]+");
@@ -358,12 +453,35 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
      * SQLite has no interval type: a duration is a {@code datetime()} modifier such as
      * {@code '+1 hours'}, and subtracting one means writing the modifier with the opposite sign.
      * Prefixing the modifier with another sign does not work, because {@code '-+1 hours'} is not
-     * a valid modifier and makes {@code datetime()} return NULL. A timestamp with a fraction of a
-     * second keeps it (see {@code writeModified}).
+     * a valid modifier and makes {@code datetime()} return NULL.
+     *
+     * <p>The timestamp moved is always {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}, whatever
+     * {@code x} and {@code m} are, and each move is one call, so moves nest:
+     * {@code datetime(x, m)} drops any fraction of a second, the one {@code x} holds as well as
+     * one {@code m} adds, and {@code (updated_at + duration("1h")).getMilliseconds()} would be 0
+     * (cel2sql-conformance SPEC.md, "Durations", "Outside a comparison on SQLite"). This is the
+     * form outside a comparison, such as the operand of an accessor; in a comparison of two
+     * timestamps each side is {@code julianday(x, m)} instead (SPEC.md, "Timestamp comparisons
+     * on SQLite").</p>
      */
     @Override
     public void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException {
-        writeModified(w, "datetime", op, writeTS, writeDur);
+        w.append(FRACTIONAL_TIMESTAMP_OPEN);
+        writeTS.write();
+        w.append(", ");
+        int start = w.length();
+        writeDur.write();
+        if ("-".equals(op)) {
+            negateModifier(w, start);
+        }
+        w.append(')');
+    }
+
+    /** A CEL timestamp moved by an interval: {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}, as for a duration: {@code datetime()} would drop a fraction of a second (cel2sql-conformance SPEC.md, "Intervals"). */
+    @Override
+    public void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                 SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeInterval);
     }
 
     /**
@@ -379,14 +497,14 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     }
 
     /**
-     * Writes {@code function(x, m)}, the value {@code x} moved by the modifier {@code m}, with
-     * the sign of {@code m} flipped for {@code -}. {@code datetime()} drops a fraction of a
-     * second, so where {@code x} is itself written in {@link #FRACTIONAL_TIMESTAMP_OPEN} form (a
-     * timestamp literal with a fraction, or arithmetic on one), {@code datetime(x, m)} is
-     * {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}. A duration or interval SQLite takes is a
-     * whole number of seconds or more, so the result keeps the literal's fraction, and its text
-     * compares as a literal with that fraction does (conformance SPEC.md, "Timestamp literals").
-     * Any other {@code x} keeps {@code datetime()}, as the suite asserts (SPEC.md, "Intervals").
+     * Writes {@code function(x, m)}, a date, time or datetime of the {@code sql-datetime}
+     * environment moved by the modifier {@code m}, with the sign of {@code m} flipped for
+     * {@code -} (cel2sql-conformance SPEC.md, "Intervals"). {@code datetime()} drops a fraction
+     * of a second, so where the result has one, {@code datetime(x, m)} is
+     * {@code strftime('%Y-%m-%d %H:%M:%f', x, m)}: where {@code x} is itself written in
+     * {@link #FRACTIONAL_TIMESTAMP_OPEN} form, and where {@code m} is a duration with a fraction
+     * of a second such as {@code '+0.1 seconds'} ({@link #writeDuration}). A CEL timestamp is
+     * moved by {@link #writeTimestampArithmetic} instead.
      */
     private static void writeModified(StringBuilder w, String function, String op, SqlWriter writeValue,
                                       SqlWriter writeModifier) throws ConversionException {
@@ -394,17 +512,30 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(function).append('(');
         int valueStart = w.length();
         writeValue.write();
-        if ("datetime".equals(function) && isFractionalTimestamp(w, valueStart)) {
-            w.replace(open, valueStart, FRACTIONAL_TIMESTAMP_OPEN);
-        }
+        boolean fractional = isFractionalTimestamp(w, valueStart);
         w.append(", ");
         int start = w.length();
         writeModifier.write();
         if ("-".equals(op)) {
             negateModifier(w, start);
         }
+        fractional |= isFractionalSecondsModifier(w.substring(start));
         w.append(')');
+        if ("datetime".equals(function) && fractional) {
+            w.replace(open, valueStart, FRACTIONAL_TIMESTAMP_OPEN);
+        }
     }
+
+    /**
+     * Whether {@code modifier} is one {@link #writeDuration} writes with a fraction of a second,
+     * such as {@code '+0.1 seconds'} or {@code '-1.5 seconds'}.
+     */
+    private static boolean isFractionalSecondsModifier(String modifier) {
+        return FRACTIONAL_SECONDS_MODIFIER.matcher(modifier).matches();
+    }
+
+    private static final java.util.regex.Pattern FRACTIONAL_SECONDS_MODIFIER =
+        java.util.regex.Pattern.compile("'[+-][0-9]+\\.[0-9]+ seconds'");
 
     /**
      * Whether the SQL from offset {@code start} to the end of {@code w} is one call in
@@ -412,7 +543,17 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
      * closes at the end. Parentheses in quoted text do not count.
      */
     private static boolean isFractionalTimestamp(StringBuilder w, int start) {
-        if (!w.substring(start).startsWith(FRACTIONAL_TIMESTAMP_OPEN)) {
+        return isSingleCall(w, start, FRACTIONAL_TIMESTAMP_OPEN, true);
+    }
+
+    /**
+     * Whether the SQL from offset {@code start} to the end of {@code w} is one call that opens
+     * with {@code open}, whose parenthesis closes at the end. Unless {@code anyArguments}, the
+     * call must also have one argument: no comma at its own level. Parentheses and commas in
+     * quoted text do not count.
+     */
+    private static boolean isSingleCall(StringBuilder w, int start, String open, boolean anyArguments) {
+        if (!w.substring(start).startsWith(open)) {
             return false;
         }
         int depth = 0;
@@ -430,6 +571,8 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                 if (depth == 0) {
                     return i == w.length() - 1;
                 }
+            } else if (ch == ',' && depth == 1 && !anyArguments) {
+                return false;
             }
         }
         return false;
@@ -442,22 +585,45 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
      * becomes {@code '-'||1||' months'}. One whose quantity is in parentheses,
      * {@code (-2)||' days'}, has the quantity negated, {@code -(-2)||' days'}, as flipping a sign
      * in front of it would give {@code '--2 days'}.
+     *
+     * <p>Any other modifier, such as the {@code CASE} of a conditional
+     * ({@code x - (c ? interval(1, HOUR) : interval(2, HOUR))}) or a duration column, has no sign
+     * this can flip: it is refused, as it would otherwise move the timestamp the wrong way, or,
+     * negated as a whole, make it NULL.</p>
+     *
+     * @throws ConversionException for a modifier that is not one of those forms
      */
-    private static void negateModifier(StringBuilder w, int start) {
-        if (w.length() > start && w.charAt(start) == '(') {
-            w.insert(start, '-');
+    private static void negateModifier(StringBuilder w, int start) throws ConversionException {
+        String modifier = w.substring(start);
+        if (DURATION_MODIFIER.matcher(modifier).matches() || LITERAL_INTERVAL_MODIFIER.matcher(modifier).matches()) {
+            char sign = w.charAt(start + 1);
+            w.setCharAt(start + 1, sign == '+' ? '-' : '+');
             return;
         }
-        if (w.length() < start + 2 || w.charAt(start) != '\'') {
-            return;
+        java.util.regex.Matcher m = INTERVAL_SUFFIX.matcher(modifier);
+        if (m.find() && m.start() > 0) {
+            StringBuilder quantity = new StringBuilder(modifier.substring(0, m.start()));
+            if (isSingleCall(quantity, 0, "(", true)) {
+                w.insert(start, '-');
+                return;
+            }
         }
-        char sign = w.charAt(start + 1);
-        if (sign == '+') {
-            w.setCharAt(start + 1, '-');
-        } else if (sign == '-') {
-            w.setCharAt(start + 1, '+');
-        }
+        throw ConversionException.of("Unsupported dialect feature",
+                "subtracting a duration or an interval that is not a literal duration() or an interval() is not "
+                        + "supported in SQLite, which cannot negate its modifier");
     }
+
+    /** A modifier of {@link #writeDuration}: one quoted string with its sign, {@code '+1 hours'}. */
+    private static final java.util.regex.Pattern DURATION_MODIFIER =
+            java.util.regex.Pattern.compile("'[+-][^']*'");
+
+    /** A modifier of {@link #writeInterval} for an unsigned integer literal, {@code '+'||1||' hours'}. */
+    private static final java.util.regex.Pattern LITERAL_INTERVAL_MODIFIER =
+            java.util.regex.Pattern.compile("'\\+'\\|\\|[0-9]+\\|\\|' [a-z]+s'");
+
+    /** The unit {@link #writeInterval} writes after a quantity in parentheses, {@code ||' days'}. */
+    private static final java.util.regex.Pattern INTERVAL_SUFFIX =
+            java.util.regex.Pattern.compile("\\|\\|' [a-z]+s'$");
 
     // --- String Functions ---
 
@@ -672,5 +838,25 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                     function + "() with a time zone is not supported in SQLite");
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
+    }
+
+    /** {@code json_extract(doc, '$.labels[0]')}: one path, the index in it. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        w.append("json_extract(");
+        writeBase.write();
+        w.append(", '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]')");
+    }
+
+    /** Refused: {@code json_extract} gives a {@code REAL} for an integer above 2^63 - 1. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "a JSON uint is not supported by SQLite, whose json_extract gives a REAL above 2^63 - 1");
     }
 }

@@ -115,6 +115,9 @@
       "name": {
         "type": "keyword"
       },
+      "notes": {
+        "type": "keyword"
+      },
       "parts": {
         "type": "nested",
         "properties": {
@@ -136,6 +139,9 @@
       },
       "price": {
         "type": "double"
+      },
+      "sizes": {
+        "type": "keyword"
       },
       "tags": {
         "type": "keyword"

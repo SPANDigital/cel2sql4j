@@ -31,6 +31,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         return DialectName.MYSQL;
     }
 
+    /** No interval value compares by length here (cel2sql-conformance SPEC.md, "Durations outside timestamp arithmetic"). */
+    @Override
+    public boolean supportsDurationValues() {
+        return false;
+    }
+
     // --- Literals ---
 
     @Override
@@ -95,6 +101,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         writeTarget.write();
         w.append(" REGEXP ");
         writePattern.write();
+    }
+
+    /** True: {@code JSON_ARRAYAGG} of no rows is NULL. */
+    @Override
+    public boolean emptyListAggregateIsNull() {
+        return true;
     }
 
     /** {@code ||} is logical OR on MySQL; lists are JSON arrays, joined by {@code JSON_MERGE_PRESERVE}. */
@@ -176,7 +188,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("SIGNED");
             case "string" -> w.append("CHAR");
             case "uint" -> w.append("UNSIGNED");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -202,11 +214,37 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /**
+     * {@code CAST(x AS DATETIME(6))}: the form of a value known only when the query runs, such as
+     * a string that is not a literal, keeps up to six digits of a fraction of a second, which
+     * {@code DATETIME}, {@code DATETIME(0)}, would round, and compares by value with a whole second
+     * (cel2sql-conformance SPEC.md, "Timestamp literals"). MySQL reads the {@code T} and the
+     * {@code Z} of an ISO 8601 string, with warning 1292 for the {@code Z}, which strict mode makes
+     * an error in {@code UPDATE}, {@code DELETE} and {@code INSERT ... SELECT}.
+     */
     @Override
     public void writeTimestampCast(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
-        w.append("CAST(");
+        SqlEmitters.writeCast(w, writeExpr, "DATETIME(6)");
+    }
+
+    /**
+     * {@code TIMESTAMP '1970-01-01 00:00:00' + INTERVAL n SECOND}: {@code timestamp(n)} of an int,
+     * the UTC {@code DATETIME} whatever the session's {@code time_zone}, and right for a negative
+     * {@code n}, where {@code FROM_UNIXTIME(n)} is neither (cel2sql-conformance SPEC.md,
+     * "Timestamps from numbers"). {@code n} is the quantity of the {@code INTERVAL}, which MySQL
+     * reads whole; a move by a duration follows the form from the left.
+     */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("TIMESTAMP '1970-01-01 00:00:00' + INTERVAL ");
         writeExpr.write();
-        w.append(" AS DATETIME)");
+        w.append(" SECOND");
+    }
+
+    /** {@code DIV}, which truncates; {@code /} gives a {@code DECIMAL} (SPEC.md, "Integer division"). */
+    @Override
+    public String intDivisionOperator() {
+        return "DIV";
     }
 
     /**
@@ -216,11 +254,8 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeTimestampLiteralCast(StringBuilder w, String literal, SqlWriter writeExpr)
             throws ConversionException {
-        if (SqlEmitters.timestampFractionDigits(literal) == 0) {
-            writeTimestampCast(w, writeExpr);
-        } else {
-            SqlEmitters.writeCast(w, writeExpr, "DATETIME(6)");
-        }
+        SqlEmitters.writeCast(w, writeExpr,
+                SqlEmitters.timestampFractionDigits(literal) == 0 ? "DATETIME" : "DATETIME(6)");
     }
 
     // --- Arrays ---
@@ -407,8 +442,17 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     // --- Timestamps ---
 
+    /**
+     * {@code INTERVAL n UNIT}. MySQL has no {@code MILLISECOND} unit ({@code INTERVAL 100
+     * MILLISECOND} is a syntax error on 8.0 and 8.4), so a duration in milliseconds is written in
+     * microseconds, {@code INTERVAL 100000 MICROSECOND} (cel2sql-conformance SPEC.md, "Durations").
+     */
     @Override
     public void writeDuration(StringBuilder w, long value, String unit) {
+        if ("MILLISECOND".equals(unit)) {
+            w.append("INTERVAL ").append(value * 1000).append(" MICROSECOND");
+            return;
+        }
         w.append("INTERVAL ").append(value).append(' ').append(unit);
     }
 
@@ -469,7 +513,38 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     public void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException {
         writeTS.write();
         w.append(' ').append(op).append(' ');
-        writeDur.write();
+        writeShift(w, writeDur);
+    }
+
+    /** {@code x + INTERVAL 1 HOUR}, the shift checked by {@link #writeShift}. */
+    @Override
+    public void writeTimestampIntervalArithmetic(StringBuilder w, String op, SqlWriter writeTS,
+                                                 SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeInterval);
+    }
+
+    /** {@code birthday + INTERVAL 1 DAY}, the shift checked by {@link #writeShift}. */
+    @Override
+    public void writeDateIntervalArithmetic(StringBuilder w, String op, String sqlType, SqlWriter writeValue,
+                                            SqlWriter writeInterval) throws ConversionException {
+        writeTimestampArithmetic(w, op, writeValue, writeInterval);
+    }
+
+    /**
+     * Writes the duration or interval a value is moved by, which must be an {@code INTERVAL n
+     * UNIT} literal form: MySQL has no interval value, so {@code INTERVAL} is part of the
+     * {@code +} and {@code -} syntax and cannot be a branch of a {@code CASE}
+     * ({@code x + (CASE c WHEN TRUE THEN INTERVAL 1 HOUR ... END)} is a syntax error on 8.0 and
+     * 8.4), and a duration column would be added as a number. Anything else is refused.
+     */
+    private static void writeShift(StringBuilder w, SqlWriter writeShift) throws ConversionException {
+        int start = w.length();
+        writeShift.write();
+        if (!w.substring(start).startsWith("INTERVAL ")) {
+            throw ConversionException.of("Unsupported dialect feature",
+                    "moving a value by a duration or an interval that is not a literal duration() or an interval() "
+                            + "is not supported in MySQL, which has no interval value");
+        }
     }
 
     // --- String Functions ---
@@ -710,5 +785,56 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
             }
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
+    }
+
+    /** {@code doc->>'$.labels[0]'}: one path, the index in it. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        writeBase.write();
+        w.append("->>'$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]'");
+    }
+
+    /** {@code CAST(x->>'$.k' AS UNSIGNED)}. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS UNSIGNED)");
+    }
+
+    /** False: {@code JSON_OVERLAPS} of a NULL list is NULL. */
+    @Override
+    public boolean jsonColumnMembershipNeedsGuard() {
+        return false;
+    }
+
+    /** True: {@code JSON_ARRAYAGG} of no rows is NULL for an empty list as for a NULL one. */
+    @Override
+    public boolean guardsConcatenationAggregates() {
+        return true;
+    }
+
+    /** True: {@code JSON_MERGE_PRESERVE(a, b)}. */
+    @Override
+    public boolean listConcatIsFunction() {
+        return true;
+    }
+
+    /** False: the JSON array is kept, whatever its elements. */
+    @Override
+    public boolean jsonArrayInConcatIsText() {
+        return false;
+    }
+
+    /** The JSON array itself: MySQL's lists are JSON arrays already. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        writeArray.write();
     }
 }

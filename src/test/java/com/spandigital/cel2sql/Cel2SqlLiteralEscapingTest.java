@@ -230,14 +230,14 @@ class Cel2SqlLiteralEscapingTest {
             Arguments.of("timestamp_minus_duration", minus, "PostgreSQL", PG,
                 "created_at - INTERVAL '1 HOUR' < CAST('2021-09-01T18:00:00Z' AS TIMESTAMP WITH TIME ZONE)"),
             Arguments.of("timestamp_minus_duration", minus, "SQLite", SQLITE,
-                "datetime(created_at, '-1 hours') < datetime('2021-09-01T18:00:00Z')"),
+                "julianday(created_at, '-1 hours') < julianday('2021-09-01T18:00:00Z')"),
             Arguments.of("timestamp_minus_duration", minus, "MySQL", MYSQL,
                 "created_at - INTERVAL 1 HOUR < CAST('2021-09-01T18:00:00Z' AS DATETIME)"),
 
             Arguments.of("timestamp_plus_duration", plus, "PostgreSQL", PG,
                 "created_at + INTERVAL '90 SECOND' < CAST('2021-09-01T18:00:00Z' AS TIMESTAMP WITH TIME ZONE)"),
             Arguments.of("timestamp_plus_duration", plus, "SQLite", SQLITE,
-                "datetime(created_at, '+90 seconds') < datetime('2021-09-01T18:00:00Z')"),
+                "julianday(created_at, '+90 seconds') < julianday('2021-09-01T18:00:00Z')"),
             Arguments.of("timestamp_plus_duration", plus, "MySQL", MYSQL,
                 "created_at + INTERVAL 90 SECOND < CAST('2021-09-01T18:00:00Z' AS DATETIME)"),
 
@@ -245,7 +245,7 @@ class Cel2SqlLiteralEscapingTest {
             Arguments.of("timestamp_minus_negative_duration", minusNegative, "PostgreSQL", PG,
                 "created_at - INTERVAL '-1 HOUR' < CAST('2021-09-01T18:00:00Z' AS TIMESTAMP WITH TIME ZONE)"),
             Arguments.of("timestamp_minus_negative_duration", minusNegative, "SQLite", SQLITE,
-                "datetime(created_at, '+1 hours') < datetime('2021-09-01T18:00:00Z')")
+                "julianday(created_at, '+1 hours') < julianday('2021-09-01T18:00:00Z')")
         );
     }
 

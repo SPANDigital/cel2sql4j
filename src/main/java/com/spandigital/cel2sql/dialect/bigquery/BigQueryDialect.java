@@ -57,7 +57,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     public void writeBytesLiteral(StringBuilder w, byte[] value) {
         w.append("b\"");
         for (byte b : value) {
-            w.append(String.format("\\%03o", b & 0xFF));
+            w.append(String.format(java.util.Locale.ROOT, "\\%03o", b & 0xFF));
         }
         w.append('"');
     }
@@ -148,7 +148,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             case "int" -> w.append("INT64");
             case "string" -> w.append("STRING");
             case "uint" -> w.append("INT64");
-            default -> w.append(celTypeName.toUpperCase());
+            default -> w.append(celTypeName.toUpperCase(java.util.Locale.ROOT));
         }
     }
 
@@ -164,6 +164,20 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append("CAST(");
         writeExpr.write();
         w.append(" AS TIMESTAMP)");
+    }
+
+    /** Null: {@code DIV(a, b)}, which truncates; {@code /} gives a {@code FLOAT64} (SPEC.md, "Integer division"). */
+    @Override
+    public String intDivisionOperator() {
+        return null;
+    }
+
+    /** {@code TIMESTAMP_SECONDS(n)}: {@code timestamp(n)} of an int (cel2sql-conformance SPEC.md, "Timestamps from numbers"). */
+    @Override
+    public void writeTimestampFromUnixSeconds(StringBuilder w, SqlWriter writeExpr) throws ConversionException {
+        w.append("TIMESTAMP_SECONDS(");
+        writeExpr.write();
+        w.append(')');
     }
 
     // --- Arrays ---
@@ -336,6 +350,19 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             // BigQuery names the day-of-year field DAYOFYEAR.
             SqlEmitters.writeStandardExtract(w, "DOY".equals(part) ? "DAYOFYEAR" : part, writeExpr, writeTZ);
         }
+    }
+
+    /**
+     * {@code ts + d}, the {@code TIMESTAMP + INTERVAL} operator, for a duration that is not a
+     * literal, such as a conditional: {@code TIMESTAMP_ADD} takes only {@code INTERVAL n unit}
+     * with {@code n} an {@code INT64} (cel2sql-conformance SPEC.md, "Durations").
+     */
+    @Override
+    public void writeTimestampMoveByValue(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur)
+            throws ConversionException {
+        writeTS.write();
+        w.append(' ').append(op).append(' ');
+        writeDur.write();
     }
 
     @Override
@@ -535,13 +562,13 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     }
 
     private static String bigqueryTypeName(String typeName) {
-        return switch (typeName.toLowerCase()) {
+        return switch (typeName.toLowerCase(java.util.Locale.ROOT)) {
             case "text", "string", "varchar" -> "STRING";
             case "int", "integer", "bigint", "int64" -> "INT64";
             case "double", "float", "real", "float64" -> "FLOAT64";
             case "boolean", "bool" -> "BOOL";
             case "bytes", "bytea", "blob" -> "BYTES";
-            default -> typeName.toUpperCase();
+            default -> typeName.toUpperCase(java.util.Locale.ROOT);
         };
     }
 
@@ -566,5 +593,62 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             case "timestamp" -> SqlEmitters.writeCall(w, "TIMESTAMP", args);
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
+    }
+
+    /**
+     * {@code DIV(UNIX_MICROS(TIMESTAMP_MICROS(0) + d), n)}, {@code n} the microseconds in the
+     * unit: the epoch moved by {@code d}, in microseconds (cel2sql-conformance SPEC.md, "Duration
+     * accessors", written from BigQuery's documentation).
+     */
+    @Override
+    public void writeDurationTotal(StringBuilder w, String part, SqlWriter writeDuration, boolean compound)
+            throws ConversionException {
+        w.append("DIV(UNIX_MICROS(TIMESTAMP_MICROS(0) + ");
+        if (compound) {
+            w.append('(');
+        }
+        writeDuration.write();
+        if (compound) {
+            w.append(')');
+        }
+        w.append("), ").append(Dialect.durationPartMicros(part)).append(')');
+    }
+
+    /** {@code JSON_VALUE(doc, '$.labels[0]')}: one path, the index in it. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        w.append("JSON_VALUE(");
+        writeBase.write();
+        w.append(", '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]')");
+    }
+
+    /** A literal above 2^63 - 1, the largest {@code INT64} literal, is {@code NUMERIC '...'}. */
+    @Override
+    public void writeUintLiteral(StringBuilder w, String digits) {
+        if (new java.math.BigInteger(digits).compareTo(java.math.BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+            w.append("NUMERIC '").append(digits).append('\'');
+        } else {
+            w.append(digits);
+        }
+    }
+
+    /** False: BigQuery has no array of arrays. */
+    @Override
+    public boolean supportsListsOfLists() {
+        return false;
+    }
+
+    /** {@code JSON_VALUE_ARRAY(x)}: each element as text. */
+    @Override
+    public void writeJSONArrayInConcat(StringBuilder w, SqlWriter writeArray, boolean isJSONB)
+            throws ConversionException {
+        w.append("JSON_VALUE_ARRAY(");
+        writeArray.write();
+        w.append(')');
     }
 }
