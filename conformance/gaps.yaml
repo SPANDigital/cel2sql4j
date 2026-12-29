@@ -16,11 +16,130 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.22.1 on every
-# dialect. The gaps that the sync to v0.22.0 found (NULL lists in
-# concatenations, lists of lists, repeated JSON fields, JSON uints, SQLite %,
-# duration accessors, Spark zone accessors, get() and filter() guards, NOT as a
-# comparison operand, and JSON list indexes) are fixed, and the 21
-# json/json_array_* cases that contradicted SPEC.md in v0.22.0 are guarded in
-# v0.22.1.
-[]
+# Failures found by the sync to suite v0.23.0 (text checks, ./gradlew test).
+# "(rows fail)" marks a unit whose SQL also selects the wrong rows, or fails,
+# on PostgreSQL 16, MySQL 8.0, SQLite or DuckDB 1.5; the others differ in text
+# only, or are BigQuery, Spark or OpenSearch units.
+- id: arrays/list_var_index
+  dialects: [mysql]
+  reason: 'mysql: writes JSON_EXTRACT(string_list, ''$[0]'') = ''a'''
+- id: arrays/list_index_concat_column
+  dialects: [mysql]
+  reason: 'mysql: writes CONCAT(JSON_EXTRACT(string_list, ''$[0]''), name) = ''aAlice'' (rows fail)'
+- id: arrays/list_index_computed_concat_column
+  dialects: [mysql]
+  reason: 'mysql: writes CONCAT(JSON_EXTRACT(JSON_ARRAY(''a'', ''b''), CONCAT(''$['', JSON_LENGTH(tags), '']'')), name) = ''bBob'' (rows fail)'
+- id: arrays/list_of_lists_index_concat_column
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: writes ((ARRAY[ARRAY[''a'']])[1])[1] || name = ''aAlice'' (rows fail) | mysql: writes CONCAT(JSON_EXTRACT(JSON_EXTRACT(JSON_ARRAY(JSON_ARRAY(''a'')), ''$[0]''), ''$[0]''), name) = ''aAlice'' (rows fail)'
+- id: arrays/size_concatenation_nested_conditional_empty_branch
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: 'postgresql: writes CARDINALITY(CASE WHEN CASE adult WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN string_list IS NOT NULL WHEN FALSE THEN TRUE END WHEN FALSE THEN tags IS NOT NULL END THEN (CASE adult WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN ARRAY[]::TEXT[] END WHEN FALSE THEN tags END) || ARRAY[''x''] END) = 1 | duckdb: writes array_length((CASE adult WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN []::TEXT[] END WHEN FALSE THEN tags END) || [''x'']) = 1 | bigquery: writes ARRAY_LENGTH((CASE adult WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN ARRAY<STRING>[] END WHEN FALSE THEN tags END) || [''x'']) = 1 | spark: writes array_size((CASE adult WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN CAST(array() AS ARRAY<STRING>) END WHEN FALSE THEN tags END) || array(''x'')) = 1'
+- id: arrays/concatenation_nested_conditional_membership_negated
+  dialects: [bigquery]
+  reason: 'bigquery: writes NOT (''dev'' IN UNNEST((CASE adult WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END WHEN FALSE THEN tags END) || [''x'']))'
+- id: comprehensions/filter_not_equals_missing_key
+  dialects: [spark]
+  reason: 'spark: writes array_size(CASE WHEN forall(string_list, x -> (CASE WHEN get_json_object(page, ''$.title'') IS NOT NULL THEN NOT (x <=> get_json_object(page, ''$.title'')) END) IS NOT NULL) THEN filter(string_list, x -> CASE WHEN get_json_object(page, ''$.title'') IS NOT NULL THEN NOT (x <=> get_json_object(page, ''$.title'')) END) END) = 0'
+- id: comprehensions/map_index_concat_column
+  dialects: [mysql]
+  reason: 'mysql: writes CONCAT(JSON_EXTRACT((SELECT JSON_ARRAYAGG(CONCAT(x.value, ''a'')) FROM JSON_TABLE(string_list, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS x), ''$[0]''), name) = ''aaAlice'' (rows fail)'
+- id: comprehensions/filter_index_concat_column
+  dialects: [mysql]
+  reason: 'mysql: writes CONCAT(JSON_EXTRACT((SELECT JSON_ARRAYAGG(x.value) FROM JSON_TABLE(string_list, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS x WHERE NOT (x.value <=> '''')), ''$[0]''), name) = ''aAlice'' (rows fail)'
+- id: comprehensions/filter_nested_not_equals_missing_key
+  dialects: [spark]
+  reason: 'spark: writes array_size(CASE WHEN forall(CASE WHEN forall(string_list, x -> (CASE WHEN get_json_object(page, ''$.title'') IS NOT NULL THEN NOT (x <=> get_json_object(page, ''$.title'')) END) IS NOT NULL) THEN filter(string_list, x -> CASE WHEN get_json_object(page, ''$.title'') IS NOT NULL THEN NOT (x <=> get_json_object(page, ''$.title'')) END) END, y -> (CASE WHEN get_json_object(page, ''$.title'') IS NOT NULL ...'
+- id: durations/duration_getMinutes_total
+  dialects: [duckdb]
+  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 90 MINUTE) / 60) = 90'
+- id: durations/duration_getSeconds_total
+  dialects: [duckdb]
+  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 2 HOUR)) = 7200'
+- id: durations/duration_getMilliseconds_total
+  dialects: [duckdb]
+  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 1500 MILLISECOND) * 1000) = 1500'
+- id: durations/timestamp_difference_getHours
+  dialects: [duckdb]
+  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM updated_at - created_at) / 3600) = -747'
+- id: durations/duration_getSeconds_exact
+  dialects: [duckdb]
+  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 1001 MILLISECOND)) = 1'
+- id: durations/duration_getMilliseconds_exact
+  dialects: [duckdb]
+  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 1001 MILLISECOND) * 1000) = 1001 (rows fail)'
+- id: durations/duration_getSeconds_divided
+  dialects: [duckdb]
+  reason: 'duckdb: writes CAST(TRUNC(EXTRACT(EPOCH FROM INTERVAL 30 SECOND)) AS BIGINT) // 4 = 7'
+- id: durations/duration_getMinutes_plus_column
+  dialects: [duckdb]
+  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 90 MINUTE) / 60) + age = 120'
+- id: json/json_dyn_variable_list_index_equals_number
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes (ranks->0)::numeric = 5 | mysql: writes (ranks->0) + 0 = 5 (rows fail) | sqlite: writes (ranks->0) + 0 = 5 | duckdb: writes (ranks->0)::DOUBLE = 5 | bigquery: writes CAST(ranks->0 AS FLOAT64) = 5 | spark: writes (ranks->0) + 0 = 5 | opensearch: converts instead of failing'
+- id: json/json_dyn_variable_list_index_greater
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes (ranks->0)::numeric > 2 | mysql: writes (ranks->0) + 0 > 2 (rows fail) | sqlite: writes (ranks->0) + 0 > 2 | duckdb: writes (ranks->0)::DOUBLE > 2 | bigquery: writes CAST(ranks->0 AS FLOAT64) > 2 | spark: writes (ranks->0) + 0 > 2 | opensearch: converts instead of failing'
+- id: json/json_dyn_variable_list_index_equals_string
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes labels->0 = ''x'' (rows fail) | mysql: writes labels->0 = ''x'' (rows fail) | sqlite: writes labels->0 = ''x'' (rows fail) | duckdb: writes labels->0 = ''x'' (rows fail) | bigquery: writes labels->0 = ''x'' | spark: writes labels->0 = ''x'' | opensearch: converts instead of failing'
+- id: json/json_untyped_list_index_equals_string
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes product.keywords->0 = ''new'' (rows fail) | mysql: writes product.keywords->0 = ''new'' (rows fail) | sqlite: writes product.keywords->0 = ''new'' (rows fail) | duckdb: writes product.keywords->0 = ''new'' (rows fail) | bigquery: writes product.keywords->0 = ''new'' | spark: writes product.keywords->0 = ''new'' | opensearch: converts instead of failing'
+- id: json/json_typed_int_list_index
+  dialects: [duckdb]
+  reason: 'duckdb: writes ((nums_doc->''nums''->>0))::DOUBLE = 1'
+- id: json/json_dyn_variable_membership
+  dialects: [postgresql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: writes ''z'' = ANY(labels) (rows fail) | sqlite: writes ''z'' IN (SELECT value FROM json_each(labels)) | duckdb: writes ''z'' = ANY(labels) (rows fail) | bigquery: writes ''z'' IN UNNEST(labels) | spark: writes array_contains(labels, ''z'')'
+- id: json/json_dyn_variable_membership_negated
+  dialects: [postgresql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: writes NOT (''z'' = ANY(labels)) (rows fail) | sqlite: writes NOT (''z'' IN (SELECT value FROM json_each(labels))) (rows fail) | duckdb: writes NOT (''z'' = ANY(labels)) (rows fail) | bigquery: writes NOT (''z'' IN UNNEST(labels)) | spark: writes NOT (array_contains(labels, ''z''))'
+- id: json/json_typed_int_list_membership
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: 'postgresql: writes 1 = ANY(ARRAY(SELECT jsonb_array_elements_text(nums_doc->''nums''))) (rows fail) | duckdb: writes EXISTS (SELECT 1 FROM json_each(nums_doc->''nums'') WHERE json_extract_string(value, ''$'') = 1) | bigquery: writes 1 IN UNNEST(JSON_VALUE_ARRAY(JSON_QUERY(nums_doc, ''$.nums''))) | spark: writes array_contains(from_json(get_json_object(nums_doc, ''$.nums''), ''ARRAY<STRING>''), 1)'
+- id: json/json_typed_int_list_membership_negated
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: 'postgresql: writes NOT (CASE WHEN nums_doc->''nums'' IS NOT NULL THEN COALESCE(5 = ANY(ARRAY(SELECT jsonb_array_elements_text(nums_doc->''nums''))), FALSE) END) (rows fail) | duckdb: writes NOT (CASE WHEN (nums_doc->''nums'') IS NOT NULL THEN EXISTS (SELECT 1 FROM json_each(nums_doc->''nums'') WHERE json_extract_string(value, ''$'') = 5) END) | bigquery: writes NOT (CASE WHEN JSON_QUERY(nums_doc, ''$.nums'') IS NOT NULL THEN COALESCE(5 IN UNNEST(JSON_VALUE_ARRAY(JSON_QUERY(nums_doc, ''$.nums''))), FALSE) END) | spark: writes NOT (CASE WHEN get_json_object(nums_doc, ''$.nums'') IS NOT NULL THEN COALESCE(array_contains(from_json(get_json_object(nums_doc, ''$.nums''), ''ARRAY<STRING>''), 5), FALSE) END)'
+- id: json/json_list_concatenation_membership
+  dialects: [duckdb]
+  reason: 'duckdb: writes ''z'' = ANY(CAST(doc->''labels'' AS VARCHAR[]) || [''z''])'
+- id: json/json_list_concatenation_membership_negated
+  dialects: [duckdb, bigquery]
+  reason: 'duckdb: writes NOT (CASE WHEN (doc->''labels'') IS NOT NULL THEN ''y'' = ANY(CAST(doc->''labels'' AS VARCHAR[]) || [''z'']) END) | bigquery: writes NOT (''y'' IN UNNEST(JSON_VALUE_ARRAY(JSON_QUERY(doc, ''$.labels'')) || [''z'']))'
+- id: json/json_int_list_concatenation_size
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: 'postgresql: conversion fails: Unsupported dialect feature (a concatenation with a list of int held in JSON is not supported by the postgresql dialect, which reads its elements as text) | duckdb: conversion fails: Unsupported dialect feature (a concatenation with a list of int held in JSON is not supported by the duckdb dialect, which reads its elements as text) | bigquery: conversion fails: Unsupported dialect feature (a concatenation with a list of int held in JSON is not supported by the bigquery dialect, which reads its elements as text) | spark: conversion fails: Unsupported dialect feature (a concatenation with a list of int held in JSON is not supported by the spark dialect, which reads its elements as text)'
+- id: json/json_int_list_concatenation_membership_negated
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: 'postgresql: conversion fails: Unsupported dialect feature (a concatenation with a list of int held in JSON is not supported by the postgresql dialect, which reads its elements as text) | duckdb: conversion fails: Unsupported dialect feature (a concatenation with a list of int held in JSON is not supported by the duckdb dialect, which reads its elements as text) | bigquery: conversion fails: Unsupported dialect feature (a concatenation with a list of int held in JSON is not supported by the bigquery dialect, which reads its elements as text) | spark: conversion fails: Unsupported dialect feature (a concatenation with a list of int held in JSON is not supported by the spark dialect, which reads its elements as text)'
+- id: json/json_double_list_concatenation_membership
+  dialects: [postgresql, duckdb, bigquery, spark]
+  reason: 'postgresql: conversion fails: Unsupported dialect feature (a concatenation with a list of double held in JSON is not supported by the postgresql dialect, which reads its elements as text) | duckdb: conversion fails: Unsupported dialect feature (a concatenation with a list of double held in JSON is not supported by the duckdb dialect, which reads its elements as text) | bigquery: conversion fails: Unsupported dialect feature (a concatenation with a list of double held in JSON is not supported by the bigquery dialect, which reads its elements as text) | spark: conversion fails: Unsupported dialect feature (a concatenation with a list of double held in JSON is not supported by the spark dialect, which reads its elements as text)'
+- id: json/json_untyped_list_concatenation
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: converts instead of failing | mysql: writes JSON_LENGTH(ranks + JSON_ARRAY(1)) = 3 (rows fail) | sqlite: converts instead of failing | duckdb: converts instead of failing | bigquery: converts instead of failing | spark: converts instead of failing'
+- id: json/loop_variable_shadows_json_variable_in_range
+  dialects: [postgresql]
+  reason: 'postgresql: writes EXISTS (SELECT 1 FROM jsonb_array_elements_text(doc->''labels'') AS page WHERE page = ''x'') (rows fail)'
+- id: json/loop_variable_shadows_json_variable_nested
+  dialects: [postgresql]
+  reason: 'postgresql: writes EXISTS (SELECT 1 FROM UNNEST(ARRAY[''x'', ''q'']) AS page WHERE EXISTS (SELECT 1 FROM jsonb_array_elements_text(doc->''labels'') AS doc WHERE doc = page)) (rows fail)'
+- id: json/json_dyn_variable_filter_index_concat_column
+  dialects: [postgresql, mysql, duckdb, bigquery, spark]
+  reason: 'postgresql: writes (ARRAY(SELECT x FROM UNNEST(labels) AS x WHERE x IS DISTINCT FROM ''''))[1] || name = ''xAlice'' (rows fail) | mysql: writes CONCAT(JSON_EXTRACT((SELECT JSON_ARRAYAGG(x.value) FROM JSON_TABLE(labels, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS x WHERE NOT (x.value <=> '''')), ''$[0]''), name) = ''xAlice'' (rows fail) | duckdb: writes ARRAY(SELECT x FROM UNNEST(labels) AS _t(x) WHERE x IS DISTINCT FROM '''')[1] || name = ''xAlice'' (rows fail) | bigquery: writes ARRAY(SELECT x FROM UNNEST(labels) AS x WHERE x IS DISTINCT FROM '''')[OFFSET(0)] || name = ''xAlice'' | spark: writes concat(get(filter(labels, x -> NOT (x <=> '''')), 0), name) = ''xAlice'''
+- id: json/json_dyn_variable_map_index_concat_column
+  dialects: [postgresql, mysql, duckdb, bigquery, spark]
+  reason: 'postgresql: writes (ARRAY(SELECT x FROM UNNEST(labels) AS x))[1] || name = ''xAlice'' (rows fail) | mysql: writes CONCAT(JSON_EXTRACT((SELECT JSON_ARRAYAGG(x.value) FROM JSON_TABLE(labels, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS x), ''$[0]''), name) = ''xAlice'' (rows fail) | duckdb: writes ARRAY(SELECT x FROM UNNEST(labels) AS _t(x))[1] || name = ''xAlice'' (rows fail) | bigquery: writes ARRAY(SELECT x FROM UNNEST(labels) AS x)[OFFSET(0)] || name = ''xAlice'' | spark: writes concat(get(transform(labels, x -> x), 0), name) = ''xAlice'''
+- id: json/json_uint_difference_divided
+  dialects: [postgresql, spark]
+  reason: 'postgresql: writes (CAST(string_uint_map->>''big'' AS NUMERIC) - 1) / 2 = 4611686018427387904 (rows fail) | spark: converts instead of failing'
+- id: json/json_array_objects_filter_size
+  dialects: [spark]
+  reason: 'spark: writes array_size(CASE WHEN forall(from_json(product.items, ''ARRAY<STRING>''), i -> ((get_json_object(i, ''$.qty'')) + 0 > 3) IS NOT NULL) THEN filter(from_json(product.items, ''ARRAY<STRING>''), i -> (get_json_object(i, ''$.qty'')) + 0 > 3) END) = 1'
+- id: limits/nested_list_conditionals_converts
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: writes ''unique'' = ANY(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age > 27 WHEN TRUE THEN C... | mysql: writes JSON_OVERLAPS(JSON_ARRAY(''unique''), CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age ... | sqlite: writes ''unique'' IN (SELECT value FROM json_each(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE... | duckdb: writes ''unique'' = ANY(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age > 27 WHEN TRUE THEN C... | bigquery: writes ''unique'' IN UNNEST(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age > 27 WHEN TRUE TH... | spark: writes array_contains(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age > 27 WHEN TRUE THEN C...'
+- id: limits/output_length_exceeded
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: converts instead of failing | mysql: converts instead of failing | sqlite: converts instead of failing | duckdb: converts instead of failing | bigquery: converts instead of failing | spark: converts instead of failing | opensearch: converts instead of failing'
