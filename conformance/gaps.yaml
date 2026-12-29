@@ -16,10 +16,118 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.20.0 on every
-# dialect. The gaps that the sync to v0.20.0 found (timestamp(n) of an int, a CEL
-# timestamp plus or minus interval(), Spark list lengths as array_size(), the
-# NULL-list guard on size() of map() and filter(), Spark <=> against an
-# expression inside exists(), a dyn JSON element plus a string, and durations
-# outside timestamp arithmetic on MySQL, SQLite and OpenSearch) are fixed.
-[]
+# Failures found by the sync to suite v0.21.0, text checks (./gradlew test).
+- id: arrays/size_conditional
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END, 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END), 0) = 0 | sqlite: writes COALESCE(json_array_length(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END), 0) = 0 | duckdb: writes COALESCE(array_length(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END), 0) = 0 | bigquery: writes ARRAY_LENGTH(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END) = 0 | spark: writes array_size(CASE age > 30 WHEN TRUE THEN string_list WHEN FALSE THEN tags END) = 0'
+- id: arrays/size_concatenation
+  dialects: [postgresql, mysql, duckdb]
+  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(string_list || tags, 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH(JSON_MERGE_PRESERVE(string_list, tags)), 0) = 0 | duckdb: writes COALESCE(array_length(string_list || tags), 0) = 0'
+- id: arrays/size_empty_list
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY[]::TEXT[], 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH(JSON_ARRAY()), 0) = 0 | sqlite: writes COALESCE(json_array_length(json_array()), 0) = 0 | duckdb: writes COALESCE(array_length([]::TEXT[]), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY<STRING>[]) = 0 | spark: writes array_size(CAST(array() AS ARRAY<STRING>)) = 0 | opensearch: conversion failed: Unsupported dialect feature (unsupported dialect feature: array length (OpenSearch SQL))'
+- id: comprehensions/exists_negated_element_vs_missing_key
+  dialects: [spark]
+  reason: 'spark: writes NOT exists(string_list, x -> x <=> get_json_object(page, ''$.title''))'
+- id: comprehensions/exists_negated_element_vs_missing_key_arithmetic
+  dialects: [spark]
+  reason: 'spark: writes NOT exists(scores, s -> s <=> (get_json_object(string_int_map, ''$.two'')) + 0 + 88)'
+- id: comprehensions/exists_not_equals_missing_key
+  dialects: [spark]
+  reason: 'spark: writes exists(string_list, x -> x != get_json_object(page, ''$.title''))'
+- id: comprehensions/exists_negated_list_elements
+  dialects: [spark]
+  reason: 'spark: writes NOT exists(array(array(''a'', ''b''), array(''x'')), l -> l = string_list)'
+- id: comprehensions/filter_size_in_conditional_branch
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(CASE age < 30 WHEN TRUE THEN ARRAY(SELECT x FROM UNNEST(string_list) AS x WHERE x IS DISTINCT FROM ''a'') WHEN FALSE THEN tags END, 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH(CASE age < 30 WHEN TRUE THEN (SELECT JSON_ARRAYAGG(x.value) FROM JSON_TABLE(string_list, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS x WHERE NOT (x.value <=> ''a'')) WHEN FALSE THEN tags END), 0) = 0 | sqlite: writes COALESCE(json_array_length(CASE age < 30 WHEN TRUE THEN (SELECT json_group_array(x.value) FROM json_each(string_list) AS x WHERE x.value IS NOT ''a'') WHEN FALSE THEN tags END), 0) = 0 | duckdb: writes COALESCE(array_length(CASE age < 30 WHEN TRUE THEN ARRAY(SELECT x FROM UNNEST(string_list) AS _t(x) WHERE x IS DISTINCT FROM ''a'') WHEN FALSE THEN tags END), 0) = 0 | bigquery: writes ARRAY_LENGTH(CASE age < 30 WHEN TRUE THEN ARRAY(SELECT x FROM UNNEST(string_list) AS x WHERE x IS DISTINCT FROM ''a'') WHEN FALSE THEN tags END) = 0 | spark: writes array_size(CASE age < 30 WHEN TRUE THEN filter(string_list, x -> NOT (x <=> ''a'')) WHEN FALSE THEN tags END) = 0'
+- id: comprehensions/exists_negated_element_vs_conditional
+  dialects: [spark]
+  reason: 'spark: writes NOT exists(array(''a''), x -> x <=> (CASE active WHEN TRUE THEN name WHEN FALSE THEN ''x'' END))'
+- id: comprehensions/exists_negated_element_vs_conditional_null_condition
+  dialects: [spark]
+  reason: 'spark: writes NOT exists(array(''a''), x -> x <=> (CASE adult WHEN TRUE THEN name WHEN FALSE THEN ''x'' END))'
+- id: durations/timestamp_plus_duration_sum
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes created_at + (INTERVAL ''1 HOUR'' + INTERVAL ''1 MINUTE'') < CAST(''2024-01-01T00:30:30Z'' AS TIMESTAMP WITH TIME ZONE) | mysql: conversion failed: Unsupported dialect feature (arithmetic on two durations is not supported by the mysql dialect, which has no interval value) | sqlite: conversion failed: Unsupported dialect feature (arithmetic on two durations is not supported by the sqlite dialect, which has no interval value) | duckdb: writes created_at + (INTERVAL 1 HOUR + INTERVAL 1 MINUTE) < CAST(''2024-01-01T00:30:30Z'' AS TIMESTAMPTZ) | bigquery: writes TIMESTAMP_ADD(created_at, (INTERVAL 1 HOUR + INTERVAL 1 MINUTE)) < CAST(''2024-01-01T00:30:30Z'' AS TIMESTAMP) | spark: writes created_at + (INTERVAL 1 HOUR + INTERVAL 1 MINUTE) < CAST(''2024-01-01T00:30:30Z'' AS TIMESTAMP) | opensearch: conversion failed: Unsupported dialect feature (arithmetic on two durations is not supported by the opensearch dialect, which has no interval value)'
+- id: durations/timestamp_minus_duration_sum
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes created_at - (INTERVAL ''1 HOUR'' + INTERVAL ''1 MINUTE'') < CAST(''2023-12-31T23:29:30Z'' AS TIMESTAMP WITH TIME ZONE) | mysql: conversion failed: Unsupported dialect feature (arithmetic on two durations is not supported by the mysql dialect, which has no interval value) | sqlite: conversion failed: Unsupported dialect feature (arithmetic on two durations is not supported by the sqlite dialect, which has no interval value) | duckdb: writes created_at - (INTERVAL 1 HOUR + INTERVAL 1 MINUTE) < CAST(''2023-12-31T23:29:30Z'' AS TIMESTAMPTZ) | bigquery: writes TIMESTAMP_SUB(created_at, (INTERVAL 1 HOUR + INTERVAL 1 MINUTE)) < CAST(''2023-12-31T23:29:30Z'' AS TIMESTAMP) | spark: writes created_at - (INTERVAL 1 HOUR + INTERVAL 1 MINUTE) < CAST(''2023-12-31T23:29:30Z'' AS TIMESTAMP) | opensearch: conversion failed: Unsupported dialect feature (arithmetic on two durations is not supported by the opensearch dialect, which has no interval value)'
+- id: durations/timestamp_plus_conditional_duration
+  dialects: [sqlite, bigquery]
+  reason: 'sqlite: writes julianday(created_at, CASE age > 30 WHEN TRUE THEN ''+1 hours'' WHEN FALSE THEN ''+2 hours'' END) < julianday(''2024-01-01T02:00:00Z'') | bigquery: writes TIMESTAMP_ADD(created_at, (CASE age > 30 WHEN TRUE THEN INTERVAL 1 HOUR WHEN FALSE THEN INTERVAL 2 HOUR END)) < CAST(''2024-01-01T02:00:00Z'' AS TIMESTAMP)'
+- id: durations/duration_in_list
+  dialects: [mysql, sqlite, opensearch]
+  reason: 'mysql: converts instead of failing: JSON_OVERLAPS(JSON_ARRAY(INTERVAL 1 HOUR), JSON_ARRAY(INTERVAL 1 HOUR, INTERVAL 2 HOUR)) | sqlite: converts instead of failing: ''+1 hours'' IN (SELECT value FROM json_each(json_array(''+1 hours'', ''+2 hours''))) | opensearch: converts instead of failing: INTERVAL 1 HOUR IN (INTERVAL 1 HOUR, INTERVAL 2 HOUR)'
+- id: json/json_dyn_list_exists_negated_concat
+  dialects: [spark]
+  reason: 'spark: writes NOT exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), l -> l <=> concat(product.name, ''!''))'
+- id: json/json_dyn_list_nested_exists_negated_concat
+  dialects: [spark]
+  reason: 'spark: writes exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), y -> NOT exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), x -> x <=> concat(y, ''!'')))'
+- id: json/json_int_divided
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: writes ((string_int_map->>''one'')::numeric) / 2 = 0 | mysql: writes ((string_int_map->>''$.one'') + 0) / 2 = 0 | sqlite: writes ((json_extract(string_int_map, ''$.one'')) + 0) / 2 = 0 | duckdb: writes ((string_int_map->>''one'')::DOUBLE) / 2 = 0 | bigquery: writes (CAST(JSON_VALUE(string_int_map, ''$.one'') AS FLOAT64)) / 2 = 0 | spark: writes ((get_json_object(string_int_map, ''$.one'')) + 0) / 2 = 0'
+- id: json/json_int_divided_negative
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: writes ((string_int_map->>''one'')::numeric - 4) / 2 = -1 | mysql: writes ((string_int_map->>''$.one'') + 0 - 4) / 2 = -1 | sqlite: writes ((json_extract(string_int_map, ''$.one'')) + 0 - 4) / 2 = -1 | duckdb: writes ((string_int_map->>''one'')::DOUBLE - 4) / 2 = -1 | bigquery: writes (CAST(JSON_VALUE(string_int_map, ''$.one'') AS FLOAT64) - 4) / 2 = -1 | spark: writes ((get_json_object(string_int_map, ''$.one'')) + 0 - 4) / 2 = -1'
+- id: json/json_int_in_timestamp
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: writes to_timestamp((string_int_map->>''one'')::numeric + 1704103199) = created_at | mysql: writes FROM_UNIXTIME((string_int_map->>''$.one'') + 0 + 1704103199) = created_at | sqlite: writes julianday((json_extract(string_int_map, ''$.one'')) + 0 + 1704103199, ''unixepoch'') = julianday(created_at) | duckdb: writes to_timestamp((string_int_map->>''one'')::DOUBLE + 1704103199) = created_at | bigquery: writes TIMESTAMP_SECONDS(CAST(JSON_VALUE(string_int_map, ''$.one'') AS FLOAT64) + 1704103199) = created_at | spark: writes CAST((get_json_object(string_int_map, ''$.one'')) + 0 + 1704103199 AS TIMESTAMP) = created_at'
+- id: json/json_dyn_list_exists_not_equals_expression
+  dialects: [spark]
+  reason: 'spark: writes exists(from_json(get_json_object(product.metadata, ''$.labels''), ''ARRAY<STRING>''), l -> l != concat(''ne'', ''w''))'
+- id: json/json_repeated_list_filter_size_zero_null
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery]
+  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY(SELECT n FROM jsonb_array_elements_text(product.notes) AS n WHERE n IS DISTINCT FROM ''x''), 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(n.value) FROM JSON_TABLE(product.notes, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS n WHERE NOT (n.value <=> ''x''))), 0) = 0 | sqlite: writes COALESCE(json_array_length((SELECT json_group_array(n.value) FROM json_each(product.notes) AS n WHERE n.value IS NOT ''x'')), 0) = 0 | duckdb: writes COALESCE(array_length(ARRAY(SELECT n FROM UNNEST(CAST(product.notes AS VARCHAR[])) AS _t(n) WHERE n IS DISTINCT FROM ''x'')), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY(SELECT n FROM UNNEST(JSON_VALUE_ARRAY(product.notes)) AS n WHERE n IS DISTINCT FROM ''x'')) = 0'
+- id: json/json_repeated_list_map_size_zero_null
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery]
+  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY(SELECT n || ''!'' FROM jsonb_array_elements_text(product.notes) AS n), 1), 0) = 0 | mysql: writes COALESCE(JSON_LENGTH((SELECT JSON_ARRAYAGG(CONCAT(n.value, ''!'')) FROM JSON_TABLE(product.notes, ''$[*]'' COLUMNS(value TEXT PATH ''$'')) AS n)), 0) = 0 | sqlite: writes COALESCE(json_array_length((SELECT json_group_array(n.value || ''!'') FROM json_each(product.notes) AS n)), 0) = 0 | duckdb: writes COALESCE(array_length(ARRAY(SELECT n || ''!'' FROM UNNEST(CAST(product.notes AS VARCHAR[])) AS _t(n))), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY(SELECT n || ''!'' FROM UNNEST(JSON_VALUE_ARRAY(product.notes)) AS n)) = 0'
+- id: json/json_int_timestamp
+  dialects: [mysql, opensearch]
+  reason: 'mysql: writes FROM_UNIXTIME(CAST(string_int_map->>''$.one'' AS SIGNED)) < created_at | opensearch: writes FROM_UNIXTIME(CAST(string_int_map.one AS LONG)) < created_at'
+- id: operators/modulo
+  dialects: [opensearch]
+  reason: 'opensearch: writes MOD(5, 3) = 2'
+- id: operators/int_division
+  dialects: [mysql, duckdb, bigquery, spark]
+  reason: 'mysql: writes age / 7 = 4 | duckdb: writes age / 7 = 4 | bigquery: writes age / 7 = 4 | spark: writes age / 7 = 4'
+- id: operators/int_division_negative
+  dialects: [mysql, duckdb, bigquery, spark]
+  reason: 'mysql: writes (age - 40) / 7 = -1 | duckdb: writes (age - 40) / 7 = -1 | bigquery: writes (age - 40) / 7 = -1 | spark: writes (age - 40) / 7 = -1'
+- id: operators/int_division_in_arithmetic
+  dialects: [mysql, duckdb, bigquery, spark]
+  reason: 'mysql: writes age / 2 * 2 = age - 1 | duckdb: writes age / 2 * 2 = age - 1 | bigquery: writes age / 2 * 2 = age - 1 | spark: writes age / 2 * 2 = age - 1'
+- id: operators/int_modulo_negative
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes MOD((age - 40), 7) = -3 | mysql: writes MOD((age - 40), 7) = -3 | sqlite: writes MOD((age - 40), 7) = -3 | duckdb: writes MOD((age - 40), 7) = -3 | bigquery: writes MOD((age - 40), 7) = -3 | spark: writes MOD((age - 40), 7) = -3 | opensearch: writes MOD((age - 40), 7) = -3'
+- id: operators/int_division_by_expression
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes age / (age - 30) = 0 | mysql: writes age / (age - 30) = 0 | sqlite: writes age / (age - 30) = 0 | duckdb: writes age / (age - 30) = 0 | bigquery: writes age / (age - 30) = 0 | spark: writes age / (age - 30) = 0 | opensearch: writes age / (age - 30) = 0'
+- id: operators/int_modulo_by_expression
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: writes MOD(age, (age - 30)) = 0 | mysql: writes MOD(age, (age - 30)) = 0 | sqlite: writes MOD(age, (age - 30)) = 0 | duckdb: writes MOD(age, (age - 30)) = 0 | bigquery: writes MOD(age, (age - 30)) = 0 | spark: writes MOD(age, (age - 30)) = 0 | opensearch: writes MOD(age, (age - 30)) = 0'
+- id: operators/int_division_by_zero
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: converts instead of failing: age / 0 = 0 | mysql: converts instead of failing: age / 0 = 0 | sqlite: converts instead of failing: age / 0 = 0 | duckdb: converts instead of failing: age / 0 = 0 | bigquery: converts instead of failing: age / 0 = 0 | spark: converts instead of failing: age / 0 = 0 | opensearch: converts instead of failing: age / 0 = 0'
+- id: operators/int_modulo_by_zero
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: converts instead of failing: MOD(age, 0) = 0 | mysql: converts instead of failing: MOD(age, 0) = 0 | sqlite: converts instead of failing: MOD(age, 0) = 0 | duckdb: converts instead of failing: MOD(age, 0) = 0 | bigquery: converts instead of failing: MOD(age, 0) = 0 | spark: converts instead of failing: MOD(age, 0) = 0 | opensearch: converts instead of failing: MOD(age, 0) = 0'
+- id: strings/split_filter_size_zero_null
+  dialects: [postgresql, duckdb, bigquery]
+  reason: 'postgresql: writes COALESCE(ARRAY_LENGTH(ARRAY(SELECT w FROM UNNEST(regexp_split_to_array(name, ''***='' || '' '')) AS w WHERE w IS DISTINCT FROM ''a''), 1), 0) = 0 | duckdb: writes COALESCE(array_length(ARRAY(SELECT w FROM UNNEST(STRING_SPLIT(name, '' '')) AS _t(w) WHERE w IS DISTINCT FROM ''a'')), 0) = 0 | bigquery: writes ARRAY_LENGTH(ARRAY(SELECT w FROM UNNEST(SPLIT(name, '' '')) AS w WHERE w IS DISTINCT FROM ''a'')) = 0'
+- id: timestamps/timestamp_of_int_compare
+  dialects: [mysql]
+  reason: 'mysql: writes created_at > FROM_UNIXTIME(1704067200)'
+- id: timestamps/timestamp_of_int_expression
+  dialects: [mysql]
+  reason: 'mysql: writes FROM_UNIXTIME(age * 60000000) < created_at'
+- id: timestamps/timestamp_of_int_getFullYear
+  dialects: [mysql]
+  reason: 'mysql: writes EXTRACT(YEAR FROM FROM_UNIXTIME(age * 60000000)) = 2002'
+- id: timestamps/timestamp_of_int_division
+  dialects: [mysql, duckdb, bigquery, spark]
+  reason: 'mysql: writes FROM_UNIXTIME(3408138001 / 2) = created_at | duckdb: writes to_timestamp(3408138001 / 2) = created_at | bigquery: writes TIMESTAMP_SECONDS(3408138001 / 2) = created_at | spark: writes CAST(3408138001 / 2 AS TIMESTAMP) = created_at'
+- id: timestamps/timestamp_of_negative_int_getFullYear
+  dialects: [mysql]
+  reason: 'mysql: writes EXTRACT(YEAR FROM FROM_UNIXTIME(age - 100)) = 1969'
