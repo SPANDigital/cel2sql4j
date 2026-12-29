@@ -1569,9 +1569,7 @@ class Converter {
         // Duration + timestamp, written timestamp + duration: each operand is grouped by the
         // side it is written on.
         if (isDurationType(lhsType) && isTimestampType(rhsType)) {
-            dialect.writeTimestampArithmetic(str, "+",
-                    () -> visitMaybeNested(expr, rhs, false),
-                    () -> visitMaybeNested(expr, lhs, true));
+            writeTimestampMoves(expr, () -> visitMaybeNested(expr, rhs, false), lhs, "+");
             return;
         }
 
@@ -2049,6 +2047,8 @@ class Converter {
         CelCall call = expr.call();
         CelExpr elem = call.args().get(0);
         CelExpr collection = call.args().get(1);
+        // A duration in a list is a duration outside timestamp arithmetic (SPEC.md, "Durations").
+        checkDurationComparison(elem, collection);
         boolean top = topExprs.contains(expr.id());
         if (!top && isDynJSONValue(elem)) {
             // x in list is false for a JSON null x (SPEC.md, "Missing keys and JSON null").
@@ -3376,15 +3376,96 @@ class Converter {
     }
 
     /**
-     * Converts timestamp +/- duration to dialect timestamp arithmetic. An operand that is itself
-     * an operator expression keeps its grouping, as for an interval:
-     * {@code created_at - (INTERVAL '10 SECOND' + INTERVAL '1 SECOND')}.
+     * Converts timestamp +/- duration to dialect timestamp arithmetic ({@link #writeTimestampMoves}).
+     * A timestamp that is itself an operator expression keeps its grouping.
      */
     private void callTimestampOperation(CelExpr expr, CelExpr timestamp, CelExpr duration, String op)
             throws ConversionException {
-        dialect.writeTimestampArithmetic(str, op,
-                () -> visitMaybeNested(expr, timestamp),
-                () -> visitMaybeNested(expr, duration));
+        writeTimestampMoves(expr, () -> visitMaybeNested(expr, timestamp), duration, op);
+    }
+
+    /**
+     * Writes the timestamp {@code writeTimestamp} writes, an operand of {@code expr}, moved by
+     * {@code duration} with {@code op}. A sum or difference of durations moves it by each in turn,
+     * with the sign each has in the whole ({@link #durationSteps}; cel2sql-conformance SPEC.md,
+     * "Durations"): {@code x - (d1 + d2)} is {@code x - d1 - d2}, and the calls nest where the
+     * dialect writes a function, {@code TIMESTAMP_SUB(TIMESTAMP_SUB(x, d1), d2)}. A duration
+     * literal is a move by {@link Dialect#writeTimestampArithmetic}; any other duration, such as a
+     * conditional, by {@link Dialect#writeTimestampMoveByValue}, in parentheses if it is an
+     * operator expression.
+     */
+    private void writeTimestampMoves(CelExpr expr, SqlWriter writeTimestamp, CelExpr duration, String op)
+            throws ConversionException {
+        List<DurationStep> steps = new ArrayList<>();
+        durationSteps(duration, op, depth, steps);
+        SqlWriter moved = writeTimestamp;
+        for (DurationStep step : steps) {
+            SqlWriter base = moved;
+            SqlWriter writeDuration = () -> {
+                int saved = depth;
+                depth = step.depth();
+                try {
+                    visitMaybeNested(expr, step.duration(), true);
+                } finally {
+                    depth = saved;
+                }
+            };
+            moved = isDurationLiteral(step.duration())
+                    ? () -> dialect.writeTimestampArithmetic(str, step.op(), base, writeDuration)
+                    : () -> dialect.writeTimestampMoveByValue(str, step.op(), base, writeDuration);
+        }
+        moved.write();
+    }
+
+    /**
+     * A duration a timestamp is moved by, with its sign in the whole, visited at {@code depth}
+     * (the depth of its parent node, which {@link #visit} counts one more than).
+     */
+    private record DurationStep(String op, CelExpr duration, int depth) {
+    }
+
+    /**
+     * Adds to {@code out} the durations that {@code duration}, at the depth {@code at} of its
+     * parent, moves a timestamp by with {@code op}: a sum or difference of two durations gives
+     * those of each operand in turn, the right operand of a difference with the other sign;
+     * anything else is one step. Each sum entered counts one level toward the depth limit and runs
+     * the checks of {@link #visit} ({@link #checkLimits}), as visiting it would.
+     */
+    private void durationSteps(CelExpr duration, String op, int at, List<DurationStep> out)
+            throws ConversionException {
+        if (!isDurationSum(duration)) {
+            out.add(new DurationStep(op, duration, at));
+            return;
+        }
+        int saved = depth;
+        depth = at + 1;
+        try {
+            checkLimits();
+        } finally {
+            depth = saved;
+        }
+        CelCall call = duration.call();
+        durationSteps(call.args().get(0), op, at + 1, out);
+        String rhsOp = SUBTRACT.equals(call.function()) ? ("+".equals(op) ? "-" : "+") : op;
+        durationSteps(call.args().get(1), rhsOp, at + 1, out);
+    }
+
+    /** Whether {@code expr} is {@code d1 + d2} or {@code d1 - d2} of two durations. */
+    private boolean isDurationSum(CelExpr expr) {
+        if (expr.getKind() != Kind.CALL || expr.call().args().size() != 2) {
+            return false;
+        }
+        String fun = expr.call().function();
+        return (ADD.equals(fun) || SUBTRACT.equals(fun))
+                && isDurationType(getType(expr.call().args().get(0)))
+                && isDurationType(getType(expr.call().args().get(1)));
+    }
+
+    /** Whether {@code expr} is {@code duration(s)} of a string literal. */
+    private boolean isDurationLiteral(CelExpr expr) {
+        return expr.getKind() == Kind.CALL && "duration".equals(expr.call().function())
+                && expr.call().target().isEmpty() && expr.call().args().size() == 1
+                && isStringLiteral(expr.call().args().get(0));
     }
 
     /**
@@ -3439,7 +3520,7 @@ class Converter {
             while (true) {
                 CelExpr next = timestampMoveBase(ts);
                 if (next != null) {
-                    moves.add(0, timestampMove(ts, next));
+                    moves.addAll(0, timestampMoves(ts, next));
                 } else {
                     next = identityTimestampCastArg(ts);
                     if (next == null) {
@@ -3481,23 +3562,52 @@ class Converter {
     }
 
     /**
-     * The move of {@code expr}, the timestamp {@code base} plus or minus a duration
-     * ({@link #timestampMoveBase}). The duration is a child of {@code expr}, and is visited at the
-     * depth of {@code expr}, whatever depth the normalization has reached when it is written.
+     * The moves of {@code expr}, the timestamp {@code base} plus or minus a duration
+     * ({@link #timestampMoveBase}): one, or one for each duration of a sum or difference of
+     * durations, in turn ({@link #durationSteps}). The duration is a child of {@code expr}, and is
+     * visited at the depth of {@code expr} (a duration of a sum, at the depth of its sum),
+     * whatever depth the normalization has reached when it is written. An operator expression,
+     * such as a conditional, is in parentheses: SQLite's {@code julianday(x, (CASE ... END))}.
      */
-    private Dialect.TimestampMove timestampMove(CelExpr expr, CelExpr base) {
+    private List<Dialect.TimestampMove> timestampMoves(CelExpr expr, CelExpr base) throws ConversionException {
         CelExpr lhs = expr.call().args().get(0);
         CelExpr duration = lhs == base ? expr.call().args().get(1) : lhs;
-        int at = depth;
-        return new Dialect.TimestampMove(ADD.equals(expr.call().function()) ? "+" : "-", () -> {
+        String op = ADD.equals(expr.call().function()) ? "+" : "-";
+        if (SqlTypes.isInterval(getType(duration))) {
+            return List.of(new Dialect.TimestampMove(op, writeAtDepth(duration, depth), true));
+        }
+        List<DurationStep> steps = new ArrayList<>();
+        durationSteps(duration, op, depth, steps);
+        List<Dialect.TimestampMove> moves = new ArrayList<>();
+        for (DurationStep step : steps) {
+            moves.add(new Dialect.TimestampMove(step.op(), writeAtDepth(step.duration(), step.depth()), false));
+        }
+        return moves;
+    }
+
+    /**
+     * A writer of {@code expr} visited at the depth {@code at} of its parent, in parentheses if it
+     * is an operator expression.
+     */
+    private SqlWriter writeAtDepth(CelExpr expr, int at) {
+        return () -> {
             int saved = depth;
             depth = at;
+            CelExpr outer = wholeExpr;
             try {
-                visit(duration);
+                if (isComplexOperator(expr)) {
+                    wholeExpr = expr;
+                    str.append('(');
+                    visit(expr);
+                    str.append(')');
+                } else {
+                    visit(expr);
+                }
             } finally {
+                wholeExpr = outer;
                 depth = saved;
             }
-        }, SqlTypes.isInterval(getType(duration)));
+        };
     }
 
     /** The argument {@code ts} of {@code expr}, where it is {@code timestamp(ts)} of a timestamp; null otherwise. */

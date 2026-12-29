@@ -1096,6 +1096,19 @@ public interface Dialect {
     void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException;
 
     /**
+     * Writes a timestamp moved by a duration that is not a literal, such as a conditional of
+     * durations, {@code created_at + (CASE ... END)} (cel2sql-conformance SPEC.md, "Durations");
+     * {@code writeDur} writes it in parentheses if it is an operator expression. The default is
+     * {@link #writeTimestampArithmetic}. BigQuery overrides it with the {@code TIMESTAMP +
+     * INTERVAL} operator, since {@code TIMESTAMP_ADD} takes only {@code INTERVAL n unit}; MySQL's
+     * {@link #writeTimestampArithmetic} refuses anything but an {@code INTERVAL} literal.
+     */
+    default void writeTimestampMoveByValue(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur)
+            throws ConversionException {
+        writeTimestampArithmetic(w, op, writeTS, writeDur);
+    }
+
+    /**
      * Writes a CEL timestamp plus or minus an interval from {@code interval(n, part)}
      * ({@code op} is {@code "+"} or {@code "-"}), which {@code SqlTypes.library()} declares
      * (cel2sql-conformance SPEC.md, "The {@code sql-datetime} environment", "Intervals"). The

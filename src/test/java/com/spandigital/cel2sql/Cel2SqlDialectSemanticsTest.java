@@ -1015,7 +1015,7 @@ class Cel2SqlDialectSemanticsTest {
                 .hasMessage("Unsupported dialect feature");
         }
         assertThat(convert("created_at + (active ? duration(\"1h\") : duration(\"2h\")) < created_at", SQLITE))
-            .isEqualTo("julianday(created_at, CASE active WHEN TRUE THEN '+1 hours' WHEN FALSE THEN '+2 hours' END)"
+            .isEqualTo("julianday(created_at, (CASE active WHEN TRUE THEN '+1 hours' WHEN FALSE THEN '+2 hours' END))"
                 + " < julianday(created_at)");
         assertThat(convert("created_at - duration(\"-90m\") < created_at", SQLITE))
             .isEqualTo("julianday(created_at, '+90 minutes') < julianday(created_at)");
@@ -1137,27 +1137,40 @@ class Cel2SqlDialectSemanticsTest {
     }
 
     /**
-     * A timestamp moved by a compound duration keeps its grouping, as for an interval, where a
-     * duration is an interval value; on MySQL, SQLite and OpenSearch, where it is not, a duration
-     * plus or minus a duration is refused.
+     * A timestamp moved by a sum or difference of durations is moved by each in turn, with the
+     * sign each has in the whole (suite SPEC.md, "Durations"), on every dialect: the moves follow
+     * each other, or nest where the dialect writes a function. A difference of timestamps keeps
+     * its grouping.
      */
     @Test
-    void compoundDurationShiftKeepsItsGrouping() throws Exception {
+    void compoundDurationShiftMovesByEachDuration() throws Exception {
         String cel = "created_at - (duration(\"10s\") + duration(\"1s\")) < created_at";
-        assertThat(convertReview(cel, PG)).isEqualTo("created_at - (INTERVAL '10 SECOND' + INTERVAL '1 SECOND') < created_at");
-        assertThat(convertReview(cel, DUCKDB)).isEqualTo("created_at - (INTERVAL 10 SECOND + INTERVAL 1 SECOND) < created_at");
-        assertThat(convertReview(cel, SPARK)).isEqualTo("created_at - (INTERVAL 10 SECOND + INTERVAL 1 SECOND) < created_at");
+        assertThat(convertReview(cel, PG)).isEqualTo("created_at - INTERVAL '10 SECOND' - INTERVAL '1 SECOND' < created_at");
+        assertThat(convertReview(cel, DUCKDB)).isEqualTo("created_at - INTERVAL 10 SECOND - INTERVAL 1 SECOND < created_at");
+        assertThat(convertReview(cel, SPARK)).isEqualTo("created_at - INTERVAL 10 SECOND - INTERVAL 1 SECOND < created_at");
+        assertThat(convertReview(cel, MYSQL)).isEqualTo("created_at - INTERVAL 10 SECOND - INTERVAL 1 SECOND < created_at");
+        assertThat(convertReview(cel, SQLITE))
+            .isEqualTo("julianday(created_at, '-10 seconds', '-1 seconds') < julianday(created_at)");
+        assertThat(convertReview(cel, new OpenSearchDialect()))
+            .isEqualTo("DATE_SUB(DATE_SUB(created_at, INTERVAL 10 SECOND), INTERVAL 1 SECOND) < created_at");
+        String difference = "created_at - (duration(\"10s\") - (duration(\"1s\") + duration(\"2s\"))) < created_at";
+        assertThat(convertReview(difference, PG))
+            .isEqualTo("created_at - INTERVAL '10 SECOND' + INTERVAL '1 SECOND' + INTERVAL '2 SECOND' < created_at");
+        assertThat(convertReview(difference, BQ)).isEqualTo("TIMESTAMP_ADD(TIMESTAMP_ADD(TIMESTAMP_SUB(created_at, "
+            + "INTERVAL 10 SECOND), INTERVAL 1 SECOND), INTERVAL 2 SECOND) < created_at");
+        assertThat(convertReview("(created_at - (duration(\"10s\") + duration(\"1s\"))).getHours() == 1", SQLITE))
+            .isEqualTo("CAST(strftime('%H', strftime('%Y-%m-%d %H:%M:%f', strftime('%Y-%m-%d %H:%M:%f', created_at, "
+                + "'-10 seconds'), '-1 seconds')) AS INTEGER) = 1");
         assertThat(convertReview("created_at - (updated_at - (created_at + interval(1, HOUR))) < created_at", PG))
             .isEqualTo("created_at - (updated_at - (created_at + INTERVAL '1 HOUR')) < created_at");
         assertThat(convertReview("created_at + duration(\"1h\") + duration(\"1s\") < created_at", PG))
             .isEqualTo("created_at + INTERVAL '1 HOUR' + INTERVAL '1 SECOND' < created_at");
+        // A sum of durations that is not a move is still a duration outside timestamp arithmetic.
         for (Dialect d : List.of(MYSQL, SQLITE, new OpenSearchDialect())) {
-            for (String c : List.of(cel, "created_at + (duration(\"10s\") - duration(\"1s\")) < created_at",
-                    "(created_at - (duration(\"10s\") + duration(\"1s\"))).getHours() == 1")) {
-                assertThatThrownBy(() -> convertReview(c, d)).as("%s on %s", c, d.name())
-                    .isInstanceOf(ConversionException.class)
-                    .hasMessage("Unsupported dialect feature");
-            }
+            assertThatThrownBy(() -> convertReview("duration(\"10s\") + duration(\"1s\") > duration(\"1s\")", d))
+                .as(d.name().toString())
+                .isInstanceOf(ConversionException.class)
+                .hasMessage("Unsupported dialect feature");
         }
     }
 
@@ -1173,7 +1186,7 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convertReview("(updated_at - created_at) + created_at < created_at", DUCKDB))
             .isEqualTo("created_at + (updated_at - created_at) < created_at");
         assertThat(convertReview("(duration(\"1s\") + duration(\"2s\")) + created_at < created_at", PG))
-            .isEqualTo("created_at + (INTERVAL '1 SECOND' + INTERVAL '2 SECOND') < created_at");
+            .isEqualTo("created_at + INTERVAL '1 SECOND' + INTERVAL '2 SECOND' < created_at");
         assertThat(convertReview("duration(\"1h\") + created_at < created_at", PG))
             .isEqualTo("created_at + INTERVAL '1 HOUR' < created_at");
         assertThat(convertReview("duration(\"1h\") + (created_at + duration(\"1s\")) < created_at", PG))

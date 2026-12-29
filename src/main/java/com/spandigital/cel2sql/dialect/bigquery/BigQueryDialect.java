@@ -352,6 +352,19 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /**
+     * {@code ts + d}, the {@code TIMESTAMP + INTERVAL} operator, for a duration that is not a
+     * literal, such as a conditional: {@code TIMESTAMP_ADD} takes only {@code INTERVAL n unit}
+     * with {@code n} an {@code INT64} (cel2sql-conformance SPEC.md, "Durations").
+     */
+    @Override
+    public void writeTimestampMoveByValue(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur)
+            throws ConversionException {
+        writeTS.write();
+        w.append(' ').append(op).append(' ');
+        writeDur.write();
+    }
+
     @Override
     public void writeTimestampArithmetic(StringBuilder w, String op, SqlWriter writeTS, SqlWriter writeDur) throws ConversionException {
         if ("+".equals(op)) {
