@@ -283,12 +283,6 @@ class Converter {
     // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
     // which an exists() over a list held in a field has no value (SPEC.md, "Conditionals").
     private int valueDepth;
-    /**
-     * True while the NULL test of a concatenation that holds a membership test away from the top
-     * is built: there every list column is tested, on BigQuery too, as the suite's
-     * {@code arrays/concatenation_nested_conditional_membership_negated} pins.
-     */
-    private boolean testsEveryListColumn;
     /** The length of the bound values, as text, that {@link #checkOutputLength} counts. */
     private long boundLength;
 
@@ -2793,15 +2787,9 @@ class Converter {
         // the concatenation's NULL test, as a list column is.
         if (!top && dialect.concatenationMembershipNeedsGuard() && collection.getKind() == Kind.CALL
                 && ADD.equals(collection.call().function()) && isListType(collectionType)) {
-            // nullTest decides which operands have a test when it is called, so the flag is
-            // needed only around the call.
-            testsEveryListColumn = true;
-            SqlWriter test;
-            try {
-                test = nullTest(collection);
-            } finally {
-                testsEveryListColumn = false;
-            }
+            // A native list column has no test where the dialect stores no NULL list (BigQuery):
+            // there only the conditions are tested.
+            SqlWriter test = nullTest(collection);
             if (test != null) {
                 str.append("CASE WHEN ");
                 test.write();
@@ -5558,7 +5546,7 @@ class Converter {
         // l + [] is l: its empty literal operands are left out before it is classified.
         CelExpr list = withoutEmptyListOperands(written);
         return isJSONKeyList(list) || isRepeatedJSONField(list) || isJSONListVariable(list)
-                || (isNativeListColumn(list) && (dialect.listColumnsCanBeNull() || testsEveryListColumn));
+                || (isNativeListColumn(list) && dialect.listColumnsCanBeNull());
     }
 
     /**
