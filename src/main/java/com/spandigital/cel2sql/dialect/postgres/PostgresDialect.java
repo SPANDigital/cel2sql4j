@@ -171,6 +171,20 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append(", ").append(dimension).append("), 0)");
     }
 
+    /**
+     * {@code COALESCE(ARRAY_LENGTH(x, 1), CARDINALITY(x))}: the first dimension, where
+     * {@code CARDINALITY} counts every scalar of a multidimensional array; 0 for an empty
+     * array, whose {@code ARRAY_LENGTH} is NULL; NULL for a NULL array.
+     */
+    @Override
+    public void writeNestedListLength(StringBuilder w, SqlWriter writeList) throws ConversionException {
+        w.append("COALESCE(ARRAY_LENGTH(");
+        writeList.write();
+        w.append(", 1), CARDINALITY(");
+        writeList.write();
+        w.append("))");
+    }
+
     /** {@code CARDINALITY(x)}: 0 for an empty array, where {@code ARRAY_LENGTH(x, 1)} is NULL; no {@code COALESCE}. */
     @Override
     public void writeSplitLength(StringBuilder w, SqlWriter writeSplit) throws ConversionException {

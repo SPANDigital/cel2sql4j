@@ -184,6 +184,12 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /** False: SQLite's {@code MOD()} is a {@code REAL}, {@code MOD(7, 4)} being 3.0. */
+    @Override
+    public boolean moduloIsInteger() {
+        return false;
+    }
+
     /** True: SQLite compares two timestamps by their {@code julianday()}. */
     @Override
     public boolean comparesTimestampsByValue() {

@@ -272,6 +272,13 @@ class Converter {
      * {@link #visit} as {@link #jsonIntCast} is.
      */
     private boolean intDivisionOperand;
+    /**
+     * True while an operand of integer {@code /} is written: where the dialect's {@code MOD()}
+     * is not an integer ({@link Dialect#moduloIsInteger}, SQLite), a {@code %} in the arithmetic
+     * that forms it is cast to the integer type ({@link #isCastModulo}). Cleared by
+     * {@link #visit} as {@link #jsonIntCast} is.
+     */
+    private boolean quotientOperand;
     // How many of the expressions being written, where the dialect writes exists() as a field
     // predicate (OpenSearch), have their value taken rather than run as a query: a conditional,
     // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
@@ -449,12 +456,17 @@ class Converter {
         depth++;
         boolean cast = jsonIntCast;
         boolean division = intDivisionOperand;
+        boolean quotient = quotientOperand;
         boolean castAccessor = isCastAccessor(expr);
-        if (!(expr.getKind() == Kind.CALL && ARITHMETIC_OPERATORS.contains(expr.call().function()))) {
-            // A JSON int or an accessor is cast in the arithmetic that forms the operand or
-            // argument, not in a function, comprehension or condition below it (jsonIntCast).
+        boolean castModulo = isCastModulo(expr);
+        if (!(expr.getKind() == Kind.CALL && (ARITHMETIC_OPERATORS.contains(expr.call().function())
+                || CONDITIONAL.equals(expr.call().function())))) {
+            // A JSON int, an accessor or a modulo is cast in the arithmetic that forms the
+            // operand or argument, the branches of a conditional included, not in a function,
+            // comprehension or condition below it (jsonIntCast).
             jsonIntCast = false;
             intDivisionOperand = false;
+            quotientOperand = false;
         }
         try {
             checkLimits();
@@ -462,7 +474,7 @@ class Converter {
                 writeTimestampComparisonOperand(expr);
                 return;
             }
-            if (castAccessor) {
+            if (castAccessor || castModulo) {
                 str.append("CAST(");
                 visitKind(expr);
                 str.append(" AS ");
@@ -474,6 +486,7 @@ class Converter {
         } finally {
             jsonIntCast = cast;
             intDivisionOperand = division;
+            quotientOperand = quotient;
             depth--;
         }
     }
@@ -1052,8 +1065,10 @@ class Converter {
         String op = modulo ? dialect.moduloOperator() : dialect.intDivisionOperator();
         boolean outer = jsonIntCast;
         boolean outerDivision = intDivisionOperand;
+        boolean outerQuotient = quotientOperand;
         jsonIntCast = true;
         intDivisionOperand = true;
+        quotientOperand = !modulo;
         try {
             SqlWriter writeDivisor = divisor != null
                     ? (op != null ? () -> visitNumericOperand(expr, rhs, lhs, true)
@@ -1075,7 +1090,18 @@ class Converter {
         } finally {
             jsonIntCast = outer;
             intDivisionOperand = outerDivision;
+            quotientOperand = outerQuotient;
         }
+    }
+
+    /**
+     * Whether {@code expr} is a {@code %} in the arithmetic of an operand of integer {@code /}
+     * ({@link #quotientOperand}) on a dialect whose {@code MOD()} is not an integer
+     * ({@link Dialect#moduloIsInteger}): it is cast to the integer type, one term.
+     */
+    private boolean isCastModulo(CelExpr expr) {
+        return quotientOperand && !dialect.moduloIsInteger() && expr.getKind() == Kind.CALL
+                && MODULO.equals(expr.call().function());
     }
 
     /** {@code "uint"} for an expression whose CEL type is {@code uint}, {@code "int"} otherwise. */
@@ -1489,9 +1515,28 @@ class Converter {
     private boolean hasNoFailureTest(CelExpr e) {
         return switch (e.getKind()) {
             case CONSTANT, IDENT -> true;
-            case SELECT -> !e.select().testOnly() && !shouldUseJSONPath(e) && isFieldOfRowVariable(e);
+            case SELECT -> !e.select().testOnly() && !shouldUseJSONPath(e)
+                    && (isFieldOfRowVariable(e) || isFieldOfRowElement(e));
             default -> false;
         };
+    }
+
+    /**
+     * Whether the select chain {@code expr} is a field of a native row-typed lambda element: every
+     * operand down to the root is of a struct type, and the root is a lambda variable
+     * ({@link #isLambdaVariable}), not an element of JSON objects. Its NULL is CEL's {@code null}.
+     */
+    private boolean isFieldOfRowElement(CelExpr expr) {
+        CelExpr cur = expr;
+        while (cur.getKind() == Kind.SELECT) {
+            CelExpr operand = cur.select().operand();
+            CelType operandType = getType(operand);
+            if (operandType == null || operandType.kind() != CelKind.STRUCT) {
+                return false;
+            }
+            cur = operand;
+        }
+        return isLambdaVariable(cur);
     }
 
     /**
@@ -1744,13 +1789,43 @@ class Converter {
         // List concatenation
         if (isListType(lhsType) && isListType(rhsType)) {
             dialect.writeListConcat(str,
-                    () -> visitMaybeNested(expr, lhs),
-                    () -> visitMaybeNested(expr, rhs));
+                    () -> visitListConcatOperand(expr, lhs),
+                    () -> visitListConcatOperand(expr, rhs));
             return;
         }
 
         // Regular arithmetic addition
         visitCallBinary(expr);
+    }
+
+    /**
+     * Writes an operand of list concatenation. Where an empty {@code map()} or {@code filter()}
+     * result is NULL ({@link Dialect#emptyListAggregateIsNull}, MySQL's {@code JSON_ARRAYAGG}),
+     * such an operand is {@code COALESCE(<result>, JSON_ARRAY())}, so that the concatenation has
+     * the other list's elements, guarded by its source list where that may be NULL
+     * ({@link #isNullableSizeSource}), so that a NULL list stays NULL as CEL fails.
+     */
+    private void visitListConcatOperand(CelExpr concat, CelExpr operand) throws ConversionException {
+        if (!dialect.emptyListAggregateIsNull() || operand.getKind() != Kind.COMPREHENSION) {
+            visitMaybeNested(concat, operand);
+            return;
+        }
+        CelExpr source = comprehensionSourceList(operand);
+        boolean guard = source != null && isNullableSizeSource(source);
+        if (guard) {
+            str.append("CASE WHEN ");
+            writeNullableListGuard(source);
+            str.append(" THEN ");
+        }
+        str.append("COALESCE(");
+        visit(operand);
+        str.append(", ");
+        dialect.writeArrayLiteralOpen(str);
+        dialect.writeArrayLiteralClose(str);
+        str.append(')');
+        if (guard) {
+            str.append(" END");
+        }
     }
 
     /**
@@ -1833,6 +1908,11 @@ class Converter {
      * SPEC.md, "Conditionals").
      */
     private void visitConditionalBranch(CelExpr branch, CelExpr other) throws ConversionException {
+        if (jsonIntCast && isJSONInt(branch)) {
+            // A branch in integer division or timestamp(): the dialect's integer type.
+            dialect.writeJSONInt(str, () -> visit(branch), integerTypeName(branch));
+            return;
+        }
         if (isIntLiteral(branch) && !isIntLiteral(other)) {
             dialect.writeConditionalIntLiteral(str, () -> visit(branch));
             return;
@@ -2744,8 +2824,13 @@ class Converter {
         }
         if (isListType(targetType) && target.getKind() == Kind.CALL && ADD.equals(target.call().function())) {
             // The length of a concatenation, NULL where a list is: no COALESCE, which made two
-            // NULL lists 0 (SPEC.md, "NULL list columns").
-            dialect.writeListColumnLength(str, () -> visit(target));
+            // NULL lists 0 (SPEC.md, "NULL list columns"). A list of lists counts its elements,
+            // not every scalar (PostgreSQL's CARDINALITY).
+            if (targetType instanceof ListType listType && isListType(listType.elemType())) {
+                dialect.writeNestedListLength(str, () -> visit(target));
+            } else {
+                dialect.writeListColumnLength(str, () -> visit(target));
+            }
             return;
         }
         if (isListType(targetType)) {
