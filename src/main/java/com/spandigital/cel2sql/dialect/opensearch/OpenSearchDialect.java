@@ -939,4 +939,17 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
     }
+
+    /** OpenSearch has no list index. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        throw unsupported("list index");
+    }
+
+    /** Refused: the SQL plugin cannot resolve an {@code unsigned_long} field. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        throw unsupported("JSON uint");
+    }
 }

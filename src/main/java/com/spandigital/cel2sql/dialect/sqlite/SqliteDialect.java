@@ -184,10 +184,14 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         }
     }
 
-    /** False: SQLite's {@code MOD()} is a {@code REAL}, {@code MOD(7, 4)} being 3.0. */
+    /**
+     * {@code %}: SQLite's {@code MOD()} is a {@code REAL}, which reads its operands as doubles,
+     * so {@code MOD(9007199254741025, 4)} is 0.0; {@code %} takes two {@code INTEGER}s and has the
+     * sign of the dividend (cel2sql-conformance SPEC.md, "Integer division").
+     */
     @Override
-    public boolean moduloIsInteger() {
-        return false;
+    public String moduloOperator() {
+        return "%";
     }
 
     /** True: SQLite compares two timestamps by their {@code julianday()}. */
@@ -834,5 +838,25 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                     function + "() with a time zone is not supported in SQLite");
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
+    }
+
+    /** {@code json_extract(doc, '$.labels[0]')}: one path, the index in it. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        w.append("json_extract(");
+        writeBase.write();
+        w.append(", '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]')");
+    }
+
+    /** Refused: {@code json_extract} gives a {@code REAL} for an integer above 2^63 - 1. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "a JSON uint is not supported by SQLite, whose json_extract gives a REAL above 2^63 - 1");
     }
 }

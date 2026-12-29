@@ -38,6 +38,10 @@ class Cel2SqlOperatorTest {
         );
     }
 
+    private static Stream<Arguments> allDialectsBut(String except, String name, String celExpr, String sql) {
+        return allDialects(name, celExpr, sql).filter(a -> !except.equals(a.get()[2]));
+    }
+
     static Stream<Arguments> operatorTests() {
         return Stream.of(
             allDialects("parenthesized_and_inside_or",
@@ -70,9 +74,14 @@ class Cel2SqlOperatorTest {
             // % is MOD(x, y) on every dialect but OpenSearch (BigQuery has no % operator). The
             // operands are arguments, without parentheses of their own; the call keeps the
             // parentheses it would have beside %: redundant, but valid.
-            allDialects("modulo", "5 % 3 == 2", "MOD(5, 3) = 2"),
-            allDialects("modulo_nested", "(age + 1) % 3 == 2 * (age % 2)",
-                "MOD(age + 1, 3) = 2 * (MOD(age, 2))")
+            allDialectsBut("SQLite", "modulo", "5 % 3 == 2", "MOD(5, 3) = 2"),
+            allDialectsBut("SQLite", "modulo_nested", "(age + 1) % 3 == 2 * (age % 2)",
+                "MOD(age + 1, 3) = 2 * (MOD(age, 2))"),
+            // SQLite's MOD() is a REAL, wrong above 2^53: % is its operator, which takes two
+            // INTEGERs, operands parenthesized as for / (suite SPEC.md, "Integer division").
+            Stream.of(Arguments.of("modulo", "5 % 3 == 2", "SQLite", SQLITE, "5 % 3 = 2"),
+                Arguments.of("modulo_nested", "(age + 1) % 3 == 2 * (age % 2)", "SQLite", SQLITE,
+                    "(age + 1) % 3 = 2 * (age % 2)"))
         ).flatMap(s -> s);
     }
 

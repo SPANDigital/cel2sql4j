@@ -202,18 +202,26 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /**
+     * {@code get(L, i)}, from Spark 3.4: it counts from 0 and is NULL past the end with and
+     * without ANSI mode, where {@code L[i]} fails the whole query under ANSI mode
+     * (cel2sql-conformance SPEC.md, "Computed list indexes").
+     */
     @Override
     public void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException {
+        w.append("get(");
         writeArray.write();
-        w.append('[');
+        w.append(", ");
         writeIndex.write();
-        w.append(']');
+        w.append(')');
     }
 
+    /** {@code get(L, i)}, as {@link #writeListIndex}. */
     @Override
     public void writeListIndexConst(StringBuilder w, SqlWriter writeArray, long index) throws ConversionException {
+        w.append("get(");
         writeArray.write();
-        w.append('[').append(index).append(']');
+        w.append(", ").append(index).append(')');
     }
 
     @Override
@@ -398,8 +406,21 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         return false;
     }
 
+    /**
+     * Spark has no {@code AT TIME ZONE}: an accessor with a zone reads
+     * {@code from_utc_timestamp(x, tz)}, the wall-clock time in the zone, which needs a session
+     * in UTC (cel2sql-conformance SPEC.md, "Timestamp accessors").
+     */
     @Override
-    public void writeExtract(StringBuilder w, String part, SqlWriter writeExpr, SqlWriter writeTZ) throws ConversionException {
+    public void writeExtract(StringBuilder w, String part, SqlWriter writeTS, SqlWriter writeZone) throws ConversionException {
+        SqlWriter writeExpr = writeZone == null ? writeTS : () -> {
+            w.append("from_utc_timestamp(");
+            writeTS.write();
+            w.append(", ");
+            writeZone.write();
+            w.append(')');
+        };
+        SqlWriter writeTZ = null;
         // Spark dayofweek() returns 1=Sunday..7=Saturday; CEL convention is 0=Sunday..6=Saturday.
         boolean isDOW = "DOW".equals(part);
         if (isDOW) {
@@ -660,5 +681,66 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             case "timestamp" -> SqlEmitters.writeCall(w, "to_utc_timestamp", args);
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
+    }
+
+    /**
+     * {@code unix_micros(timestamp_micros(0) + d) div n}, {@code n} the microseconds in the unit:
+     * Spark has no length of a day-time interval, and the epoch moved by {@code d} gives it in any
+     * session time zone (cel2sql-conformance SPEC.md, "Duration accessors").
+     */
+    @Override
+    public void writeDurationTotal(StringBuilder w, String part, SqlWriter writeDuration, boolean compound)
+            throws ConversionException {
+        w.append("unix_micros(timestamp_micros(0) + ");
+        if (compound) {
+            w.append('(');
+        }
+        writeDuration.write();
+        if (compound) {
+            w.append(')');
+        }
+        w.append(") div ").append(Dialect.durationPartMicros(part));
+    }
+
+    /** True: {@code ... div n}. */
+    @Override
+    public boolean isCompoundDurationTotal() {
+        return true;
+    }
+
+    /** {@code get_json_object(doc, '$.labels[0]')}: one path, the index in it. */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        w.append("get_json_object(");
+        writeBase.write();
+        w.append(", '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append('[').append(index).append("]')");
+    }
+
+    /** {@code CAST(get_json_object(x, '$.k') AS DECIMAL(20, 0))}, exact for every uint. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS DECIMAL(20, 0))");
+    }
+
+    /**
+     * False: {@code div} of a {@code DECIMAL} is a {@code BIGINT}, which wraps around above
+     * 2^63 - 1 ({@code div 1} of 2^64 - 1 is -1), with and without ANSI mode.
+     */
+    @Override
+    public boolean supportsJSONUintDivision() {
+        return false;
+    }
+
+    /** False: {@code array_contains} of a NULL list is NULL. */
+    @Override
+    public boolean jsonColumnMembershipNeedsGuard() {
+        return false;
     }
 }

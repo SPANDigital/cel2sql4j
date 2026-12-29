@@ -258,6 +258,12 @@ class Converter {
     // timestamps by value (Dialect.comparesTimestampsByValue); visit writes such an operand
     // through Dialect.writeTimestampComparisonOperand.
     private final Set<Long> timestampComparisonOperands = new java.util.HashSet<>();
+    // The ids of the list concatenations that are operands of a concatenation guarded by its NULL
+    // test (Dialect.concatenationTakesNullAsEmpty), which tests their operands already.
+    private final Set<Long> guardedConcatOperands = new java.util.HashSet<>();
+    // How many Spark failure tests F(e) have been written (elementFailureTest), so that a filter()
+    // can tell whether its predicate has one.
+    private int failureTestsWritten;
     /**
      * True while an operand of integer {@code /} or {@code %}, or the argument of
      * {@code timestamp()} of an int, is written: a JSON int in the arithmetic that forms it is
@@ -272,13 +278,6 @@ class Converter {
      * {@link #visit} as {@link #jsonIntCast} is.
      */
     private boolean intDivisionOperand;
-    /**
-     * True while an operand of integer {@code /} is written: where the dialect's {@code MOD()}
-     * is not an integer ({@link Dialect#moduloIsInteger}, SQLite), a {@code %} in the arithmetic
-     * that forms it is cast to the integer type ({@link #isCastModulo}). Cleared by
-     * {@link #visit} as {@link #jsonIntCast} is.
-     */
-    private boolean quotientOperand;
     // How many of the expressions being written, where the dialect writes exists() as a field
     // predicate (OpenSearch), have their value taken rather than run as a query: a conditional,
     // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
@@ -456,25 +455,27 @@ class Converter {
         depth++;
         boolean cast = jsonIntCast;
         boolean division = intDivisionOperand;
-        boolean quotient = quotientOperand;
         boolean castAccessor = isCastAccessor(expr);
-        boolean castModulo = isCastModulo(expr);
         if (!(expr.getKind() == Kind.CALL && (ARITHMETIC_OPERATORS.contains(expr.call().function())
                 || CONDITIONAL.equals(expr.call().function())))) {
-            // A JSON int, an accessor or a modulo is cast in the arithmetic that forms the
+            // A JSON int or an accessor is cast in the arithmetic that forms the
             // operand or argument, the branches of a conditional included, not in a function,
             // comprehension or condition below it (jsonIntCast).
             jsonIntCast = false;
             intDivisionOperand = false;
-            quotientOperand = false;
         }
         try {
             checkLimits();
+            if (!dialect.supportsListsOfLists() && getType(expr) instanceof ListType listType
+                    && isListType(listType.elemType())) {
+                // BigQuery has no array of arrays (SPEC.md, "Lists of lists").
+                throw unsupportedFeature("a list of lists is not supported by the " + dialect.name() + " dialect");
+            }
             if (timestampComparisonOperands.contains(expr.id())) {
                 writeTimestampComparisonOperand(expr);
                 return;
             }
-            if (castAccessor || castModulo) {
+            if (castAccessor) {
                 str.append("CAST(");
                 visitKind(expr);
                 str.append(" AS ");
@@ -486,7 +487,6 @@ class Converter {
         } finally {
             jsonIntCast = cast;
             intDivisionOperand = division;
-            quotientOperand = quotient;
             depth--;
         }
     }
@@ -695,9 +695,10 @@ class Converter {
             case UINT64_VALUE -> {
                 long val = c.uint64Value().longValue();
                 if (parameterize) {
-                    writeParam(val);
+                    // A uint above the largest long is bound as a BigInteger, not wrapped around.
+                    writeParam(val >= 0 ? (Object) val : new java.math.BigInteger(Long.toUnsignedString(val)));
                 } else {
-                    str.append(val);
+                    dialect.writeUintLiteral(str, Long.toUnsignedString(val));
                 }
             }
             case DOUBLE_VALUE -> {
@@ -1062,13 +1063,17 @@ class Converter {
             throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
                     "division by zero: the divisor of " + (modulo ? "%" : "/") + " is the literal 0");
         }
-        String op = modulo ? dialect.moduloOperator() : dialect.intDivisionOperator();
+        boolean uint = isJSONUint(lhs) || isJSONUint(rhs);
+        if (uint && !modulo && !dialect.supportsJSONUintDivision()) {
+            throw unsupportedFeature("the division of a JSON uint is not supported by the "
+                    + dialect.name() + " dialect, whose integer quotient of an exact type wraps around");
+        }
+        String op = modulo ? dialect.moduloOperator()
+                : uint ? dialect.jsonUintDivisionOperator() : dialect.intDivisionOperator();
         boolean outer = jsonIntCast;
         boolean outerDivision = intDivisionOperand;
-        boolean outerQuotient = quotientOperand;
         jsonIntCast = true;
         intDivisionOperand = true;
-        quotientOperand = !modulo;
         try {
             SqlWriter writeDivisor = divisor != null
                     ? (op != null ? () -> visitNumericOperand(expr, rhs, lhs, true)
@@ -1090,18 +1095,7 @@ class Converter {
         } finally {
             jsonIntCast = outer;
             intDivisionOperand = outerDivision;
-            quotientOperand = outerQuotient;
         }
-    }
-
-    /**
-     * Whether {@code expr} is a {@code %} in the arithmetic of an operand of integer {@code /}
-     * ({@link #quotientOperand}) on a dialect whose {@code MOD()} is not an integer
-     * ({@link Dialect#moduloIsInteger}): it is cast to the integer type, one term.
-     */
-    private boolean isCastModulo(CelExpr expr) {
-        return quotientOperand && !dialect.moduloIsInteger() && expr.getKind() == Kind.CALL
-                && MODULO.equals(expr.call().function());
     }
 
     /** {@code "uint"} for an expression whose CEL type is {@code uint}, {@code "int"} otherwise. */
@@ -1126,10 +1120,10 @@ class Converter {
      * parentheses of its own, a JSON value converted as in arithmetic.
      */
     private void writeDivisionArgument(CelExpr operand, CelExpr other) throws ConversionException {
-        if (jsonIntCast && isJSONInt(operand)) {
+        if ((jsonIntCast && isJSONInt(operand)) || isJSONUint(operand)) {
             valueDepth++;
             try {
-                dialect.writeJSONInt(str, () -> visit(operand), integerTypeName(operand));
+                writeJSONIntValue(operand, () -> visit(operand));
             } finally {
                 valueDepth--;
             }
@@ -1163,6 +1157,29 @@ class Converter {
             case UINT64_VALUE -> sign * e.constant().uint64Value().longValue();
             default -> null;
         };
+    }
+
+    /**
+     * Whether {@code expr} is a JSON value whose CEL type is {@code uint}, a value of a
+     * {@code map<string, uint>} variable ({@link #isJSONInt}): it may exceed the largest signed
+     * 64-bit integer, and is cast to an exact type wherever it is ({@link Dialect#writeJSONUint};
+     * cel2sql-conformance SPEC.md, "JSON uints").
+     */
+    private boolean isJSONUint(CelExpr expr) {
+        CelType type = getType(expr);
+        return type != null && type.kind() == CelKind.UINT && isJSONInt(expr);
+    }
+
+    /**
+     * Writes the JSON int {@code operand} where an integer is needed: a uint by
+     * {@link Dialect#writeJSONUint}, an int by {@link Dialect#writeJSONInt}.
+     */
+    private void writeJSONIntValue(CelExpr operand, SqlWriter writeValue) throws ConversionException {
+        if (isJSONUint(operand)) {
+            dialect.writeJSONUint(str, writeValue);
+        } else {
+            dialect.writeJSONInt(str, writeValue, integerTypeName(operand));
+        }
     }
 
     /**
@@ -1247,6 +1264,7 @@ class Converter {
                 // "Comprehensions on Spark").
                 SqlWriter test = elementFailureTest(expr, lhs, rhs);
                 if (test != null) {
+                    failureTestsWritten++;
                     str.append("CASE WHEN ");
                     test.write();
                     str.append(" THEN ");
@@ -1446,7 +1464,10 @@ class Converter {
      * row-typed variable ({@link #hasNoFailureTest}); for a conditional {@code c ? a : b},
      * {@code c IS NOT NULL} where neither branch has a test, otherwise
      * {@code CASE c WHEN TRUE THEN F(a) WHEN FALSE THEN F(b) END} with {@code TRUE} for a branch
-     * that has none; for anything else {@code e IS NOT NULL}. {@code e} is written as an operand of
+     * that has none; for a field of a row that is a lambda element ({@link #isFieldOfRowElement}),
+     * {@code r IS NOT NULL} of the row it is read from, as CEL fails on a field of a null row but a
+     * NULL field of a row that is present is CEL's {@code null}; for anything else
+     * {@code e IS NOT NULL}. {@code e} is written as an operand of
      * {@code comparison} is, its parameters bound again. Each conditional is read once.
      */
     private SqlWriter failureTest(CelExpr comparison, CelExpr e) {
@@ -1500,6 +1521,14 @@ class Converter {
                 }
             };
         }
+        if (e.getKind() == Kind.SELECT && !e.select().testOnly() && !shouldUseJSONPath(e)
+                && isFieldOfRowElement(e)) {
+            CelExpr row = e.select().operand();
+            return () -> {
+                visit(row);
+                str.append(" IS NOT NULL");
+            };
+        }
         return () -> {
             visitComparisonOperand(comparison, e, false);
             str.append(" IS NOT NULL");
@@ -1516,7 +1545,7 @@ class Converter {
         return switch (e.getKind()) {
             case CONSTANT, IDENT -> true;
             case SELECT -> !e.select().testOnly() && !shouldUseJSONPath(e)
-                    && (isFieldOfRowVariable(e) || isFieldOfRowElement(e));
+                    && isFieldOfRowVariable(e);
             default -> false;
         };
     }
@@ -1709,6 +1738,11 @@ class Converter {
 
     private void writeNumericOperand(CelExpr parent, CelExpr operand, CelExpr other, boolean tight)
             throws ConversionException {
+        if (isJSONUint(operand)) {
+            // A JSON uint is cast to an exact type wherever it is, one term (SPEC.md, "JSON uints").
+            dialect.writeJSONUint(str, () -> visitMaybeNested(parent, operand));
+            return;
+        }
         if (jsonIntCast && isJSONInt(operand)) {
             // In integer division or timestamp(): the dialect's integer type, one term
             // (CAST(x->>'k' AS BIGINT) / 2) unless the dialect says otherwise.
@@ -1716,7 +1750,7 @@ class Converter {
             if (parens) {
                 str.append('(');
             }
-            dialect.writeJSONInt(str, () -> visitMaybeNested(parent, operand), integerTypeName(operand));
+            writeJSONIntValue(operand, () -> visitMaybeNested(parent, operand));
             if (parens) {
                 str.append(')');
             }
@@ -1788,9 +1822,7 @@ class Converter {
 
         // List concatenation
         if (isListType(lhsType) && isListType(rhsType)) {
-            dialect.writeListConcat(str,
-                    () -> visitListConcatOperand(expr, lhs),
-                    () -> visitListConcatOperand(expr, rhs));
+            writeListConcat(expr, lhs, rhs);
             return;
         }
 
@@ -1799,33 +1831,242 @@ class Converter {
     }
 
     /**
-     * Writes an operand of list concatenation. Where an empty {@code map()} or {@code filter()}
-     * result is NULL ({@link Dialect#emptyListAggregateIsNull}, MySQL's {@code JSON_ARRAYAGG}),
-     * such an operand is {@code COALESCE(<result>, JSON_ARRAY())}, so that the concatenation has
-     * the other list's elements, guarded by its source list where that may be NULL
-     * ({@link #isNullableSizeSource}), so that a NULL list stays NULL as CEL fails.
+     * Writes the list concatenation {@code lhs + rhs} (SPEC.md, "NULL lists in a concatenation").
+     * An empty literal operand is left out, {@code l + []} being {@code l}. Where
+     * {@link Dialect#concatenationTakesNullAsEmpty} (PostgreSQL, whose {@code ||} takes a NULL
+     * array as an empty one) it is {@code CASE WHEN T(a) AND T(b) THEN a || b END}, {@code T} the
+     * NULL test of {@link #nullTest}, unless neither operand has one or a guarded concatenation
+     * around it tests its operands already ({@link #guardedConcatOperands}).
      */
-    private void visitListConcatOperand(CelExpr concat, CelExpr operand) throws ConversionException {
-        if (!dialect.emptyListAggregateIsNull() || operand.getKind() != Kind.COMPREHENSION) {
-            visitMaybeNested(concat, operand);
+    private void writeListConcat(CelExpr expr, CelExpr lhs, CelExpr rhs) throws ConversionException {
+        if (isEmptyListLiteral(rhs)) {
+            visitMaybeNested(expr, lhs);
             return;
         }
-        CelExpr source = comprehensionSourceList(operand);
-        boolean guard = source != null && isNullableSizeSource(source);
-        if (guard) {
-            str.append("CASE WHEN ");
-            writeNullableListGuard(source);
-            str.append(" THEN ");
+        if (isEmptyListLiteral(lhs)) {
+            visitMaybeNested(expr, rhs);
+            return;
         }
-        str.append("COALESCE(");
-        visit(operand);
-        str.append(", ");
-        dialect.writeArrayLiteralOpen(str);
-        dialect.writeArrayLiteralClose(str);
-        str.append(')');
-        if (guard) {
+        SqlWriter test = dialect.concatenationTakesNullAsEmpty() && !guardedConcatOperands.contains(expr.id())
+                ? nullTest(expr) : null;
+        SqlWriter writeConcat = () -> dialect.writeListConcat(str,
+                () -> visitListConcatOperand(expr, lhs),
+                () -> visitListConcatOperand(expr, rhs));
+        if (test == null) {
+            writeConcat.write();
+            return;
+        }
+        // The operands' own concatenations are covered by this test.
+        for (CelExpr operand : List.of(lhs, rhs)) {
+            if (operand.getKind() == Kind.CALL && ADD.equals(operand.call().function())) {
+                guardedConcatOperands.add(operand.id());
+            }
+        }
+        str.append("CASE WHEN ");
+        test.write();
+        str.append(" THEN ");
+        writeConcat.write();
+        str.append(" END");
+    }
+
+    /**
+     * {@code expr} with every empty literal operand of list concatenation left out, as
+     * {@link #writeListConcat} leaves it out: {@code l + []} is {@code l}, {@code [] + []} is
+     * {@code []}.
+     */
+    private CelExpr withoutEmptyListOperands(CelExpr expr) {
+        CelExpr cur = expr;
+        while (cur.getKind() == Kind.CALL && ADD.equals(cur.call().function()) && isListType(getType(cur))) {
+            if (isEmptyListLiteral(cur.call().args().get(1))) {
+                cur = cur.call().args().get(0);
+            } else if (isEmptyListLiteral(cur.call().args().get(0))) {
+                cur = cur.call().args().get(1);
+            } else {
+                break;
+            }
+        }
+        return cur;
+    }
+
+    /** Whether {@code expr} is the empty list literal {@code []}. */
+    private static boolean isEmptyListLiteral(CelExpr expr) {
+        return expr.getKind() == Kind.LIST && expr.list().elements().isEmpty();
+    }
+
+    /**
+     * Writes an operand of list concatenation. Where {@link Dialect#guardsConcatenationAggregates}
+     * (MySQL, DuckDB), a {@code map()} or {@code filter()} operand, or such a branch of a
+     * conditional operand, is guarded in place, {@code CASE WHEN T(r) THEN <form> END}, {@code r}
+     * its source list, as its subquery over a NULL list gives an empty list; where
+     * {@link Dialect#emptyListAggregateIsNull} (MySQL's {@code JSON_ARRAYAGG}) its form is
+     * {@code COALESCE(<result>, JSON_ARRAY())}, so that an empty result is {@code []}. Where
+     * {@link Dialect#listConcatIsFunction} (MySQL's {@code JSON_MERGE_PRESERVE}) an operand is an
+     * argument, written without parentheses of its own.
+     */
+    private void visitListConcatOperand(CelExpr concat, CelExpr operand) throws ConversionException {
+        if (dialect.guardsConcatenationAggregates() && containsAggregateBranch(operand)) {
+            writeGuardedConcatOperand(operand);
+            return;
+        }
+        if (dialect.listConcatIsFunction()) {
+            visitWhole(operand);
+        } else {
+            visitMaybeNested(concat, operand);
+        }
+    }
+
+    /** Whether {@code operand} is a {@code map()}/{@code filter()}, or a conditional with one as a branch. */
+    private boolean containsAggregateBranch(CelExpr operand) {
+        if (operand.getKind() == Kind.COMPREHENSION) {
+            return true;
+        }
+        return operand.getKind() == Kind.CALL && CONDITIONAL.equals(operand.call().function())
+                && (containsAggregateBranch(operand.call().args().get(1))
+                    || containsAggregateBranch(operand.call().args().get(2)));
+    }
+
+    /**
+     * Writes a concatenation operand that {@link #containsAggregateBranch}: a comprehension guarded
+     * in place (and coalesced), or a conditional, in parentheses unless the concatenation is a
+     * function, whose branches are written so. The conditional counts one level toward the depth
+     * limit, as visiting it would.
+     */
+    private void writeGuardedConcatOperand(CelExpr operand) throws ConversionException {
+        if (operand.getKind() == Kind.COMPREHENSION) {
+            CelExpr source = comprehensionSourceList(operand);
+            SqlWriter test = source == null ? null : nullTest(source);
+            if (test != null) {
+                str.append("CASE WHEN ");
+                test.write();
+                str.append(" THEN ");
+            }
+            if (dialect.emptyListAggregateIsNull()) {
+                str.append("COALESCE(");
+                visit(operand);
+                str.append(", ");
+                dialect.writeArrayLiteralOpen(str);
+                dialect.writeArrayLiteralClose(str);
+                str.append(')');
+            } else {
+                visit(operand);
+            }
+            if (test != null) {
+                str.append(" END");
+            }
+            return;
+        }
+        if (operand.getKind() != Kind.CALL || !CONDITIONAL.equals(operand.call().function())) {
+            visitWhole(operand);
+            return;
+        }
+        CelCall call = operand.call();
+        CelExpr condition = call.args().get(0);
+        boolean parens = !dialect.listConcatIsFunction();
+        depth++;
+        valueDepth++;
+        try {
+            checkLimits();
+            if (parens) {
+                str.append('(');
+            }
+            conditionalConditions.add(condition.id());
+            str.append("CASE ");
+            visitPredicate(condition);
+            str.append(" WHEN TRUE THEN ");
+            writeGuardedConcatOperand(call.args().get(1));
+            str.append(" WHEN FALSE THEN ");
+            writeGuardedConcatOperand(call.args().get(2));
             str.append(" END");
+            if (parens) {
+                str.append(')');
+            }
+        } finally {
+            valueDepth--;
+            depth--;
         }
+    }
+
+    /**
+     * The NULL test {@code T(l)} of the list {@code l}, a condition TRUE where {@code l} is not
+     * NULL in CEL and NULL or FALSE where it is, or null where {@code l} has none (SPEC.md, "NULL
+     * lists in a concatenation"): none for a literal; {@code <l> IS NOT NULL} for a list that may
+     * be NULL as its comprehension reads it ({@link #isNullableSizeSource}: a list column where the
+     * dialect stores NULL lists, a repeated field of a row-typed variable, a list read from a JSON
+     * key, a split); {@code T(r)} for {@code map()} or {@code filter()} of {@code r};
+     * {@code T(a) AND T(b)} for {@code a + b}, leaving out an operand with none; for
+     * {@code c ? a : b}, {@code c IS NOT NULL} when neither branch has a test, otherwise
+     * {@code CASE c WHEN TRUE THEN T(a) WHEN FALSE THEN T(b) END} with {@code TRUE} for a branch
+     * that has none. Each node is read once, so the test is linear in the list's size; a
+     * conditional counts one level toward the depth limit when written.
+     */
+    private SqlWriter nullTest(CelExpr list) {
+        if (list.getKind() == Kind.LIST) {
+            return null;
+        }
+        if (list.getKind() == Kind.COMPREHENSION) {
+            CelExpr source = comprehensionSourceList(list);
+            return source == null ? null : nullTest(source);
+        }
+        if (list.getKind() == Kind.CALL && ADD.equals(list.call().function())
+                && isListType(getType(list))) {
+            SqlWriter a = nullTest(list.call().args().get(0));
+            SqlWriter b = nullTest(list.call().args().get(1));
+            if (a == null || b == null) {
+                return a == null ? b : a;
+            }
+            return () -> {
+                a.write();
+                str.append(" AND ");
+                b.write();
+            };
+        }
+        if (list.getKind() == Kind.CALL && CONDITIONAL.equals(list.call().function())) {
+            CelExpr condition = list.call().args().get(0);
+            SqlWriter a = nullTest(list.call().args().get(1));
+            SqlWriter b = nullTest(list.call().args().get(2));
+            return () -> {
+                depth++;
+                valueDepth++;
+                try {
+                    checkLimits();
+                    conditionalConditions.add(condition.id());
+                    if (a == null && b == null) {
+                        boolean parens = !hasNoFailureTest(condition);
+                        if (parens) {
+                            str.append('(');
+                        }
+                        visitPredicate(condition);
+                        if (parens) {
+                            str.append(')');
+                        }
+                        str.append(" IS NOT NULL");
+                        return;
+                    }
+                    str.append("CASE ");
+                    visitPredicate(condition);
+                    str.append(" WHEN TRUE THEN ");
+                    if (a == null) {
+                        str.append("TRUE");
+                    } else {
+                        a.write();
+                    }
+                    str.append(" WHEN FALSE THEN ");
+                    if (b == null) {
+                        str.append("TRUE");
+                    } else {
+                        b.write();
+                    }
+                    str.append(" END");
+                } finally {
+                    valueDepth--;
+                    depth--;
+                }
+            };
+        }
+        if (isNullableSizeSource(list)) {
+            return () -> writeNullableListGuard(list);
+        }
+        return null;
     }
 
     /**
@@ -1910,7 +2151,7 @@ class Converter {
     private void visitConditionalBranch(CelExpr branch, CelExpr other) throws ConversionException {
         if (jsonIntCast && isJSONInt(branch)) {
             // A branch in integer division or timestamp(): the dialect's integer type.
-            dialect.writeJSONInt(str, () -> visit(branch), integerTypeName(branch));
+            writeJSONIntValue(branch, () -> visit(branch));
             return;
         }
         if (isIntLiteral(branch) && !isIntLiteral(other)) {
@@ -2224,6 +2465,20 @@ class Converter {
                 throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
                         "list index overflow: " + idx + " cannot be converted to a 1-based index");
             }
+            if (operand.getKind() == Kind.SELECT && !operand.select().testOnly() && shouldUseJSONPath(operand)) {
+                // An index into a list held in JSON is a step of the path, read as text:
+                // doc->'labels'->>0 (cel2sql-conformance SPEC.md, "JSON lists").
+                List<String> path = new ArrayList<>();
+                CelExpr base = operand;
+                while (base.getKind() == Kind.SELECT && shouldUseJSONPath(base)) {
+                    dialect.validateFieldName(base.select().field());
+                    path.add(0, base.select().field());
+                    base = base.select().operand();
+                }
+                CelExpr root = base;
+                dialect.writeJSONListIndex(str, () -> visit(root), path, idx);
+                return;
+            }
             dialect.writeListIndexConst(str, () -> visitListIndexOperand(operand), idx);
         } else {
             dialect.writeListIndex(str, () -> visitListIndexOperand(operand), () -> visit(index));
@@ -2447,13 +2702,24 @@ class Converter {
                 SqlWriter writeArray = shouldUseJSONPath(collection) && collection.getKind() == Kind.SELECT
                         ? () -> visitJSONSelect(collection, false)
                         : () -> visit(collection);
-                writeJSONListGuarded(in, elem, collection, top, () -> {
+                SqlWriter writeForm = () -> writeJSONListGuarded(in, elem, collection, top, () -> {
                     if (isJSONValueElement(elem)) {
                         dialect.writeJSONValueInJSONArray(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
                     } else {
                         dialect.writeJSONArrayMembership(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
                     }
                 });
+                if (!top && isRepeatedJSONField(collection) && dialect.jsonColumnMembershipNeedsGuard()) {
+                    // Membership in a NULL repeated JSON field is false, not NULL, on these
+                    // dialects (SPEC.md, "NULL list columns").
+                    str.append("CASE WHEN ");
+                    writeNullableListGuard(collection);
+                    str.append(" THEN ");
+                    writeForm.write();
+                    str.append(" END");
+                } else {
+                    writeForm.write();
+                }
                 return;
             }
         }
@@ -2771,7 +3037,8 @@ class Converter {
      * {@code size(c ? a : b)} is the conditional of the two sizes, each written as on its own;
      * {@code size(a + b)} of two lists has no {@code COALESCE}.
      */
-    private void writeSize(CelExpr target) throws ConversionException {
+    private void writeSize(CelExpr written) throws ConversionException {
+        CelExpr target = withoutEmptyListOperands(written);
         CelType targetType = getType(target);
 
         if (target.getKind() == Kind.LIST && target.list().elements().isEmpty()) {
@@ -2811,12 +3078,14 @@ class Converter {
             return;
         }
         CelExpr sourceList = isListType(targetType) ? comprehensionSourceList(target) : null;
-        if (sourceList != null && isNullableSizeSource(sourceList)) {
+        SqlWriter sourceTest = sourceList == null ? null : nullTest(sourceList);
+        if (sourceTest != null) {
             // map() or filter() of a NULL list is a subquery over no rows, an empty list whose
             // length is 0, where CEL fails: the length is NULL for a NULL list (SPEC.md, "NULL
-            // list columns"). A chain, L.filter(...).map(...), is guarded by its source list.
+            // list columns"). A chain, L.filter(...).map(...), is guarded by its source list,
+            // and a computed list by its NULL test ("NULL lists in a concatenation").
             str.append("CASE WHEN ");
-            writeNullableListGuard(sourceList);
+            sourceTest.write();
             str.append(" THEN ");
             dialect.writeArrayLength(str, getArrayDimension(target), () -> visit(target));
             str.append(" END");
@@ -2837,7 +3106,12 @@ class Converter {
             int dimension = getArrayDimension(target);
             if (dimension == 1 && isNativeListColumn(target)) {
                 // NULL for a NULL list, as CEL fails on size(null) (SPEC.md, "NULL list columns").
-                dialect.writeListColumnLength(str, () -> visit(target));
+                // A list of lists counts its inner lists (SPEC.md, "Lists of lists").
+                if (targetType instanceof ListType listType && isListType(listType.elemType())) {
+                    dialect.writeNestedListLength(str, () -> visit(target));
+                } else {
+                    dialect.writeListColumnLength(str, () -> visit(target));
+                }
                 return;
             }
             dialect.writeArrayLength(str, dimension, () -> visit(target));
@@ -3546,7 +3820,7 @@ class Converter {
             if (isJSONInt(arg)) {
                 valueDepth++;
                 try {
-                    dialect.writeJSONInt(str, () -> visit(arg), integerTypeName(arg));
+                    writeJSONIntValue(arg, () -> visit(arg));
                 } finally {
                     valueDepth--;
                 }
@@ -3949,6 +4223,11 @@ class Converter {
 
         String part = mapTimeFunctionToPart(fun);
 
+        if (isDurationType(getType(target))) {
+            writeDurationTotal(target, part);
+            return;
+        }
+
         // Check for timezone argument
         if (!call.args().isEmpty()) {
             CelExpr tz = call.args().get(0);
@@ -3963,6 +4242,24 @@ class Converter {
         if (ZERO_BASED_ACCESSORS.contains(fun)) {
             str.append(" - 1");
         }
+    }
+
+    /**
+     * Writes {@code getHours()}, {@code getMinutes()}, {@code getSeconds()} or
+     * {@code getMilliseconds()} of a duration: the whole number of the unit in it, truncated
+     * toward zero, by {@link Dialect#writeDurationTotal} (cel2sql-conformance SPEC.md, "Duration
+     * accessors"). It reads a duration as a value, and fails where the dialect has none
+     * ({@link Dialect#supportsDurationValues}).
+     */
+    private void writeDurationTotal(CelExpr duration, String part) throws ConversionException {
+        if (!dialect.supportsDurationValues()) {
+            throw unsupportedFeature("an accessor of a duration is not supported by the "
+                    + dialect.name() + " dialect, which has no duration value");
+        }
+        boolean compound = duration.getKind() == Kind.CALL
+                && isBinaryOrTernaryOperator(duration.call().function())
+                && !INDEX.equals(duration.call().function());
+        dialect.writeDurationTotal(str, part, () -> visitWhole(duration), compound);
     }
 
     /** The accessors whose CEL result is one less than the SQL field: 0 for January, and so on. */
@@ -3993,6 +4290,7 @@ class Converter {
         String fun = call.function();
         if (!ACCESSORS.contains(fun) || call.target().isEmpty()) return false;
         if (isCastAccessor(child)) return false;
+        if (isDurationType(getType(call.target().get()))) return dialect.isCompoundDurationTotal();
         return ZERO_BASED_ACCESSORS.contains(fun) || dialect.isCompoundExtract(mapTimeFunctionToPart(fun));
     }
 
@@ -4266,7 +4564,7 @@ class Converter {
             // selects both (SPEC.md, "Missing keys and JSON null").
             throw unsupportedComprehension("a negated exists() over a list read from a JSON key");
         }
-        if (negated && isNativeListColumn(range)) {
+        if (negated && (isNativeListColumn(range) || isRepeatedJSONField(range))) {
             // A NULL list and an empty one both have no values, and the must_not of NOT selects
             // both (SPEC.md, "NULL list columns").
             throw unsupportedComprehension("a negated exists() over a list column");
@@ -4857,8 +5155,35 @@ class Converter {
             }
             case FILTER -> {
                 CelExpr predicate = extractFilterPredicate(comp.loopStep());
-                dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
-                        lambdaBody(iterVar, false, () -> visitConditionWithElement(iterVar, predicate, true)));
+                SqlWriter body = () -> visitConditionWithElement(iterVar, predicate, true);
+                SqlWriter writeFilter = () -> dialect.writeHigherOrderFunction(str, "filter", writeList, iterVar,
+                        lambdaBody(iterVar, false, body));
+                // filter() drops an element on which the predicate is NULL, where CEL fails: where
+                // the predicate has a failure test, or reads a field of an element of a list of
+                // objects, the filter is taken only where the predicate is decided on every
+                // element (SPEC.md, "Comprehensions on Spark"). Whether it has a test is known
+                // once it is written, so it is written, and if so written again in the guard, its
+                // parameters bound again.
+                int start = str.length();
+                int params = parameters.size();
+                int savedParamCount = paramCount;
+                int tests = failureTestsWritten;
+                writeFilter.write();
+                if (jsonElementsOf(comp) == null && failureTestsWritten == tests) {
+                    return;
+                }
+                str.setLength(start);
+                parameters.subList(params, parameters.size()).clear();
+                paramCount = savedParamCount;
+                str.append("CASE WHEN ");
+                dialect.writeHigherOrderFunction(str, "forall", writeList, iterVar, lambdaBody(iterVar, false, () -> {
+                    str.append('(');
+                    body.write();
+                    str.append(") IS NOT NULL");
+                }));
+                str.append(" THEN ");
+                writeFilter.write();
+                str.append(" END");
             }
             default -> throw new ConversionException(
                     ErrorMessages.UNSUPPORTED_COMPREHENSION, "unsupported comprehension pattern");
@@ -4952,12 +5277,24 @@ class Converter {
 
     /**
      * Whether {@code list} is NULL where CEL fails: a list read from a JSON key
-     * ({@link #isJSONKeyList}; SPEC.md, "Missing keys and JSON null"), or a native list column
+     * ({@link #isJSONKeyList}; SPEC.md, "Missing keys and JSON null"), a repeated JSON field of a
+     * row-typed variable ({@link #isRepeatedJSONField}), or a native list column or field
      * ({@link #isNativeListColumn}) where the dialect stores NULL lists
-     * ({@link Dialect#listColumnsCanBeNull}; SPEC.md, "NULL list columns").
+     * ({@link Dialect#listColumnsCanBeNull}). SPEC.md, "NULL list columns": every list that may
+     * be NULL is guarded, whatever declares it.
      */
     private boolean isNullableList(CelExpr list) {
-        return isJSONKeyList(list) || (isNativeListColumn(list) && dialect.listColumnsCanBeNull());
+        return isJSONKeyList(list) || isRepeatedJSONField(list)
+                || (isNativeListColumn(list) && dialect.listColumnsCanBeNull());
+    }
+
+    /**
+     * Whether {@code list} is a repeated JSON field of a row-typed variable ({@code product.notes}):
+     * a JSON column the schema declares repeated, which may be NULL, on BigQuery too.
+     */
+    private boolean isRepeatedJSONField(CelExpr list) {
+        return list.getKind() == Kind.SELECT && !list.select().testOnly() && !shouldUseJSONPath(list)
+                && isSchemaJSONValue(list) && isJSONArrayField(list);
     }
 
     /**
@@ -4996,14 +5333,7 @@ class Converter {
      * BigQuery too, which stores no NULL array but may hold a NULL JSON value or string.
      */
     private boolean isNullableSizeSource(CelExpr list) {
-        if (isNullableList(list)) {
-            return true;
-        }
-        if (list.getKind() == Kind.CALL && SPLIT.equals(list.call().function())) {
-            return true;
-        }
-        return list.getKind() == Kind.SELECT && !shouldUseJSONPath(list)
-                && isSchemaJSONValue(list) && isJSONArrayField(list);
+        return isNullableList(list) || (list.getKind() == Kind.CALL && SPLIT.equals(list.call().function()));
     }
 
     /** Writes {@code <list> IS NOT NULL} for a list that {@link #isNullableList}. */
@@ -5733,7 +6063,8 @@ class Converter {
      */
     private void visitMaybeNested(CelExpr parent, CelExpr child, boolean writtenRight) throws ConversionException {
         boolean needsParens = isComplexOperatorWithRespectTo(parent, child, writtenRight)
-                || isCompoundAccessorIn(parent, child) || isCompoundUnaryMinusIn(parent, child);
+                || isCompoundAccessorIn(parent, child) || isCompoundUnaryMinusIn(parent, child)
+                || isNegationOperandOfComparison(parent, child);
         if (!needsParens) {
             visit(child);
             return;
@@ -5799,6 +6130,10 @@ class Converter {
      * (cel2sql-conformance {@code json/json_in_list}).
      */
     private void visitInElement(CelExpr in, CelExpr elem) throws ConversionException {
+        if (isJSONUint(elem)) {
+            dialect.writeJSONUint(str, () -> visit(elem));
+            return;
+        }
         if (isJSONNumberElement(in, elem)) {
             dialect.writeJSONNumber(str, () -> visit(elem));
             return;
@@ -5882,6 +6217,24 @@ class Converter {
         }
         return switch (parent.call().function()) {
             case ADD, SUBTRACT, MULTIPLY, DIVIDE, MODULO, NEGATE -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Whether {@code child} is {@code !x}, an operand of the comparison {@code parent}: it is
+     * parenthesized, {@code active = (NOT adult)}, as {@code NOT} binds less tightly than a
+     * comparison and {@code active = NOT adult} is a syntax error on MySQL and Spark
+     * (cel2sql-conformance SPEC.md, "Negation as an operand"). On OpenSearch it is
+     * {@code active = (adult = false)}.
+     */
+    private boolean isNegationOperandOfComparison(CelExpr parent, CelExpr child) {
+        if (child.getKind() != Kind.CALL || !LOGICAL_NOT.equals(child.call().function())
+                || parent.getKind() != Kind.CALL) {
+            return false;
+        }
+        return switch (parent.call().function()) {
+            case EQUALS, NOT_EQUALS, LESS, LESS_EQUALS, GREATER, GREATER_EQUALS -> true;
             default -> false;
         };
     }

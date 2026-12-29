@@ -71,7 +71,8 @@ public interface Dialect {
     /**
      * The infix operator of CEL's {@code %}, or null to write it with {@link #writeModulo}. The
      * default is null: {@code MOD()} has the sign of the dividend on every built-in dialect but
-     * OpenSearch, whose {@code MOD(-10, 7)} is 4 and which answers {@code "%"}
+     * OpenSearch, whose {@code MOD(-10, 7)} is 4 and which answers {@code "%"}; SQLite answers
+     * {@code "%"} too, as its {@code MOD()} is a {@code REAL}, wrong above 2^53
      * (cel2sql-conformance SPEC.md, "Integer division"). The operator binds as tightly as
      * {@code *}, and its operands are parenthesized as for {@code /}; the operands of
      * {@link #writeModulo} are written as arguments, without parentheses of their own.
@@ -552,6 +553,48 @@ public interface Dialect {
     }
 
     /**
+     * Writes a JSON value whose CEL type is {@code uint}, a value of a {@code map<string,uint>}
+     * variable, cast to an exact type wherever it is, compared or an operand of arithmetic: it may
+     * be as large as 2^64 - 1, which a {@code DOUBLE} rounds and a signed {@code BIGINT} does not
+     * hold (cel2sql-conformance SPEC.md, "JSON uints"). One term. The default is
+     * {@code CAST(value AS NUMERIC)} (PostgreSQL, BigQuery); MySQL {@code UNSIGNED}, DuckDB
+     * {@code UBIGINT}, Spark {@code DECIMAL(20, 0)}; SQLite and OpenSearch throw.
+     */
+    default void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS NUMERIC)");
+    }
+
+    /**
+     * The infix operator of {@code /} with a JSON uint operand ({@link #writeJSONUint}), or null
+     * to write it with {@link #writeIntDivision}. The default is {@link #intDivisionOperator};
+     * PostgreSQL answers null, as its {@code /} of two {@code NUMERIC}s does not truncate and
+     * {@code DIV(a, b)} does.
+     */
+    default String jsonUintDivisionOperator() {
+        return intDivisionOperator();
+    }
+
+    /**
+     * Whether {@code /} with a JSON uint operand has a form. The default is true; Spark answers
+     * false, as its {@code div} of a {@code DECIMAL} is a {@code BIGINT}, which wraps around above
+     * 2^63 - 1.
+     */
+    default boolean supportsJSONUintDivision() {
+        return true;
+    }
+
+    /**
+     * Writes a uint literal, given its decimal digits (up to 2^64 - 1). The default writes the
+     * digits; BigQuery, whose {@code INT64} literal stops at 2^63 - 1, writes a larger one as
+     * {@code NUMERIC '...'} (cel2sql-conformance SPEC.md, "JSON uints").
+     */
+    default void writeUintLiteral(StringBuilder w, String digits) {
+        w.append(digits);
+    }
+
+    /**
      * Whether a timestamp accessor ({@link #writeExtract}, with the {@code - 1} of a zero-based
      * one) is of an integer type. The default is true. PostgreSQL answers false: from 14
      * {@code EXTRACT} is {@code numeric}, which {@code /} divides exactly, so as an operand of
@@ -791,14 +834,35 @@ public interface Dialect {
     }
 
     /**
-     * Whether {@link #writeModulo} gives an integer for integer operands. The default is true.
-     * SQLite answers false: its {@code MOD()} is a {@code REAL}, so as an operand of integer
-     * division, at any depth of its arithmetic, it is cast to the integer type,
-     * {@code CAST(MOD(7, 4) AS INTEGER) / 2} (cel2sql-conformance SPEC.md, "Integer division").
+     * Whether {@link #writeListConcat} takes a NULL list as an empty one, so that a concatenation
+     * is written {@code CASE WHEN T(a) AND T(b) THEN a || b END}, {@code T} the NULL test of a
+     * list (cel2sql-conformance SPEC.md, "NULL lists in a concatenation"). The default is false;
+     * PostgreSQL answers true, {@code ARRAY['a'] || NULL::text[]} being {@code {a}}.
      */
-    default boolean moduloIsInteger() {
-        return true;
+    default boolean concatenationTakesNullAsEmpty() {
+        return false;
     }
+
+    /**
+     * Whether a {@code map()} or {@code filter()} that is an operand of list concatenation, or a
+     * branch of a conditional that is one, is guarded in place,
+     * {@code CASE WHEN T(r) THEN <form> END}, {@code r} its source list: its subquery over a NULL
+     * list gives an empty list, which the concatenation would join (cel2sql-conformance SPEC.md,
+     * "NULL lists in a concatenation"). The default is false; MySQL and DuckDB answer true.
+     */
+    default boolean guardsConcatenationAggregates() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #writeListConcat} is a function whose operands are arguments, written without
+     * parentheses of their own. The default is false; MySQL ({@code JSON_MERGE_PRESERVE}) answers
+     * true.
+     */
+    default boolean listConcatIsFunction() {
+        return false;
+    }
+
 
     /**
      * Whether a duration outside timestamp arithmetic is a value that compares by length: either
@@ -811,6 +875,70 @@ public interface Dialect {
      */
     default boolean supportsDurationValues() {
         return true;
+    }
+
+    /**
+     * Whether membership in a repeated JSON field of a row-typed variable ({@code product.notes})
+     * away from the top needs {@code CASE WHEN <field> IS NOT NULL THEN ... END}, because its form
+     * is false, not NULL, for a NULL field (cel2sql-conformance SPEC.md, "NULL list columns").
+     * The default is true (PostgreSQL's {@code = ANY(ARRAY(SELECT ...))}, SQLite's and DuckDB's
+     * {@code EXISTS}, BigQuery's {@code IN UNNEST}); MySQL ({@code JSON_OVERLAPS}) and Spark
+     * ({@code array_contains}) answer false.
+     */
+    default boolean jsonColumnMembershipNeedsGuard() {
+        return true;
+    }
+
+    /**
+     * Whether a list may hold lists ({@code list<list<string>>}, or {@code map()} with a list for
+     * each element). The default is true; BigQuery answers false, as it has no array of arrays,
+     * and conversion of such a list fails there (cel2sql-conformance SPEC.md, "Lists of lists").
+     */
+    default boolean supportsListsOfLists() {
+        return true;
+    }
+
+    /**
+     * Writes an accessor of a duration {@code d}: its whole number of hours ({@code part}
+     * {@code HOUR}), minutes ({@code MINUTE}), seconds ({@code SECOND}) or milliseconds
+     * ({@code MILLISECOND}), truncated toward zero, not a field of it (cel2sql-conformance
+     * SPEC.md, "Duration accessors"). The default is PostgreSQL's and DuckDB's
+     * {@code TRUNC(EXTRACT(EPOCH FROM d) / 60)}, {@code TRUNC(EXTRACT(EPOCH FROM d))} for seconds
+     * and {@code TRUNC(EXTRACT(EPOCH FROM d) * 1000)} for milliseconds. {@code compound} is true
+     * where {@code d} is an operator expression ({@code updated_at - created_at}), which a form
+     * that adds it to something must parenthesize. Called only where
+     * {@link #supportsDurationValues} is true.
+     */
+    default void writeDurationTotal(StringBuilder w, String part, SqlWriter writeDuration, boolean compound)
+            throws ConversionException {
+        w.append("TRUNC(EXTRACT(EPOCH FROM ");
+        writeDuration.write();
+        w.append(')');
+        switch (part) {
+            case "HOUR" -> w.append(" / 3600");
+            case "MINUTE" -> w.append(" / 60");
+            case "MILLISECOND" -> w.append(" * 1000");
+            default -> { }
+        }
+        w.append(')');
+    }
+
+    /**
+     * Whether {@link #writeDurationTotal} has an operator at its top level, so that as an operand
+     * of arithmetic it is parenthesized. The default is false; Spark's {@code ... div n} is.
+     */
+    default boolean isCompoundDurationTotal() {
+        return false;
+    }
+
+    /** The number of microseconds in a duration accessor's unit, for the forms that divide microseconds. */
+    static long durationPartMicros(String part) {
+        return switch (part) {
+            case "HOUR" -> 3_600_000_000L;
+            case "MINUTE" -> 60_000_000L;
+            case "SECOND" -> 1_000_000L;
+            default -> 1_000L;
+        };
     }
 
     /**
@@ -893,6 +1021,18 @@ public interface Dialect {
     default void writeJSONComparisonOperand(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
             throws ConversionException {
         writeJSONPathAccess(w, writeBase, path, isFinal);
+    }
+
+    /**
+     * Writes element {@code index} (from 0) of the list at {@code path} (at least one key) inside
+     * the JSON value {@code writeBase}, as text: the index is a step of the path
+     * (cel2sql-conformance SPEC.md, "JSON lists"). The default is PostgreSQL's
+     * {@code doc->'labels'->>0}: the path read as JSON and {@code ->>} for the index.
+     */
+    default void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append("->>").append(index);
     }
 
     /**

@@ -330,7 +330,8 @@ class Cel2SqlDialectSemanticsTest {
         return Stream.of(
             // SQLite without a zone is unchanged.
             c("created_at.getHours() == 1", "SQLite", SQLITE, "CAST(strftime('%H', created_at) AS INTEGER) = 1"),
-            // Dialects with AT TIME ZONE are unchanged.
+            // Dialects with AT TIME ZONE are unchanged; Spark has none and reads
+            // from_utc_timestamp (suite SPEC.md, "Timestamp accessors").
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "PostgreSQL", PG,
                 "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "DuckDB", DUCKDB,
@@ -338,7 +339,7 @@ class Cel2SqlDialectSemanticsTest {
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "BigQuery", BQ,
                 "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"),
             c("created_at.getHours(\"Asia/Tokyo\") == 1", "Spark", SPARK,
-                "EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tokyo') = 1"));
+                "EXTRACT(HOUR FROM from_utc_timestamp(created_at, 'Asia/Tokyo')) = 1"));
     }
 
     @ParameterizedTest(name = "{0} [{1}]")
@@ -1178,7 +1179,7 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convertReview("(created_at - duration(\"1h\")).getMinutes(\"Asia/Tokyo\") == 1", DUCKDB))
             .isEqualTo("EXTRACT(MINUTE FROM (created_at - INTERVAL 1 HOUR) AT TIME ZONE 'Asia/Tokyo') = 1");
         assertThat(convertReview("(created_at + duration(\"1h\")).getHours(\"UTC\") == 1", SPARK))
-            .isEqualTo("EXTRACT(HOUR FROM (created_at + INTERVAL 1 HOUR) AT TIME ZONE 'UTC') = 1");
+            .isEqualTo("EXTRACT(HOUR FROM from_utc_timestamp((created_at + INTERVAL 1 HOUR), 'UTC')) = 1");
         assertThat(convertReview("(created_at + duration(\"1h\")).getHours(\"UTC\") == 1", BQ))
             .isEqualTo("EXTRACT(HOUR FROM (TIMESTAMP_ADD(created_at, INTERVAL 1 HOUR)) AT TIME ZONE 'UTC') = 1");
         assertThat(convertReview("created_at.getHours(\"UTC\") == 1", PG))

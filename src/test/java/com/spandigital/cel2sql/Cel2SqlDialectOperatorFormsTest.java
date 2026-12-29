@@ -222,9 +222,9 @@ class Cel2SqlDialectOperatorFormsTest {
             Arguments.of("name.split(\" \", 1)[0] == \"a\"", "BigQuery", BQ,
                 "(CASE WHEN name IS NOT NULL THEN [name] END)[OFFSET(0)] = 'a'"),
             Arguments.of("name.split(\" \", 1)[0] == \"a\"", "Spark", SPARK,
-                "(CASE WHEN name IS NOT NULL THEN array(name) END)[0] = 'a'"),
+                "get((CASE WHEN name IS NOT NULL THEN array(name) END), 0) = 'a'"),
             Arguments.of("name.split(\" \", 2)[1] == \"a\"", "Spark", SPARK,
-                "split(name, ' ', 2)[1] = 'a'")
+                "get(split(name, ' ', 2), 1) = 'a'")
         );
     }
 

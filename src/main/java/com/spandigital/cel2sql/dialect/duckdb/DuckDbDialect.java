@@ -583,4 +583,27 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         String sanitized = column.replace(".", "_").replace(" ", "_").replace("-", "_");
         return sanitized.length() > 50 ? sanitized.substring(0, 50) : sanitized;
     }
+
+    /** {@code (doc->'labels'->>0)}: a chain, so in parentheses ("JSON access on DuckDB"). */
+    @Override
+    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
+            throws ConversionException {
+        w.append('(');
+        Dialect.super.writeJSONPathAccess(w, writeBase, path, false);
+        w.append("->>").append(index).append(')');
+    }
+
+    /** {@code CAST(x->>'k' AS UBIGINT)}. */
+    @Override
+    public void writeJSONUint(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS UBIGINT)");
+    }
+
+    /** True: {@code ARRAY(SELECT ...)} over a NULL list is an empty list. */
+    @Override
+    public boolean guardsConcatenationAggregates() {
+        return true;
+    }
 }
