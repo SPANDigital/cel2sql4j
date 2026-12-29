@@ -899,10 +899,19 @@ public interface Dialect {
     }
 
     /**
+     * Whether membership in a conditional of lists, {@code x in (c ? a : b)}, can be written. The
+     * default is true; OpenSearch answers false, as it runs a {@code CASE} as a script that reads
+     * only the first value of a list field (cel2sql-conformance SPEC.md, "Limits").
+     */
+    default boolean supportsConditionalListMembership() {
+        return true;
+    }
+
+    /**
      * Writes an accessor of a duration {@code d}: its whole number of hours ({@code part}
      * {@code HOUR}), minutes ({@code MINUTE}), seconds ({@code SECOND}) or milliseconds
      * ({@code MILLISECOND}), truncated toward zero, not a field of it (cel2sql-conformance
-     * SPEC.md, "Duration accessors"). The default is PostgreSQL's and DuckDB's
+     * SPEC.md, "Duration accessors"). The default is PostgreSQL's
      * {@code TRUNC(EXTRACT(EPOCH FROM d) / 60)}, {@code TRUNC(EXTRACT(EPOCH FROM d))} for seconds
      * and {@code TRUNC(EXTRACT(EPOCH FROM d) * 1000)} for milliseconds. {@code compound} is true
      * where {@code d} is an operator expression ({@code updated_at - created_at}), which a form
@@ -925,9 +934,9 @@ public interface Dialect {
 
     /**
      * Whether {@link #writeDurationTotal} is of an integer type. The default is true. PostgreSQL
-     * ({@code numeric}) and DuckDB ({@code DOUBLE}, which {@code //} divides exactly:
-     * {@code 30.0 // 4} is 7.5) answer false: as an operand of integer {@code /} or {@code %},
-     * at any depth of its arithmetic, the total is cast to the integer type.
+     * ({@code numeric}, whose {@code /} divides exactly: 30 / 4 is 7.5) answers false: as an
+     * operand of integer {@code /} or {@code %}, at any depth of its arithmetic, the total is
+     * cast to the integer type.
      */
     default boolean durationTotalIsInteger() {
         return true;
@@ -935,7 +944,8 @@ public interface Dialect {
 
     /**
      * Whether {@link #writeDurationTotal} has an operator at its top level, so that as an operand
-     * of arithmetic it is parenthesized. The default is false; Spark's {@code ... div n} is.
+     * of arithmetic it is parenthesized. The default is false; Spark's {@code ... div n} and
+     * DuckDB's {@code ... // n} are.
      */
     default boolean isCompoundDurationTotal() {
         return false;

@@ -50,30 +50,6 @@
 - id: comprehensions/filter_nested_not_equals_missing_key
   dialects: [spark]
   reason: 'spark: writes array_size(CASE WHEN forall(CASE WHEN forall(string_list, x -> (CASE WHEN get_json_object(page, ''$.title'') IS NOT NULL THEN NOT (x <=> get_json_object(page, ''$.title'')) END) IS NOT NULL) THEN filter(string_list, x -> CASE WHEN get_json_object(page, ''$.title'') IS NOT NULL THEN NOT (x <=> get_json_object(page, ''$.title'')) END) END, y -> (CASE WHEN get_json_object(page, ''$.title'') IS NOT NULL ...'
-- id: durations/duration_getMinutes_total
-  dialects: [duckdb]
-  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 90 MINUTE) / 60) = 90'
-- id: durations/duration_getSeconds_total
-  dialects: [duckdb]
-  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 2 HOUR)) = 7200'
-- id: durations/duration_getMilliseconds_total
-  dialects: [duckdb]
-  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 1500 MILLISECOND) * 1000) = 1500'
-- id: durations/timestamp_difference_getHours
-  dialects: [duckdb]
-  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM updated_at - created_at) / 3600) = -747'
-- id: durations/duration_getSeconds_exact
-  dialects: [duckdb]
-  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 1001 MILLISECOND)) = 1'
-- id: durations/duration_getMilliseconds_exact
-  dialects: [duckdb]
-  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 1001 MILLISECOND) * 1000) = 1001 (rows fail)'
-- id: durations/duration_getSeconds_divided
-  dialects: [duckdb]
-  reason: 'duckdb: writes CAST(TRUNC(EXTRACT(EPOCH FROM INTERVAL 30 SECOND)) AS BIGINT) // 4 = 7'
-- id: durations/duration_getMinutes_plus_column
-  dialects: [duckdb]
-  reason: 'duckdb: writes TRUNC(EXTRACT(EPOCH FROM INTERVAL 90 MINUTE) / 60) + age = 120'
 - id: json/json_dyn_variable_list_index_equals_number
   dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
   reason: 'postgresql: writes (ranks->0)::numeric = 5 | mysql: writes (ranks->0) + 0 = 5 (rows fail) | sqlite: writes (ranks->0) + 0 = 5 | duckdb: writes (ranks->0)::DOUBLE = 5 | bigquery: writes CAST(ranks->0 AS FLOAT64) = 5 | spark: writes (ranks->0) + 0 = 5 | opensearch: converts instead of failing'
@@ -137,9 +113,3 @@
 - id: json/json_array_objects_filter_size
   dialects: [spark]
   reason: 'spark: writes array_size(CASE WHEN forall(from_json(product.items, ''ARRAY<STRING>''), i -> ((get_json_object(i, ''$.qty'')) + 0 > 3) IS NOT NULL) THEN filter(from_json(product.items, ''ARRAY<STRING>''), i -> (get_json_object(i, ''$.qty'')) + 0 > 3) END) = 1'
-- id: limits/nested_list_conditionals_converts
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
-  reason: 'postgresql: writes ''unique'' = ANY(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age > 27 WHEN TRUE THEN C... | mysql: writes JSON_OVERLAPS(JSON_ARRAY(''unique''), CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age ... | sqlite: writes ''unique'' IN (SELECT value FROM json_each(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE... | duckdb: writes ''unique'' = ANY(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age > 27 WHEN TRUE THEN C... | bigquery: writes ''unique'' IN UNNEST(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age > 27 WHEN TRUE TH... | spark: writes array_contains(CASE age > 39 WHEN TRUE THEN CASE age > 38 WHEN TRUE THEN CASE age > 37 WHEN TRUE THEN CASE age > 36 WHEN TRUE THEN CASE age > 35 WHEN TRUE THEN CASE age > 34 WHEN TRUE THEN CASE age > 33 WHEN TRUE THEN CASE age > 32 WHEN TRUE THEN CASE age > 31 WHEN TRUE THEN CASE age > 30 WHEN TRUE THEN CASE age > 29 WHEN TRUE THEN CASE age > 28 WHEN TRUE THEN CASE age > 27 WHEN TRUE THEN C...'
-- id: limits/output_length_exceeded
-  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
-  reason: 'postgresql: converts instead of failing | mysql: converts instead of failing | sqlite: converts instead of failing | duckdb: converts instead of failing | bigquery: converts instead of failing | spark: converts instead of failing | opensearch: converts instead of failing'

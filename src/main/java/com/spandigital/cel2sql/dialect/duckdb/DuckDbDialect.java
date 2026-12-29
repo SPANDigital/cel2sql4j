@@ -607,10 +607,24 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         return true;
     }
 
-    /** False: {@code TRUNC(EXTRACT(EPOCH FROM d))} is a DOUBLE, which {@code //} divides exactly. */
+    /**
+     * {@code epoch_us(d) // 60000000}: {@code epoch_us} is the length of {@code d} in whole
+     * microseconds, a BIGINT, and {@code //} truncates toward zero. {@code EXTRACT(EPOCH ...)} is
+     * a DOUBLE, which lost the last digit of 1001 ms (cel2sql-conformance SPEC.md, "Duration
+     * accessors"). {@code d} is a function argument and takes no parentheses.
+     */
     @Override
-    public boolean durationTotalIsInteger() {
-        return false;
+    public void writeDurationTotal(StringBuilder w, String part, SqlWriter writeDuration, boolean compound)
+            throws ConversionException {
+        w.append("epoch_us(");
+        writeDuration.write();
+        w.append(") // ").append(Dialect.durationPartMicros(part));
+    }
+
+    /** True: {@code ... // n}, parenthesized as an operand of arithmetic. */
+    @Override
+    public boolean isCompoundDurationTotal() {
+        return true;
     }
 
     /** {@code CAST(x AS VARCHAR[])}, NULL for a NULL value. */

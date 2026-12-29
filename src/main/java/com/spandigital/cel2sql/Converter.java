@@ -283,6 +283,8 @@ class Converter {
     // and an operand of a comparison or of arithmetic. The plugin runs them as a script, in
     // which an exists() over a list held in a field has no value (SPEC.md, "Conditionals").
     private int valueDepth;
+    /** The length of the bound values, as text, that {@link #checkOutputLength} counts. */
+    private long boundLength;
 
     // Maximum length of a byte literal that may be inlined into SQL. Each
     // byte expands to roughly 4 characters (e.g. \xDE), so 10 000 bytes ≈ 40 KB
@@ -320,6 +322,9 @@ class Converter {
         wholeExpr = ast.getExpr();
         topExprs.add(ast.getExpr().id());
         visitPredicate(ast.getExpr());
+        // checkLimits runs as each node is entered, so the last term written, a long literal
+        // for one, is checked here (cel2sql-conformance SPEC.md, "Limits").
+        checkOutputLength();
         return str.toString();
     }
 
@@ -498,7 +503,17 @@ class Converter {
                     ErrorMessages.CONVERSION_FAILED,
                     "maximum recursion depth " + maxDepth + " exceeded");
         }
-        if (str.length() > maxOutputLength) {
+        checkOutputLength();
+    }
+
+    /**
+     * Fails if the SQL written so far is longer than the output length limit. In the
+     * parameterized conversion the bound values count as the text they replace, so that both
+     * conversions of one expression meet the limit alike (cel2sql-conformance SPEC.md, "Limits",
+     * and "error": both conversions must fail).
+     */
+    private void checkOutputLength() throws ConversionException {
+        if (str.length() + boundLength > maxOutputLength) {
             throw new ConversionException(
                     ErrorMessages.CONVERSION_FAILED,
                     "output length exceeds maximum of " + maxOutputLength + " characters");
@@ -753,6 +768,10 @@ class Converter {
     private void writeParam(Object value) {
         paramCount++;
         parameters.add(value);
+        if (!(value instanceof byte[])) {
+            // Bytes are exempt in this mode, as from MAX_BYTE_ARRAY_LENGTH: they are not text.
+            boundLength += String.valueOf(value).length();
+        }
         dialect.writeParamPlaceholder(str, paramCount);
     }
 
@@ -2670,7 +2689,7 @@ class Converter {
             }
 
             // Regular array: elem = ANY(array)
-            writeArrayMembership(expr, elem, () -> visit(collection));
+            writeArrayMembership(expr, elem, () -> visitMembershipList(collection));
             return;
         }
 
@@ -2701,7 +2720,26 @@ class Converter {
         }
 
         // Default: use = ANY()
-        writeArrayMembership(expr, elem, () -> visit(collection));
+        writeArrayMembership(expr, elem, () -> visitMembershipList(collection));
+    }
+
+    /**
+     * Writes the list of a membership test. A conditional is in parentheses, its branches
+     * written as they stand: {@code 'a' = ANY((CASE c WHEN TRUE THEN ... END))}
+     * (cel2sql-conformance SPEC.md, "Limits"; {@code limits/nested_list_conditionals_converts}).
+     */
+    private void visitMembershipList(CelExpr collection) throws ConversionException {
+        if (collection.getKind() == Kind.CALL && CONDITIONAL.equals(collection.call().function())) {
+            if (!dialect.supportsConditionalListMembership()) {
+                throw unsupportedFeature("membership in a conditional of lists is not supported by the "
+                    + dialect.name() + " dialect");
+            }
+            str.append('(');
+            visit(collection);
+            str.append(')');
+            return;
+        }
+        visit(collection);
     }
 
     /**
