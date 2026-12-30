@@ -868,6 +868,12 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         return true;
     }
 
+    /** Two fields compared cannot tell a missing field from a value. */
+    @Override
+    public boolean supportsTwoColumnEquality() {
+        return false;
+    }
+
     /** {@code x IN (a, b)} is a terms query, and its negation {@code NOT x = a AND NOT x = b}. */
     @Override
     public boolean literalListMembershipIsNullSafe() {

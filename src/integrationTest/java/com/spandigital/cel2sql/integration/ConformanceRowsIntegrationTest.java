@@ -11,8 +11,6 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -36,6 +34,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * that the SQL plugin runs on its legacy engine only fails. Without either, its rows checks are
  * skipped.</p>
  *
+ * <p>{@code CEL2SQL4J_POSTGRESQL_URL} and {@code CEL2SQL4J_MYSQL_URL} name running engines by
+ * JDBC URL (user and password {@code test}) in place of starting them.</p>
+ *
  * <p>PostgreSQL 16, MySQL 8.0 and OpenSearch 3.5.0 are started unless
  * {@code CEL2SQL_CONFORMANCE_POSTGRESQL_VERSION}, {@code CEL2SQL_CONFORMANCE_MYSQL_VERSION} or
  * {@code CEL2SQL_CONFORMANCE_OPENSEARCH_VERSION} names another image tag (for example {@code 17}
@@ -46,21 +47,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * is the run in which a gap whose text matches but whose rows differ is confirmed, or found
  * stale.</p>
  */
-@Testcontainers
 class ConformanceRowsIntegrationTest {
 
-    @Container
-    static final PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>(
-            "postgres:" + engineVersion("POSTGRESQL", "16") + "-alpine")
-        .withDatabaseName("conformance")
-        .withUsername("test")
-        .withPassword("test");
-
-    @Container
-    static final MySQLContainer<?> mysql = new MySQLContainer<>("mysql:" + engineVersion("MYSQL", "8.0"))
-        .withDatabaseName("conformance")
-        .withUsername("test")
-        .withPassword("test");
+    private static PostgreSQLContainer<?> postgres;
+    private static MySQLContainer<?> mysql;
 
     private static final String OPENSEARCH_IMAGE =
         "opensearchproject/opensearch:" + engineVersion("OPENSEARCH", "3.5.0");
@@ -76,6 +66,15 @@ class ConformanceRowsIntegrationTest {
         return version == null || version.isBlank() ? fallback : version.strip();
     }
 
+    /**
+     * {@code CEL2SQL4J_<ENGINE>_URL}: the JDBC URL of an engine already running (user and password
+     * {@code test}, an empty database), used in place of starting one. Whoever started it stops it.
+     */
+    private static String externalUrl(String engine) {
+        String url = System.getenv("CEL2SQL4J_" + engine + "_URL");
+        return url == null || url.isBlank() ? null : url.strip();
+    }
+
     private static Suite suite;
     private static ConformanceEngines engines;
     private static GenericContainer<?> opensearch;
@@ -84,15 +83,32 @@ class ConformanceRowsIntegrationTest {
     static void setUp() throws Exception {
         suite = Suite.load(Suite.defaultDir());
         engines = new ConformanceEngines(suite);
-        engines.add("postgresql", DriverManager.getConnection(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
+        String postgresUrl = externalUrl("POSTGRESQL");
+        if (postgresUrl == null) {
+            postgres = new PostgreSQLContainer<>("postgres:" + engineVersion("POSTGRESQL", "16") + "-alpine")
+                .withDatabaseName("conformance")
+                .withUsername("test")
+                .withPassword("test");
+            postgres.start();
+            postgresUrl = postgres.getJdbcUrl();
+        }
+        engines.add("postgresql", DriverManager.getConnection(postgresUrl, "test", "test"));
+        String mysqlUrl = externalUrl("MYSQL");
+        if (mysqlUrl == null) {
+            mysql = new MySQLContainer<>("mysql:" + engineVersion("MYSQL", "8.0"))
+                .withDatabaseName("conformance")
+                .withUsername("test")
+                .withPassword("test");
+            mysql.start();
+            mysqlUrl = mysql.getJdbcUrl();
+        }
         // The fixtures hold characters outside ASCII, so SPEC.md requires utf8mb4 on MySQL.
         // Connector/J maps the Java encoding UTF-8 to utf8mb4.
         Properties mysqlProperties = new Properties();
-        mysqlProperties.setProperty("user", mysql.getUsername());
-        mysqlProperties.setProperty("password", mysql.getPassword());
+        mysqlProperties.setProperty("user", "test");
+        mysqlProperties.setProperty("password", "test");
         mysqlProperties.setProperty("characterEncoding", "UTF-8");
-        engines.add("mysql", DriverManager.getConnection(mysql.getJdbcUrl(), mysqlProperties));
+        engines.add("mysql", DriverManager.getConnection(mysqlUrl, mysqlProperties));
         engines.add("sqlite", DriverManager.getConnection("jdbc:sqlite::memory:"));
         engines.add("duckdb", DriverManager.getConnection("jdbc:duckdb:"));
         addOpenSearch();
@@ -127,8 +143,10 @@ class ConformanceRowsIntegrationTest {
                 engines.close();
             }
         } finally {
-            if (opensearch != null) {
-                opensearch.stop();
+            for (GenericContainer<?> container : new GenericContainer<?>[] {opensearch, postgres, mysql}) {
+                if (container != null) {
+                    container.stop();
+                }
             }
         }
     }

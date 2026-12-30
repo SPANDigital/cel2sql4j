@@ -149,7 +149,7 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(one, DUCKDB, "context->>'host' = 'web-1'"),
             Arguments.of(two, PG, "context->'server'->>'host' = 'web-1'"),
             Arguments.of(two, MYSQL, "context->>'$.server.host' = 'web-1'"),
-            Arguments.of(two, SQLITE, "json_extract(json_extract(context, '$.server'), '$.host') = 'web-1'"),
+            Arguments.of(two, SQLITE, "json_extract(context, '$.server.host') = 'web-1'"),
             Arguments.of(two, DUCKDB, "(context->'server'->>'host') = 'web-1'"),
             Arguments.of(two, BQ, "JSON_VALUE(JSON_QUERY(context, '$.server'), '$.host') = 'web-1'"));
     }
@@ -253,7 +253,7 @@ class Cel2SqlJsonColumnTest {
         return Stream.of(
             Arguments.of(field, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i->'sku'->>'code' = 'A1')"),
             Arguments.of(field, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.items, '$[*]' COLUMNS(value JSON PATH '$')) AS i WHERE i.value->>'$.sku.code' = 'A1') > 0"),
-            Arguments.of(field, SQLITE, "EXISTS (SELECT 1 FROM json_each(product.items) AS i WHERE json_extract(json_extract(i.value, '$.sku'), '$.code') = 'A1')"),
+            Arguments.of(field, SQLITE, "EXISTS (SELECT 1 FROM json_each(product.items) AS i WHERE json_extract(i.value, '$.sku.code') = 'A1')"),
             Arguments.of(field, DUCKDB, "EXISTS (SELECT 1 FROM UNNEST(CAST(product.items AS JSON[])) AS _t(i) WHERE (i->'sku'->>'code') = 'A1')"),
             Arguments.of(hasOne, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i ? 'sku')"),
             Arguments.of(hasOneJson, PG, "EXISTS (SELECT 1 FROM json_array_elements(product.parts) AS p WHERE p->'sku' IS NOT NULL)"),
@@ -265,7 +265,7 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(dynNested, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.attributes->>'$.specs.finishes', '$[*]' COLUMNS(value TEXT PATH '$')) AS f WHERE f.value = 'matte') > 0"),
             Arguments.of(dynNested, DUCKDB, "EXISTS (SELECT 1 FROM UNNEST(CAST((product.attributes->'specs'->'finishes') AS VARCHAR[])) AS _t(f) WHERE f = 'matte')"),
             Arguments.of(dynNested, BQ, "EXISTS (SELECT 1 FROM UNNEST(JSON_VALUE_ARRAY(JSON_QUERY(JSON_QUERY(product.attributes, '$.specs'), '$.finishes'))) AS f WHERE f = 'matte')"),
-            Arguments.of(dynNested, SPARK, "exists(from_json(get_json_object(get_json_object(product.attributes, '$.specs'), '$.finishes'), 'ARRAY<STRING>'), f -> f = 'matte')"),
+            Arguments.of(dynNested, SPARK, "exists(from_json(get_json_object(product.attributes, '$.specs.finishes'), 'ARRAY<STRING>'), f -> f = 'matte')"),
             Arguments.of(dynOne, PG, "(SELECT COUNT(*) FROM jsonb_array_elements_text(product.metadata->'labels') AS l WHERE l = 'new') = 1"),
             Arguments.of(hasJsonColumn, PG, "product.attributes->'specs'->'color' IS NOT NULL"),
             Arguments.of("has(product.metadata.specs.color)", PG, "jsonb_extract_path(product.metadata, 'specs', 'color') IS NOT NULL"),
@@ -377,8 +377,8 @@ class Cel2SqlJsonColumnTest {
                 "CASE WHEN jsonb_typeof(product.metadata->'specs'->'color') = 'null' THEN TRUE "
                     + "ELSE product.metadata->'specs'->>'color' != 'red' END"),
             Arguments.of("product.metadata.specs.color != \"red\"", SQLITE,
-                "CASE WHEN json_type(json_extract(product.metadata, '$.specs'), '$.color') = 'null' THEN TRUE "
-                    + "ELSE json_extract(json_extract(product.metadata, '$.specs'), '$.color') != 'red' END"),
+                "CASE WHEN json_type(product.metadata, '$.specs.color') = 'null' THEN TRUE "
+                    + "ELSE json_extract(product.metadata, '$.specs.color') != 'red' END"),
             Arguments.of("product.attributes.size != \"M\"", PG,
                 "CASE WHEN json_typeof(product.attributes->'size') = 'null' THEN TRUE "
                     + "ELSE product.attributes->>'size' != 'M' END"),

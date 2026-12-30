@@ -296,6 +296,32 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(", '$.").append(escapedField).append("')");
     }
 
+    /**
+     * A path of several keys is one path, {@code json_extract(x, '$.a.b')} (cel2sql-conformance
+     * SPEC.md, "JSON lists"): nested, the outer call reads the inner one's JSON string as JSON, so
+     * a field under a string would be found where CEL fails.
+     */
+    @Override
+    public void writeJSONPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException("a JSON path needs at least one key");
+        }
+        w.append("json_extract(");
+        writeBase.write();
+        w.append(", '");
+        writeJSONPath(w, path);
+        w.append("')");
+    }
+
+    /** {@code $.a.b}: the keys of {@code path}, escaped. */
+    private static void writeJSONPath(StringBuilder w, List<String> path) {
+        w.append('$');
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+    }
+
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
         String escapedField = escapeJSONFieldName(fieldName);
@@ -320,20 +346,17 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     }
 
     /**
-     * {@code json_type(x, '$.k') = 'null'}: the outermost {@code json_extract} of the read
-     * becomes {@code json_type}, which is {@code 'null'} for a JSON null and SQL NULL for a
-     * missing key.
+     * {@code json_type(x, '$.a.k') = 'null'}: the one path of the read, under {@code json_type},
+     * which is {@code 'null'} for a JSON null and SQL NULL for a missing key.
      */
     @Override
     public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
             throws ConversionException {
         w.append("json_type(");
-        if (path.size() > 1) {
-            writeJSONPathAccess(w, writeBase, path.subList(0, path.size() - 1), false);
-        } else {
-            writeBase.write();
-        }
-        w.append(", '$.").append(escapeJSONFieldName(path.get(path.size() - 1))).append("') = 'null'");
+        writeBase.write();
+        w.append(", '");
+        writeJSONPath(w, path);
+        w.append("') = 'null'");
     }
 
     /** {@code json_type(slots, '$[0]') = 'null'}: one path, the index in it. */

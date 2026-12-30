@@ -205,7 +205,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeListIndex(StringBuilder w, SqlWriter writeArray, SqlWriter writeIndex) throws ConversionException {
         writeArray.write();
-        w.append("[OFFSET(");
+        w.append("[SAFE_OFFSET(");
         writeIndex.write();
         w.append(")]");
     }
@@ -213,7 +213,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeListIndexConst(StringBuilder w, SqlWriter writeArray, long index) throws ConversionException {
         writeArray.write();
-        w.append("[OFFSET(").append(index).append(")]");
+        w.append("[SAFE_OFFSET(").append(index).append(")]");
     }
 
     @Override

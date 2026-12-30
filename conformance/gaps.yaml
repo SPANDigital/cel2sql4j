@@ -16,10 +16,10 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.25.0 on every
-# dialect. The gaps that the sync to v0.25.0 found (JSON null with two values
-# that can be null, JSON null beside an operand that may be missing,
-# exists_one() over map()/filter() of a NULL list below the top, and the
-# PostgreSQL AS x(x) check and the Spark filter() accumulator name compared with
-# regard to case) are fixed.
+# There are no entries: cel2sql4j passes every case of suite v0.26.0 on every
+# dialect. The gaps that the sync to v0.26.0 found (BigQuery list indexes
+# without SAFE_OFFSET, nested JSON paths on SQLite and Spark, iteration variables
+# whose names differ only in case from a name read inside the comprehension, a
+# scalar element compared with a dyn value away from the top, Spark filter()
+# over the JSON-null forms, and OpenSearch comparing two NULL columns) are fixed.
 []
