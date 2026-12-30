@@ -1843,6 +1843,17 @@ public interface Dialect {
     /** Returns the maximum identifier length for this dialect. */
     int maxIdentifierLength();
 
+    /**
+     * The longest name, in characters, of a generated iteration variable (cel2sql-conformance
+     * SPEC.md, "JSON lists", "Two names that differ only in case, both read"), or 0 for no limit:
+     * the base of a longer name is truncated to leave room for its suffix. PostgreSQL 63 bytes
+     * (NAMEDATALEN - 1; a CEL identifier is ASCII, so bytes are characters), MySQL 256 for an
+     * alias, BigQuery 300 for a column name; SQLite, DuckDB and Spark none.
+     */
+    default int maxGeneratedNameLength() {
+        return 0;
+    }
+
     /** Validates a field name for this dialect. */
     void validateFieldName(String name) throws ConversionException;
 

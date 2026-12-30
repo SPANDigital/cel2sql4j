@@ -165,13 +165,13 @@ class Cel2SqlSparkTest {
                     "name = 'a' OR array_size(filter(string_list, x -> x = 'b')) = 1"),
             Arguments.of("map_filter_exists",
                     "string_list.map(x, x + \"!\").filter(y, y != \"a!\").exists(z, z == name)",
-                    "exists(filter(transform(string_list, x -> concat(x, '!')), y -> NOT (y <=> 'a!')), z -> z = name)"),
+                    "exists(filter(transform(string_list, x -> concat(x, '!')), y -> NOT (y <=> 'a!')), z -> z <=> name)"),
             Arguments.of("filter_map_all",
                     "scores.filter(s, s > 50).map(s, s * 2).all(t, t < age)",
-                    "forall(transform(filter(scores, s -> s > 50), s -> s * 2), t -> t < age)"),
+                    "forall(transform(aggregate(scores, CAST(array() AS ARRAY<BIGINT>), (__result__, s) -> CASE s > 50 WHEN TRUE THEN concat(__result__, array(s)) WHEN FALSE THEN __result__ END), s -> s * 2), t -> t < age)"),
             Arguments.of("negated_all",
                     "tags.exists(t, t == name) && !scores.all(s, s > 10)",
-                    "exists(tags, t -> t = name) AND NOT forall(scores, s -> s > 10)"),
+                    "exists(tags, t -> t <=> name) AND NOT forall(scores, s -> s > 10)"),
             Arguments.of("size_of_map",
                     "size(scores.map(s, s + 1)) == 3",
                     "array_size(transform(scores, s -> s + 1)) = 3")
@@ -190,7 +190,7 @@ class Cel2SqlSparkTest {
     void comprehensionBindsParametersInOrder() throws Exception {
         var ast = CelHelper.compile("scores.filter(s, s > 50).map(s, s * 2).all(t, t < age)");
         ConvertResult res = Cel2Sql.convertParameterized(ast, opts -> opts.withDialect(SPARK));
-        assertThat(res.sql()).isEqualTo("forall(transform(filter(scores, s -> s > ?), s -> s * ?), t -> t < age)");
+        assertThat(res.sql()).isEqualTo("forall(transform(aggregate(scores, CAST(array() AS ARRAY<BIGINT>), (__result__, s) -> CASE s > ? WHEN TRUE THEN concat(__result__, array(s)) WHEN FALSE THEN __result__ END), s -> s * ?), t -> t < age)");
         assertThat(res.parameters()).containsExactly(50L, 2L);
     }
 

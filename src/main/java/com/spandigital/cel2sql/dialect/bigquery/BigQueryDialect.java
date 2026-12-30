@@ -479,6 +479,12 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
 
     // --- Validation ---
 
+    /** {@inheritDoc} the documented limit for a column name. */
+    @Override
+    public int maxGeneratedNameLength() {
+        return 300;
+    }
+
     @Override
     public int maxIdentifierLength() {
         return BigQueryValidation.MAX_IDENTIFIER_LENGTH;

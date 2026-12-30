@@ -1342,13 +1342,15 @@ class Converter {
 
         // A column or an element of a list of scalars, whose NULL is CEL's null, compared with a
         // literal or another such value: != is null-safe wherever it is, and == below the top
-        // (SPEC.md, "NULL columns"), where FALSE and NULL do not select the same rows.
+        // (SPEC.md, "NULL columns"), where FALSE and NULL do not select the same rows. == of two
+        // such values is null-safe at the top too, since CEL's null == null is true: two columns,
+        // an element and a column, two elements (SPEC.md, "NULL columns").
         if (nullSafeOperands(lhs, rhs, !isEquals)) {
             SqlWriter writeLHS = () -> visitComparisonOperand(expr, lhs, true);
             SqlWriter writeRHS = () -> visitComparisonOperand(expr, rhs, false);
             boolean below = !isEquals || (dialect.nullSafeEqualsInConditionalOnly()
                     ? conditionalConditions.contains(expr.id())
-                    : !top);
+                    : !top || (isNullableColumn(lhs) && isNullableColumn(rhs)));
             if (below) {
                 // Beside an operand that CEL may reject, a lambda element's comparison is NULL
                 // where that operand fails: CASE WHEN F(e) THEN x <=> e END (SPEC.md,
@@ -5620,7 +5622,10 @@ class Converter {
             }
             case EXISTS_ONE -> {
                 CelExpr predicate = extractExistsOnePredicate(comp.loopStep());
-                if (jsonElementsOf(comp) != null) {
+                // The count is guarded wherever its predicate can be NULL where CEL fails, as a
+                // filter() is (predicateCannotBeNull), or reads a field of an element of a list of
+                // objects: filter() drops an element on which the predicate is NULL.
+                if (jsonElementsOf(comp) != null || !predicateCannotBeNull(predicate, iterVar)) {
                     boolean parens = notOperands.contains(id);
                     if (parens) {
                         str.append('(');
@@ -5680,12 +5685,14 @@ class Converter {
                     at[3] = str.length();
                     predicateTests[0] += failureTestsWritten - before;
                 }));
-                // filter() drops an element on which the predicate is NULL, where CEL fails: where
-                // the predicate has a failure test or a JSON-null form that is NULL for a missing
-                // key, or reads a field of an element of a list of objects, the filter is the
-                // single-pass aggregate() that is NULL unless the predicate is decided on every
-                // element (SPEC.md, "Comprehensions on Spark").
-                if (jsonElementsOf(comp) == null && predicateTests[0] == 0) {
+                // filter() drops an element on which the predicate is NULL, where CEL fails: unless
+                // the predicate cannot be NULL there (predicateCannotBeNull), and writes no failure
+                // test and no JSON-null form that is NULL for a missing key, and reads no field of
+                // an element of a list of objects, the filter is the single-pass aggregate() that
+                // is NULL unless the predicate is decided on every element (SPEC.md,
+                // "Comprehensions on Spark").
+                if (jsonElementsOf(comp) == null && predicateTests[0] == 0
+                        && predicateCannotBeNull(predicate, iterVar)) {
                     return;
                 }
                 String listSql = str.substring(at[0], at[1]);
@@ -5708,6 +5715,73 @@ class Converter {
             default -> throw new ConversionException(
                     ErrorMessages.UNSUPPORTED_COMPREHENSION, "unsupported comprehension pattern");
         }
+    }
+
+    /**
+     * Whether the predicate {@code p} of a Spark {@code filter()} or {@code exists_one()} over the
+     * element {@code iterVar} cannot be NULL where CEL fails (cel2sql-conformance SPEC.md,
+     * "Comprehensions on Spark"): a boolean literal; {@code ==} or {@code !=} whose operands are
+     * each a literal ({@code null} included), a column (a variable, or a field of a row-typed
+     * variable, {@link #isColumn}) or an element (the iteration variable of this or an enclosing
+     * comprehension of scalars); and {@code !}, {@code &&} and {@code ||} of these. Anything else,
+     * a bare boolean column and an ordering comparison included, may be NULL there. Decided on the
+     * form, not the data, by a walk of the predicate's logical operators with an explicit stack: it
+     * stops at the first other node, so it never descends into a nested comprehension, and the
+     * walks of nested comprehensions stay linear together.
+     */
+    private boolean predicateCannotBeNull(CelExpr p, String iterVar) {
+        Deque<CelExpr> pending = new ArrayDeque<>();
+        pending.push(p);
+        while (!pending.isEmpty()) {
+            CelExpr e = pending.pop();
+            if (isBoolLiteral(e)) {
+                continue;
+            }
+            if (e.getKind() != Kind.CALL) {
+                return false;
+            }
+            String fn = e.call().function();
+            List<CelExpr> args = e.call().args();
+            switch (fn) {
+                case LOGICAL_NOT, LOGICAL_AND, LOGICAL_OR -> args.forEach(pending::push);
+                case EQUALS, NOT_EQUALS -> {
+                    if (args.size() != 2 || !isPlainPredicateOperand(args.get(0), iterVar)
+                            || !isPlainPredicateOperand(args.get(1), iterVar)) {
+                        return false;
+                    }
+                }
+                default -> {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether {@code e} is an operand of {@code ==} or {@code !=} that keeps a Spark predicate
+     * from being NULL where CEL fails ({@link #predicateCannotBeNull}): a literal, an element (the
+     * iteration variable {@code iterVar}, or that of an enclosing comprehension, not of a list of
+     * objects whose fields it reads), or a column.
+     */
+    private boolean isPlainPredicateOperand(CelExpr e, String iterVar) {
+        if (e.getKind() == Kind.CONSTANT) {
+            return true;
+        }
+        if (e.getKind() == Kind.IDENT) {
+            String name = e.ident().name();
+            if (name.equals(iterVar)) {
+                return true;
+            }
+            if (iterVars.contains(name)) {
+                return !isJSONElementVar(name);
+            }
+        }
+        if (e.getKind() == Kind.SELECT && iterVar.equals(getRootIdentName(e))) {
+            // A field of the element: the element is not a column.
+            return false;
+        }
+        return isColumn(e);
     }
 
     /**
@@ -6209,6 +6283,13 @@ class Converter {
                 }
             }
             freeIdents().forEach(n -> names.add(asciiLower(n)));
+            // A variable is written with its column name (withColumnAliases), which is then a
+            // name of the SQL too (SPEC.md, "JSON lists", "Column names").
+            for (Map.Entry<String, String> alias : columnAliases.entrySet()) {
+                if (declaredVariables.contains(alias.getKey()) || freeIdents().contains(alias.getKey())) {
+                    names.add(asciiLower(alias.getValue()));
+                }
+            }
             takenVariableNames = names;
         }
         return takenVariableNames;
@@ -6235,11 +6316,18 @@ class Converter {
         Map<String, Set<String>> spellings = new HashMap<>();
         List<CelComprehension> comprehensions = new ArrayList<>();
         List<Long> comprehensionIds = new ArrayList<>();
-        Deque<CelExpr> todo = new ArrayDeque<>();
-        todo.push(expr);
+        // The iteration variables bound around each comprehension, innermost first: a name they
+        // bind is an element there, not a variable written by its column name.
+        List<IterScope> enclosing = new ArrayList<>();
+        Deque<Map.Entry<CelExpr, Optional<IterScope>>> todo = new ArrayDeque<>();
+        todo.push(Map.entry(expr, Optional.empty()));
         while (!todo.isEmpty()) {
-            CelExpr e = todo.pop();
+            Map.Entry<CelExpr, Optional<IterScope>> next = todo.pop();
+            CelExpr e = next.getKey();
+            Optional<IterScope> scope = next.getValue();
+            Optional<IterScope> bodyScope = scope;
             List<CelExpr> children = new ArrayList<>();
+            int bodyFrom = Integer.MAX_VALUE;
             switch (e.getKind()) {
                 case IDENT -> spellings.computeIfAbsent(asciiLower(e.ident().name()), k -> new java.util.HashSet<>())
                         .add(e.ident().name());
@@ -6258,27 +6346,37 @@ class Converter {
                     CelComprehension c = e.comprehension();
                     comprehensions.add(c);
                     comprehensionIds.add(e.id());
+                    enclosing.add(scope.orElse(null));
                     spellings.computeIfAbsent(asciiLower(c.iterVar()), k -> new java.util.HashSet<>()).add(c.iterVar());
+                    bodyScope = Optional.of(new IterScope(c.iterVar(), scope.orElse(null)));
                     children.add(c.iterRange());
                     children.add(c.accuInit());
+                    bodyFrom = children.size();
                     children.add(c.loopCondition());
                     children.add(c.loopStep());
                     children.add(c.result());
                 }
                 default -> { }
             }
-            // Pushed in reverse, so that the walk is in the order the expression is written.
+            // Pushed in reverse, so that the walk is in the order the expression is written. A
+            // comprehension's loop condition, step and result are in the scope of its variable.
             for (int i = children.size() - 1; i >= 0; i--) {
-                todo.push(children.get(i));
+                todo.push(Map.entry(children.get(i), i >= bodyFrom ? bodyScope : scope));
             }
         }
+        // The column names of the variables (withColumnAliases), in ASCII lower case: an
+        // iteration variable equal to one of them, exactly too, collides with that variable.
+        Set<String> aliasKeys = new java.util.HashSet<>();
+        columnAliases.values().forEach(v -> aliasKeys.add(asciiLower(v)));
+        int limit = dialect.maxGeneratedNameLength();
         Map<Long, String> renames = new HashMap<>();
         Set<String> taken = null;
         for (int i = 0; i < comprehensions.size(); i++) {
             CelComprehension c = comprehensions.get(i);
             String name = c.iterVar();
             String key = asciiLower(name);
-            if (spellings.get(key).size() < 2 || !readsOtherSpelling(c, name, key)) {
+            if ((spellings.get(key).size() < 2 && !aliasKeys.contains(key))
+                    || !readsOtherSpelling(c, name, key, enclosing.get(i))) {
                 continue;
             }
             if (taken == null) {
@@ -6289,8 +6387,14 @@ class Converter {
                 }
             }
             String generated = null;
+            // A name longer than the dialect's limit has its base truncated to leave room for the
+            // suffix; a CEL identifier is ASCII, so it is cut at a character (SPEC.md, "JSON
+            // lists"). A shortened name must still be free, else the next suffix is tried.
             for (int n = 1; generated == null || taken.contains(asciiLower(generated)); n++) {
-                generated = name + "_" + n;
+                String suffix = "_" + n;
+                String base = limit > 0 && name.length() + suffix.length() > limit
+                        ? name.substring(0, Math.max(0, limit - suffix.length())) : name;
+                generated = base + suffix;
             }
             taken.add(asciiLower(generated));
             renames.put(comprehensionIds.get(i), generated);
@@ -6304,17 +6408,38 @@ class Converter {
     /**
      * Whether the loop condition, step or result of {@code c} reads a name other than its
      * iteration variable {@code name} that equals it ignoring ASCII case ({@code key}): one that no
-     * comprehension inside binds, other than the accumulator.
+     * comprehension inside binds, other than the accumulator. A variable written with a column
+     * name (withColumnAliases) is compared by that name, ignoring ASCII case and exactly too
+     * (SPEC.md, "JSON lists", "Column names").
      */
-    private boolean readsOtherSpelling(CelComprehension c, String name, String key) {
+    private boolean readsOtherSpelling(CelComprehension c, String name, String key, IterScope enclosing) {
         for (CelExpr part : List.of(c.loopCondition(), c.loopStep(), c.result())) {
             for (String read : referencedNames(part, false)) {
-                if (!read.equals(name) && !read.equals(c.accuVar()) && asciiLower(read).equals(key)) {
+                if (read.equals(name) || read.equals(c.accuVar())) {
+                    continue;
+                }
+                // An outer element is written by its own name; a variable by its column name.
+                String column = columnAliases.isEmpty() || IterScope.binds(enclosing, read)
+                        ? null : columnAliases.get(read);
+                if (asciiLower(column != null ? column : read).equals(key)) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    /** An iteration variable in scope, and the scope around its comprehension (null at the top). */
+    private record IterScope(String name, IterScope parent) {
+        /** Whether {@code scope} or a scope around it binds {@code name}. */
+        static boolean binds(IterScope scope, String name) {
+            for (IterScope s = scope; s != null; s = s.parent) {
+                if (s.name.equals(name)) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /**

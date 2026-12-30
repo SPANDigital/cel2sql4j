@@ -97,12 +97,17 @@ class Cel2SqlConformanceV026FormsTest {
             .isEqualTo("EXISTS (SELECT 1 FROM UNNEST(string_list) AS x WHERE " + p + ")");
     }
 
-    /** The constant JSON-null form keeps a plain filter() on Spark (the suite names only the two other forms). */
+    /**
+     * The constant JSON-null form, NULL for a missing key, takes the strict aggregate() on Spark
+     * (suite v0.27.0, json/json_null_filter_constant_missing_key); before v0.27.0 it kept filter().
+     */
     @Test
-    void sparkFilterOverConstantFormStaysPlain() throws Exception {
+    void sparkFilterOverConstantFormIsStrict() throws Exception {
         assertThat(convert("string_list.filter(x, slots[0] != \"a\").size() == 0", SPARK))
-            .isEqualTo("array_size(filter(string_list, x -> CASE WHEN is_variant_null(variant_get(parse_json(slots), "
-                + "'$[0]')) THEN TRUE ELSE get_json_object(slots, '$[0]') != 'a' END)) = 0");
+            .isEqualTo("array_size(aggregate(string_list, CAST(array() AS ARRAY<STRING>), (__result__, x) -> CASE "
+                + "CASE WHEN is_variant_null(variant_get(parse_json(slots), '$[0]')) THEN TRUE ELSE "
+                + "get_json_object(slots, '$[0]') != 'a' END WHEN TRUE THEN concat(__result__, array(x)) "
+                + "WHEN FALSE THEN __result__ END)) = 0");
     }
 
     /** OpenSearch refuses == and != of two columns wherever they are. */
