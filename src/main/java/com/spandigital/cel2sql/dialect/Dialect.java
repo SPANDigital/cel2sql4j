@@ -229,6 +229,16 @@ public interface Dialect {
     }
 
     /**
+     * Whether {@code ==} and {@code !=} of two columns have a form (SPEC.md, "NULL columns"). The
+     * default is true. OpenSearch answers false: {@code NOT name = mark} selects a document with
+     * neither field, where CEL's {@code null != null} is false, and {@code name = mark} misses it,
+     * where {@code null == null} is true.
+     */
+    default boolean supportsTwoColumnEquality() {
+        return true;
+    }
+
+    /**
      * Whether membership of a NULL column in a literal list is already false, so that below the
      * top it needs no {@code CASE WHEN x IS NULL THEN FALSE ELSE ... END}
      * (cel2sql-conformance SPEC.md, "NULL columns"): MySQL's

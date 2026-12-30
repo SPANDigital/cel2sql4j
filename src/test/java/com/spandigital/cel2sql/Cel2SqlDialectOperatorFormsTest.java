@@ -220,7 +220,7 @@ class Cel2SqlDialectOperatorFormsTest {
             Arguments.of("name.split(\" \", 1)[0] == \"a\"", "DuckDB", DUCKDB,
                 "(CASE WHEN name IS NOT NULL THEN [name] END)[1] = 'a'"),
             Arguments.of("name.split(\" \", 1)[0] == \"a\"", "BigQuery", BQ,
-                "(CASE WHEN name IS NOT NULL THEN [name] END)[OFFSET(0)] = 'a'"),
+                "(CASE WHEN name IS NOT NULL THEN [name] END)[SAFE_OFFSET(0)] = 'a'"),
             Arguments.of("name.split(\" \", 1)[0] == \"a\"", "Spark", SPARK,
                 "get((CASE WHEN name IS NOT NULL THEN array(name) END), 0) = 'a'"),
             Arguments.of("name.split(\" \", 2)[1] == \"a\"", "Spark", SPARK,

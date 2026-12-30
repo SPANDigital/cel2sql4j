@@ -207,6 +207,10 @@ class Converter {
     // ========================================================================
 
     private final CelAbstractSyntaxTree ast;
+    // The expression written: ast's, with each iteration variable that names, without regard to
+    // case, a name read inside its comprehension renamed (renameCaseCollidingIterVars). Node ids,
+    // and so the types of ast, are kept.
+    private final CelExpr root;
     private final StringBuilder str = new StringBuilder();
     private final Map<String, Schema> schemas;
     private final Logger logger;
@@ -267,8 +271,9 @@ class Converter {
     // The ids of the list concatenations that are operands of a concatenation guarded by its NULL
     // test (Dialect.concatenationTakesNullAsEmpty), which tests their operands already.
     private final Set<Long> guardedConcatOperands = new java.util.HashSet<>();
-    // How many Spark failure tests F(e) have been written (elementFailureTest), so that a filter()
-    // can tell whether its predicate has one.
+    // How many Spark failure tests F(e) (elementFailureTest), and JSON-null forms that are NULL
+    // for a missing key (writeTwoNullableEquality, writeJSONNullGuarded beside an operand that may
+    // fail), have been written, so that a filter() can tell whether its predicate can fail.
     private int failureTestsWritten;
     /**
      * True while an operand of integer {@code /} or {@code %}, or the argument of
@@ -316,6 +321,7 @@ class Converter {
         this.declaredVariables = options.variables();
         // paramCount is incremented before use, so start one below the configured index.
         this.paramCount = options.paramStartIndex() - 1;
+        this.root = renameCaseCollidingIterVars(ast.getExpr());
     }
 
     // ========================================================================
@@ -326,9 +332,9 @@ class Converter {
      * Converts the AST to a SQL string.
      */
     String convert() throws ConversionException {
-        wholeExpr = ast.getExpr();
-        topExprs.add(ast.getExpr().id());
-        visitPredicate(ast.getExpr());
+        wholeExpr = root;
+        topExprs.add(root.id());
+        visitPredicate(root);
         // checkLimits runs as each node is entered, so the last term written, a long literal
         // for one, is checked here (cel2sql-conformance SPEC.md, "Limits").
         checkOutputLength();
@@ -348,7 +354,7 @@ class Converter {
      */
     List<IndexRecommendation> collectIndexRecommendations(IndexAdvisor advisor) {
         Map<String, IndexRecommendation> recommendations = new HashMap<>();
-        analyzeExpr(ast.getExpr(), advisor, recommendations);
+        analyzeExpr(root, advisor, recommendations);
         return List.copyOf(recommendations.values());
     }
 
@@ -1285,6 +1291,13 @@ class Converter {
             return;
         }
 
+        // Two columns: a missing field on either side cannot be told from a value where the
+        // dialect has no null-safe form for them (SPEC.md, "NULL columns"), wherever it is.
+        if (!dialect.supportsTwoColumnEquality() && isColumn(lhs) && isColumn(rhs)) {
+            throw unsupportedFeature("comparing two columns by == or != is not supported by the "
+                    + dialect.name() + " dialect");
+        }
+
         // Handle boolean comparisons: IS TRUE / IS NOT TRUE / IS FALSE / IS NOT FALSE
         boolean top = topExprs.contains(expr.id());
         if (isBoolLiteral(rhs) || isBoolLiteral(lhs)) {
@@ -1417,6 +1430,15 @@ class Converter {
             return false;
         }
         return isFieldOfRowVariable(expr);
+    }
+
+    /**
+     * Whether {@code expr} is a column ({@link #isNullableColumn}) and not the element of a
+     * comprehension: a variable of the environment or a field of a row-typed variable.
+     */
+    private boolean isColumn(CelExpr expr) {
+        return isNullableColumn(expr)
+                && !(expr.getKind() == Kind.IDENT && iterVars.contains(expr.ident().name()));
     }
 
     /**
@@ -1737,6 +1759,8 @@ class Converter {
         str.append("CASE WHEN ");
         writeDynNullTest(value, false);
         if (present != null) {
+            // NULL where the key is missing: a predicate that can fail inside a Spark filter().
+            failureTestsWritten++;
             str.append(" AND ");
             notAtStart(present);
             // The operand is written twice, so a chain of them doubles the output at each step:
@@ -1824,6 +1848,8 @@ class Converter {
      */
     private void writeTwoNullableEquality(CelExpr expr, CelExpr lhs, CelExpr rhs, boolean isEquals)
             throws ConversionException {
+        // NULL where a key is missing: a predicate that can fail inside a Spark filter().
+        failureTestsWritten++;
         str.append("CASE WHEN ");
         notAtStart(() -> {
             writeNullTestOf(expr, lhs);
@@ -5235,6 +5261,67 @@ class Converter {
     }
 
     /**
+     * Whether the predicate of a comprehension over a list of scalars ({@link #jsonElementsOf} is
+     * null) can be NULL where CEL fails as one that reads a field of an element can (SPEC.md,
+     * "Elements that lack a field"): it compares the element with a dyn JSON value
+     * ({@link #isDynJSONValue}) by {@code ==} or {@code !=}, which takes the form for two values
+     * that can be null, NULL where the value is missing. A comprehension inside the predicate that
+     * binds the same name hides the element.
+     */
+    private boolean comparesElementWithDynValue(CelComprehension comp) {
+        return jsonElementsOf(comp) == null && comparesWithDynValue(comp.loopStep(), comp.iterVar());
+    }
+
+    /**
+     * Whether {@code expr} holds {@code name == v} or {@code name != v} of a dyn JSON value
+     * {@code v} where {@code name} is not hidden. Walked without recursion.
+     */
+    private boolean comparesWithDynValue(CelExpr expr, String name) {
+        Deque<CelExpr> todo = new ArrayDeque<>();
+        todo.push(expr);
+        while (!todo.isEmpty()) {
+            CelExpr e = todo.pop();
+            switch (e.getKind()) {
+                case CALL -> {
+                    CelCall call = e.call();
+                    if ((EQUALS.equals(call.function()) || NOT_EQUALS.equals(call.function()))
+                            && call.args().size() == 2) {
+                        CelExpr a = call.args().get(0);
+                        CelExpr b = call.args().get(1);
+                        if ((isIdentNamed(a, name) && isDynJSONValue(b)) || (isIdentNamed(b, name) && isDynJSONValue(a))) {
+                            return true;
+                        }
+                    }
+                    call.target().ifPresent(todo::push);
+                    call.args().forEach(todo::push);
+                }
+                case SELECT -> todo.push(e.select().operand());
+                case LIST -> e.list().elements().forEach(todo::push);
+                case MAP -> e.map().entries().forEach(en -> {
+                    todo.push(en.key());
+                    todo.push(en.value());
+                });
+                case STRUCT -> e.struct().entries().forEach(en -> todo.push(en.value()));
+                case COMPREHENSION -> {
+                    CelComprehension c = e.comprehension();
+                    todo.push(c.iterRange());
+                    if (!c.iterVar().equals(name) && !c.accuVar().equals(name)) {
+                        todo.push(c.loopCondition());
+                        todo.push(c.loopStep());
+                        todo.push(c.result());
+                    }
+                }
+                default -> { }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isIdentNamed(CelExpr expr, String name) {
+        return expr.getKind() == Kind.IDENT && expr.ident().name().equals(name);
+    }
+
+    /**
      * True for the range of a comprehension that is an array held in JSON: a list-typed one
      * ({@link #isJSONArrayValue}), or a value reached through a JSON column or variable whose
      * CEL type is {@code dyn} ({@code product.metadata.labels}). A comprehension can range only
@@ -5420,9 +5507,10 @@ class Converter {
      * where the element lacks the field, {@code exists()} away from the top is
      * {@code TRUE IN (SELECT p FROM <source>)} and {@code all()} always
      * {@code FALSE NOT IN (SELECT p FROM <source>)}: SQL's {@code IN} is NULL where no element
-     * decides and one is NULL, as CEL fails there. Over a list read from a JSON key
-     * ({@link #isJSONKeyList}), NULL where the key is missing, {@code all()}, and {@code exists()}
-     * away from the top, are guarded: {@code CASE WHEN <list> IS NOT NULL THEN ... END}. The
+     * decides and one is NULL, as CEL fails there. So too over a list of scalars whose predicate
+     * compares the element with a dyn value ({@link #comparesElementWithDynValue}). Over a list
+     * read from a JSON key ({@link #isJSONKeyList}), NULL where the key is missing, {@code all()},
+     * and {@code exists()} away from the top, are guarded: {@code CASE WHEN <list> IS NOT NULL THEN ... END}. The
      * operand of {@code NOT} is then parenthesized.</p>
      *
      * <p>Where {@link Dialect#anyOfSubqueryNeedsTruthTest} (MySQL), an {@code IN} form is written
@@ -5435,7 +5523,7 @@ class Converter {
         String iterVar = comp.iterVar();
         CelExpr predicate = extractComprehensionPredicate(comp.loopCondition(), comp.loopStep());
         boolean top = !isAll && topExprs.contains(id);
-        boolean anyOf = !top && jsonElementsOf(comp) != null;
+        boolean anyOf = !top && (jsonElementsOf(comp) != null || comparesElementWithDynValue(comp));
         // Over a map() or filter() the guard is that of the list it reads, whose subquery gives
         // no rows for a NULL list (SPEC.md, "Missing keys and JSON null").
         CelExpr guardList = rangeSourceList(iterRange);
@@ -5593,9 +5681,10 @@ class Converter {
                     predicateTests[0] += failureTestsWritten - before;
                 }));
                 // filter() drops an element on which the predicate is NULL, where CEL fails: where
-                // the predicate has a failure test, or reads a field of an element of a list of
-                // objects, the filter is the single-pass aggregate() that is NULL unless the
-                // predicate is decided on every element (SPEC.md, "Comprehensions on Spark").
+                // the predicate has a failure test or a JSON-null form that is NULL for a missing
+                // key, or reads a field of an element of a list of objects, the filter is the
+                // single-pass aggregate() that is NULL unless the predicate is decided on every
+                // element (SPEC.md, "Comprehensions on Spark").
                 if (jsonElementsOf(comp) == null && predicateTests[0] == 0) {
                     return;
                 }
@@ -5673,7 +5762,7 @@ class Converter {
     private Set<String> resultLikeNames() {
         if (resultLikeNames == null) {
             Set<String> names = new java.util.HashSet<>();
-            for (String name : referencedNames(ast.getExpr(), true)) {
+            for (String name : referencedNames(root, true)) {
                 if (RESULT_LIKE.matcher(name).matches()) {
                     names.add(name);
                 }
@@ -5788,7 +5877,7 @@ class Converter {
             writeNullableListGuard(guardList);
             str.append(" THEN ");
         }
-        if (jsonElementsOf(comp) != null) {
+        if (jsonElementsOf(comp) != null || comparesElementWithDynValue(comp)) {
             str.append("(SELECT CASE WHEN COUNT(*) = COUNT(");
             visitSelectedPredicate(iterVar, predicate);
             str.append(") THEN COUNT(CASE WHEN ");
@@ -6100,6 +6189,16 @@ class Converter {
                 return true;
             }
         }
+        return takenVariableNames().contains(key);
+    }
+
+    /**
+     * The names of the variables of the environment, in ASCII lower case, as
+     * {@link #namesVariable} counts them: the expression's own ({@link #freeIdents}) and, where
+     * {@code ConvertOptions.withVariables} names the variables, those, the JSON variables and the
+     * row-typed variables of the schemas.
+     */
+    private Set<String> takenVariableNames() {
         if (takenVariableNames == null) {
             Set<String> names = new java.util.HashSet<>();
             if (!declaredVariables.isEmpty()) {
@@ -6112,7 +6211,186 @@ class Converter {
             freeIdents().forEach(n -> names.add(asciiLower(n)));
             takenVariableNames = names;
         }
-        return takenVariableNames.contains(key);
+        return takenVariableNames;
+    }
+
+    /**
+     * {@code expr} with each iteration variable that equals, ignoring ASCII case and not exactly,
+     * a name referenced inside its comprehension (in its loop condition, step or result, any
+     * comprehension within them included: an outer iteration variable or a variable of the
+     * environment) renamed to the first free generated name, {@code y_1}, {@code y_2}, ...
+     * (SPEC.md, "JSON lists", "Two names that differ only in case, both read"). A name is free
+     * when it equals, ignoring ASCII case, no variable of the environment
+     * ({@link #takenVariableNames}), no iteration variable of the expression and no name
+     * generated before it, in the order the comprehensions are written. SQLite resolves table
+     * aliases, and PostgreSQL, DuckDB, BigQuery and Spark column or lambda names, without regard
+     * to case, so the CEL names would be one name there. The rename is of the CEL variable, its
+     * references in the body and its binding, so every dialect writes the new name everywhere.
+     *
+     * <p>Walked once without recursion; a comprehension's body is searched again only where its
+     * variable has another spelling in the expression, and the tree is rebuilt only where a
+     * variable is renamed. Node ids are kept.</p>
+     */
+    private CelExpr renameCaseCollidingIterVars(CelExpr expr) {
+        Map<String, Set<String>> spellings = new HashMap<>();
+        List<CelComprehension> comprehensions = new ArrayList<>();
+        List<Long> comprehensionIds = new ArrayList<>();
+        Deque<CelExpr> todo = new ArrayDeque<>();
+        todo.push(expr);
+        while (!todo.isEmpty()) {
+            CelExpr e = todo.pop();
+            List<CelExpr> children = new ArrayList<>();
+            switch (e.getKind()) {
+                case IDENT -> spellings.computeIfAbsent(asciiLower(e.ident().name()), k -> new java.util.HashSet<>())
+                        .add(e.ident().name());
+                case SELECT -> children.add(e.select().operand());
+                case CALL -> {
+                    e.call().target().ifPresent(children::add);
+                    children.addAll(e.call().args());
+                }
+                case LIST -> children.addAll(e.list().elements());
+                case MAP -> e.map().entries().forEach(en -> {
+                    children.add(en.key());
+                    children.add(en.value());
+                });
+                case STRUCT -> e.struct().entries().forEach(en -> children.add(en.value()));
+                case COMPREHENSION -> {
+                    CelComprehension c = e.comprehension();
+                    comprehensions.add(c);
+                    comprehensionIds.add(e.id());
+                    spellings.computeIfAbsent(asciiLower(c.iterVar()), k -> new java.util.HashSet<>()).add(c.iterVar());
+                    children.add(c.iterRange());
+                    children.add(c.accuInit());
+                    children.add(c.loopCondition());
+                    children.add(c.loopStep());
+                    children.add(c.result());
+                }
+                default -> { }
+            }
+            // Pushed in reverse, so that the walk is in the order the expression is written.
+            for (int i = children.size() - 1; i >= 0; i--) {
+                todo.push(children.get(i));
+            }
+        }
+        Map<Long, String> renames = new HashMap<>();
+        Set<String> taken = null;
+        for (int i = 0; i < comprehensions.size(); i++) {
+            CelComprehension c = comprehensions.get(i);
+            String name = c.iterVar();
+            String key = asciiLower(name);
+            if (spellings.get(key).size() < 2 || !readsOtherSpelling(c, name, key)) {
+                continue;
+            }
+            if (taken == null) {
+                freeIdents = referencedNames(expr, false);
+                taken = new java.util.HashSet<>(takenVariableNames());
+                for (CelComprehension each : comprehensions) {
+                    taken.add(asciiLower(each.iterVar()));
+                }
+            }
+            String generated = null;
+            for (int n = 1; generated == null || taken.contains(asciiLower(generated)); n++) {
+                generated = name + "_" + n;
+            }
+            taken.add(asciiLower(generated));
+            renames.put(comprehensionIds.get(i), generated);
+        }
+        if (renames.isEmpty()) {
+            return expr;
+        }
+        return renameIterVars(expr, Map.of(), renames);
+    }
+
+    /**
+     * Whether the loop condition, step or result of {@code c} reads a name other than its
+     * iteration variable {@code name} that equals it ignoring ASCII case ({@code key}): one that no
+     * comprehension inside binds, other than the accumulator.
+     */
+    private boolean readsOtherSpelling(CelComprehension c, String name, String key) {
+        for (CelExpr part : List.of(c.loopCondition(), c.loopStep(), c.result())) {
+            for (String read : referencedNames(part, false)) {
+                if (!read.equals(name) && !read.equals(c.accuVar()) && asciiLower(read).equals(key)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@code e} with the iteration variable of each comprehension in {@code renames}, by id,
+     * renamed, in its binding and in every reference to it; {@code scope} maps the names of the
+     * renamed variables in scope to their new names. Run only where a variable is renamed.
+     */
+    private static CelExpr renameIterVars(CelExpr e, Map<String, String> scope, Map<Long, String> renames) {
+        switch (e.getKind()) {
+            case IDENT -> {
+                String to = scope.get(e.ident().name());
+                return to == null ? e : CelExpr.ofIdent(e.id(), to);
+            }
+            case SELECT -> {
+                CelSelect sel = e.select();
+                return CelExpr.ofSelect(e.id(), renameIterVars(sel.operand(), scope, renames), sel.field(),
+                        sel.testOnly());
+            }
+            case CALL -> {
+                CelCall call = e.call();
+                ImmutableList.Builder<CelExpr> args = ImmutableList.builder();
+                for (CelExpr arg : call.args()) {
+                    args.add(renameIterVars(arg, scope, renames));
+                }
+                return CelExpr.ofCall(e.id(), call.target().map(t -> renameIterVars(t, scope, renames)),
+                        call.function(), args.build());
+            }
+            case LIST -> {
+                ImmutableList.Builder<CelExpr> elements = ImmutableList.builder();
+                for (CelExpr element : e.list().elements()) {
+                    elements.add(renameIterVars(element, scope, renames));
+                }
+                return CelExpr.ofList(e.id(), elements.build(), e.list().optionalIndices());
+            }
+            case MAP -> {
+                ImmutableList.Builder<CelMap.Entry> entries = ImmutableList.builder();
+                for (CelMap.Entry en : e.map().entries()) {
+                    entries.add(CelExpr.ofMapEntry(en.id(), renameIterVars(en.key(), scope, renames),
+                            renameIterVars(en.value(), scope, renames), en.optionalEntry()));
+                }
+                return CelExpr.ofMap(e.id(), entries.build());
+            }
+            case STRUCT -> {
+                ImmutableList.Builder<CelStruct.Entry> entries = ImmutableList.builder();
+                for (CelStruct.Entry en : e.struct().entries()) {
+                    entries.add(CelExpr.ofStructEntry(en.id(), en.fieldKey(),
+                            renameIterVars(en.value(), scope, renames), en.optionalEntry()));
+                }
+                return CelExpr.ofStruct(e.id(), e.struct().messageName(), entries.build());
+            }
+            case COMPREHENSION -> {
+                CelComprehension c = e.comprehension();
+                CelExpr range = renameIterVars(c.iterRange(), scope, renames);
+                CelExpr init = renameIterVars(c.accuInit(), scope, renames);
+                Map<String, String> inner = new HashMap<>(scope);
+                inner.remove(c.accuVar());
+                CelExpr result = renameIterVars(c.result(), inner, renames);
+                String iterVar = renames.getOrDefault(e.id(), c.iterVar());
+                if (iterVar.equals(c.iterVar())) {
+                    inner.remove(c.iterVar());
+                } else {
+                    inner.put(c.iterVar(), iterVar);
+                }
+                if (!c.iterVar2().isEmpty()) {
+                    inner.remove(c.iterVar2());
+                }
+                CelExpr condition = renameIterVars(c.loopCondition(), inner, renames);
+                CelExpr step = renameIterVars(c.loopStep(), inner, renames);
+                return e.toBuilder().setComprehension(c.toBuilder()
+                        .setIterVar(iterVar).setIterRange(range).setAccuInit(init)
+                        .setLoopCondition(condition).setLoopStep(step).setResult(result).build()).build();
+            }
+            default -> {
+                return e;
+            }
+        }
     }
 
     /** {@code name} with {@code A} to {@code Z} turned to {@code a} to {@code z}, and nothing else. */
@@ -6137,7 +6415,7 @@ class Converter {
      */
     private Set<String> freeIdents() {
         if (freeIdents == null) {
-            freeIdents = referencedNames(ast.getExpr(), false);
+            freeIdents = referencedNames(root, false);
         }
         return freeIdents;
     }

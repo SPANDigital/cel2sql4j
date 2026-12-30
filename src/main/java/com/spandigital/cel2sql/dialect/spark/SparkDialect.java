@@ -241,6 +241,26 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     }
 
     /**
+     * A path of several keys is one path, {@code get_json_object(x, '$.a.b')} (cel2sql-conformance
+     * SPEC.md, "JSON lists"): nested, the outer call reads the inner one's JSON string as JSON, so
+     * a field under a string would be found where CEL fails.
+     */
+    @Override
+    public void writeJSONPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException("a JSON path needs at least one key");
+        }
+        w.append("get_json_object(");
+        writeBase.write();
+        w.append(", '$");
+        for (String key : path) {
+            w.append('.').append(escapeJSONFieldName(key));
+        }
+        w.append("')");
+    }
+
+    /**
      * {@code array_contains(json_object_keys(x), 'k')}: {@code json_object_keys} lists the keys of
      * the outermost object, a key whose value is JSON null among them, so the test tells such a key
      * from a missing one, where {@code get_json_object(x, '$.k') IS NOT NULL} is false for both

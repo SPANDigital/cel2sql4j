@@ -114,13 +114,13 @@ class Cel2SqlArrayTest {
             Arguments.of("(string_list + [\"b\"])[0] == \"a\"", "DuckDB", DUCKDB,
                 "(string_list || ['b'])[1] = 'a'"),
             Arguments.of("(string_list + [\"b\"])[0] == \"a\"", "BigQuery", BQ,
-                "(string_list || ['b'])[OFFSET(0)] = 'a'"));
+                "(string_list || ['b'])[SAFE_OFFSET(0)] = 'a'"));
     }
 
     static Stream<Arguments> validLargeIndexes() {
         return Stream.of(
             Arguments.of("PostgreSQL", PG, "string_list[9223372036854775807] = 'a'"),
             Arguments.of("DuckDB", DUCKDB, "string_list[9223372036854775807] = 'a'"),
-            Arguments.of("BigQuery", BQ, "string_list[OFFSET(9223372036854775806)] = 'a'"));
+            Arguments.of("BigQuery", BQ, "string_list[SAFE_OFFSET(9223372036854775806)] = 'a'"));
     }
 }
