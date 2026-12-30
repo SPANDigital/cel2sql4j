@@ -86,7 +86,8 @@ public final class Suite {
         List<String> requires,
         Map<String, String> variables,
         List<String> functions,
-        Map<String, List<Map<String, String>>> schemas
+        Map<String, List<Map<String, String>>> schemas,
+        Map<String, String> columnAliases
     ) {}
 
     /** One entry of {@code gaps.yaml}. */
@@ -303,7 +304,8 @@ public final class Suite {
                 stringList(m.get("requires"), where + ": requires"),
                 stringMap(m.get("variables"), where + ": variables"),
                 stringList(m.get("functions"), where + ": functions"),
-                schemas));
+                schemas,
+                stringMap(m.get("column_aliases"), where + ": column_aliases")));
         });
         return out;
     }

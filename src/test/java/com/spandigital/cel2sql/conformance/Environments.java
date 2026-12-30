@@ -43,11 +43,12 @@ public final class Environments {
      * and every variable, to name to {@code ConvertOptions.withVariables}.
      */
     public record Built(CelCompiler compiler, Map<String, Schema> schemas, List<String> jsonVariables,
-                        List<String> variables) {
+                        List<String> variables, Map<String, String> columnAliases) {
 
         /**
          * The library's default options plus what the environment itself consists of: the
-         * dialect, the schemas, the JSON variables and the names of all its variables. SPEC.md counts naming the map variables
+         * dialect, the schemas, the JSON variables, the names of all its variables and its column
+         * aliases. SPEC.md counts naming the map variables
          * as part of building the environment, not as a departure from the default options.
          */
         public ConvertOptions options(Dialect dialect) {
@@ -60,6 +61,11 @@ public final class Environments {
             }
             if (!variables.isEmpty()) {
                 opts.withVariables(variables.toArray(String[]::new));
+            }
+            if (!columnAliases.isEmpty()) {
+                // The environment's column_aliases, as they stand (SPEC.md, "Column aliases"); the
+                // type checker and the options above keep the CEL names.
+                opts.withColumnAliases(columnAliases);
             }
             return opts;
         }
@@ -181,7 +187,7 @@ public final class Environments {
                     SimpleType.STRING, ListType.create(SimpleType.DYN))));
         }
         return new Built(builder.build(), schemas, List.copyOf(jsonVariables),
-            List.copyOf(spec.variables().keySet()));
+            List.copyOf(spec.variables().keySet()), java.util.Collections.unmodifiableMap(new LinkedHashMap<>(spec.columnAliases())));
     }
 
     /** Maps a neutral type name from the suite to a cel-java type. */
