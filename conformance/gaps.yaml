@@ -16,12 +16,9 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# The sync to suite v0.28.0 found these: a loop variable is held to MySQL's and
-# Spark's column-name limits (64 and 128) instead of the dialect's alias limit
-# (SPEC.md, "Identifier length").
-- id: comprehensions/loop_variable_past_mysql_column_limit
-  dialects: [mysql]
-  reason: 'mysql: sql: conversion failed: Invalid field name (field name "label_whose_name_is_one_hundred_characters_long_past_the_limit_of_sixty_four_that_mysql_sets_columns" exceeds MySQL maximum identifier length of 64 characters)'
-- id: json/loop_variable_case_past_spark_128
-  dialects: [mysql, spark]
-  reason: 'mysql: sql: conversion failed: Invalid field name (field name "label_whose_name_is_one_hundred_and_fifty_characters_long_past_the_limit_of_one_hundred_and_twenty_eight_that_a_library_took_spark_to_set_on_its_names_1" exceeds MySQL maximum identifier length of 64 characters) | spark: sql: conversion failed: Invalid field name (field name length 152 exceeds Spark limit of 128)'
+# There are no entries: cel2sql4j passes every case of suite v0.28.0 on every
+# dialect. The gaps that the sync to v0.28.0 found (a loop variable held to
+# MySQL's and Spark's column-name limits, 64 and 128, instead of the dialect's
+# alias limit) are fixed.
+[]
+

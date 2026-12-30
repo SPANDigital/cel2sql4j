@@ -716,6 +716,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         MySqlValidation.validateFieldName(name);
     }
 
+    /** {@inheritDoc} MySQL's limit for an alias, 256, not the 64 of a column name. */
+    @Override
+    public void validateLoopVariableName(String name) throws ConversionException {
+        MySqlValidation.validateFieldName(name, maxGeneratedNameLength());
+    }
+
     @Override
     public Set<String> reservedKeywords() {
         return MySqlValidation.getReservedKeywords();

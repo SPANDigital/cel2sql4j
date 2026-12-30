@@ -303,14 +303,23 @@ final class MySqlValidation {
      *                             or is a reserved keyword
      */
     static void validateFieldName(String name) throws ConversionException {
+        validateFieldName(name, MAX_IDENTIFIER_LENGTH);
+    }
+
+    /**
+     * Validates a name held to {@code maxLength} characters instead of the column-name limit:
+     * a loop variable is an alias, so its limit is 256 (cel2sql-conformance SPEC.md, "Limits",
+     * "Identifier length").
+     */
+    static void validateFieldName(String name, int maxLength) throws ConversionException {
         if (name == null || name.isEmpty()) {
             throw ConversionException.of("field name cannot be empty",
                     "field name cannot be empty");
         }
-        if (name.length() > MAX_IDENTIFIER_LENGTH) {
+        if (name.length() > maxLength) {
             String detail = String.format(
                     "field name \"%s\" exceeds MySQL maximum identifier length of %d characters",
-                    name, MAX_IDENTIFIER_LENGTH);
+                    name, maxLength);
             throw ConversionException.of("Invalid field name", detail);
         }
         if (!FIELD_NAME_PATTERN.matcher(name).matches()) {

@@ -1844,11 +1844,13 @@ public interface Dialect {
     int maxIdentifierLength();
 
     /**
-     * The longest name, in characters, of a generated iteration variable (cel2sql-conformance
-     * SPEC.md, "JSON lists", "Two names that differ only in case, both read"), or 0 for no limit:
-     * the base of a longer name is truncated to leave room for its suffix. PostgreSQL 63 bytes
-     * (NAMEDATALEN - 1; a CEL identifier is ASCII, so bytes are characters), MySQL 256 for an
-     * alias, BigQuery 300 for a column name; SQLite, DuckDB and Spark none.
+     * The dialect's limit, in characters, for an alias, which is what a loop variable is written
+     * as (a table alias, a {@code _t(x)} column alias or a lambda variable, never a table column),
+     * or 0 for no limit (cel2sql-conformance SPEC.md, "Limits", "Identifier length"). It holds a
+     * CEL loop variable ({@link #validateLoopVariableName}) and a generated one ("JSON lists",
+     * "Two names that differ only in case, both read"), whose base is truncated to leave room for
+     * its suffix. PostgreSQL 63 bytes (NAMEDATALEN - 1; a CEL identifier is ASCII, so bytes are
+     * characters), MySQL 256, BigQuery 300; SQLite, DuckDB and Spark none.
      */
     default int maxGeneratedNameLength() {
         return 0;
@@ -1856,6 +1858,17 @@ public interface Dialect {
 
     /** Validates a field name for this dialect. */
     void validateFieldName(String name) throws ConversionException;
+
+    /**
+     * Validates the name of a loop variable: the rules of {@link #validateFieldName}, but held to
+     * the alias limit ({@link #maxGeneratedNameLength}) instead of the column-name limit
+     * (cel2sql-conformance SPEC.md, "Limits", "Identifier length"). The default is
+     * {@code validateFieldName}, for a dialect whose two limits agree (PostgreSQL's 63 bytes, so a
+     * CEL name past it fails with {@code invalid-field-name}; BigQuery's 300; none elsewhere).
+     */
+    default void validateLoopVariableName(String name) throws ConversionException {
+        validateFieldName(name);
+    }
 
     /** Returns the set of reserved SQL keywords for this dialect. */
     Set<String> reservedKeywords();

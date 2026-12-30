@@ -670,6 +670,12 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         SparkValidation.validateFieldName(name);
     }
 
+    /** {@inheritDoc} A lambda variable has no length limit, unlike a column name's 128. */
+    @Override
+    public void validateLoopVariableName(String name) throws ConversionException {
+        SparkValidation.validateFieldName(name, maxGeneratedNameLength());
+    }
+
     @Override
     public Set<String> reservedKeywords() {
         return SparkValidation.getReservedKeywords();
