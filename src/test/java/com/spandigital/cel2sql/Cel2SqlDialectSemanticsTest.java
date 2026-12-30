@@ -136,8 +136,10 @@ class Cel2SqlDialectSemanticsTest {
             c("name != suffix", "MySQL", MYSQL, "NOT (name <=> suffix)"),
             c("name != suffix", "SQLite", SQLITE, "name IS NOT suffix"),
             c("!(name == suffix)", "PostgreSQL", PG, "NOT (name IS NOT DISTINCT FROM suffix)"),
-            // At the top == keeps its form.
-            c("name == suffix", "PostgreSQL", PG, "name = suffix"),
+            // At the top == of two columns is null-safe too (suite v0.27.0): null == null is true.
+            c("name == suffix", "PostgreSQL", PG, "name IS NOT DISTINCT FROM suffix"),
+            // A column and a literal keep = at the top.
+            c("name == 'a'", "PostgreSQL", PG, "name = 'a'"),
             // Any other expression is NULL only where CEL fails, and keeps the plain operators.
             c("size(name) != 3", "PostgreSQL", PG, "LENGTH(name) != 3"),
             c("!(size(name) == 3)", "PostgreSQL", PG, "NOT (LENGTH(name) = 3)"),
@@ -997,15 +999,19 @@ class Cel2SqlDialectSemanticsTest {
         assertThat(convert("!tags.exists(x, [1].all(x, x == age + 1))", SPARK))
             .isEqualTo("NOT exists(tags, x -> forall(array(1), x -> CASE WHEN age + 1 IS NOT NULL THEN x <=> age + 1 END))");
         // At the top the rule holds in no lambda, and a filter() lambda inside an exists() at the
-        // top is not under it.
+        // top is not under it. Its predicate compares with a call, which may fail, so the filter()
+        // is the strict aggregate() (suite v0.27.0).
         assertThat(convert("tags.exists(x, tags.filter(y, y == x + \"!\").size() > 0)", SPARK))
-            .isEqualTo("exists(tags, x -> array_size(filter(tags, y -> y = concat(x, '!'))) > 0)");
+            .isEqualTo("exists(tags, x -> array_size(aggregate(tags, CAST(array() AS ARRAY<STRING>), (__result__, y) -> "
+                + "CASE y = concat(x, '!') WHEN TRUE THEN concat(__result__, array(y)) WHEN FALSE THEN __result__ END)) > 0)");
         // Inside an exists() away from the top every lambda is, an outer element included.
         assertThat(convert("!tags.exists(x, tags.exists(y, x == y + \"!\"))", SPARK))
             .isEqualTo("NOT exists(tags, x -> exists(tags, y -> CASE WHEN concat(y, '!') IS NOT NULL "
                 + "THEN x <=> concat(y, '!') END))");
         assertThat(convert("!tags.filter(t, !(name == t + \"!\")).exists(name, name == \"a\")", SPARK))
-            .isEqualTo("NOT exists(filter(tags, t -> NOT (name = concat(t, '!'))), name -> name <=> 'a')");
+            .isEqualTo("NOT exists(aggregate(tags, CAST(array() AS ARRAY<STRING>), (__result__, t) -> CASE "
+                + "NOT (name = concat(t, '!')) WHEN TRUE THEN concat(__result__, array(t)) WHEN FALSE THEN __result__ END), "
+                + "name -> name <=> 'a')");
     }
 
     /** Spark: array_size(...) = 1 of exists_one() is parenthesized wherever it is an operand. */

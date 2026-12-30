@@ -562,6 +562,12 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
 
     // --- Validation ---
 
+    /** {@inheritDoc} NAMEDATALEN - 1, in bytes; a CEL identifier is ASCII. */
+    @Override
+    public int maxGeneratedNameLength() {
+        return 63;
+    }
+
     @Override
     public int maxIdentifierLength() {
         return PostgresValidation.MAX_IDENTIFIER_LENGTH;

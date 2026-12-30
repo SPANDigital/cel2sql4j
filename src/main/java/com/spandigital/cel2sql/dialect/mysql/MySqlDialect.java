@@ -700,6 +700,12 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     // --- Validation ---
 
+    /** {@inheritDoc} the documented limit for an alias. */
+    @Override
+    public int maxGeneratedNameLength() {
+        return 256;
+    }
+
     @Override
     public int maxIdentifierLength() {
         return MySqlValidation.MAX_IDENTIFIER_LENGTH;
