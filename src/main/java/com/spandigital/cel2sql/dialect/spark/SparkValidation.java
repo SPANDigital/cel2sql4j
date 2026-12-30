@@ -47,16 +47,25 @@ final class SparkValidation {
     private SparkValidation() {}
 
     static void validateFieldName(String name) throws ConversionException {
+        validateFieldName(name, MAX_IDENTIFIER_LENGTH);
+    }
+
+    /**
+     * Validates a name held to {@code maxLength} characters, 0 for no limit: a loop variable is a
+     * lambda variable or an alias, which Spark does not limit (cel2sql-conformance SPEC.md,
+     * "Limits", "Identifier length").
+     */
+    static void validateFieldName(String name, int maxLength) throws ConversionException {
         if (name == null || name.isEmpty()) {
             throw new ConversionException(
                     "Invalid field name",
                     "field name cannot be empty");
         }
-        if (name.length() > MAX_IDENTIFIER_LENGTH) {
+        if (maxLength > 0 && name.length() > maxLength) {
             throw new ConversionException(
                     "Invalid field name",
                     String.format(java.util.Locale.ROOT, "field name length %d exceeds Spark limit of %d",
-                            name.length(), MAX_IDENTIFIER_LENGTH));
+                            name.length(), maxLength));
         }
         if (!FIELD_NAME_PATTERN.matcher(name).matches()) {
             throw new ConversionException(

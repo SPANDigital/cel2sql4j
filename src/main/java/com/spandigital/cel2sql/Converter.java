@@ -805,7 +805,8 @@ class Converter {
                     "date part " + name + " is only valid as the unit of interval()");
         }
         if (iterVars.contains(name)) {
-            dialect.validateFieldName(name);
+            // A loop variable is an alias, held to the dialect's alias limit (SPEC.md, "Limits").
+            dialect.validateLoopVariableName(name);
             dialect.writeComprehensionElement(str, name);
             return;
         }
@@ -4892,6 +4893,9 @@ class Converter {
                 str.append(constant ^ negated ? "TRUE" : "FALSE");
                 return;
             }
+            // The binding is written even where the body never reads it, so it meets the alias
+            // limit too (SPEC.md, "Limits", "Identifier length").
+            dialect.validateLoopVariableName(comp.iterVar());
 
             if (dialect.existsAsFieldPredicate()) {
                 if (kind != ComprehensionKind.EXISTS) {
