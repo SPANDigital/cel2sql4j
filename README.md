@@ -628,10 +628,11 @@ database. The suite's `SPEC.md` defines the format and what a runner must do.
 
 | Path | Contents |
 |---|---|
-| `conformance/cases/`, `environments.yaml`, `fixtures/` | A verbatim copy of the suite. Never edited here. |
+| `conformance/cases/`, `environments.yaml`, `fixtures/`, `SPEC.md` | A verbatim copy of the suite. Never edited here. |
 | `conformance/VERSION` | The suite tag or commit that copy was taken from. |
 | `conformance/gaps.yaml` | The cases cel2sql4j is known to fail, each with the reason. |
 | `scripts/sync-conformance.sh [ref]` | Replaces the copy with the suite at `ref` (default: the ref in `VERSION`). |
+| `scripts/sync-reserved-words.sh` | Regenerates each dialect's reserved words (`src/main/resources/.../dialect/reserved-words/`) from the appendix "Reserved words" of `conformance/SPEC.md`; `ReservedWordsSpecTest` fails when they differ. |
 
 ```bash
 ./gradlew test --tests "*ConformanceTest*"                 # SQL text, parameters and errors, all dialects
@@ -651,7 +652,7 @@ loaded into it, and a query that the SQL plugin runs only on its legacy engine f
 
 ## Contributing
 
-Issues and pull requests are welcome on [GitHub](https://github.com/SPANDigital/cel2sql4j). Run `./gradlew build` and `./gradlew integrationTest` before opening a pull request (see [Building from Source](#building-from-source) and [Conformance suite](#conformance-suite)). `conformance/cases/`, `environments.yaml` and `fixtures/` are a copy of the suite and are never edited here: if a case looks wrong, report it to [cel2sql-conformance](https://github.com/SPANDigital/cel2sql-conformance).
+Issues and pull requests are welcome on [GitHub](https://github.com/SPANDigital/cel2sql4j). Run `./gradlew build` and `./gradlew integrationTest` before opening a pull request (see [Building from Source](#building-from-source) and [Conformance suite](#conformance-suite)). `conformance/cases/`, `environments.yaml`, `fixtures/` and `SPEC.md` are a copy of the suite and are never edited here: if a case looks wrong, report it to [cel2sql-conformance](https://github.com/SPANDigital/cel2sql-conformance).
 
 ## The cel2sql family
 
@@ -665,7 +666,7 @@ cel2sql is implemented in five languages. Every implementation converts CEL to S
 | .NET | [Cel2Sql.NET](https://github.com/SPANDigital/Cel2Sql.NET) | `Cel2Sql` (not yet on NuGet) | build from source |
 | Rust | [cel2sql-rs](https://github.com/SPANDigital/cel2sql-rs) | [`cel2sql`](https://crates.io/crates/cel2sql) | `cargo add cel2sql` |
 
-This library pins suite [v0.29.0](https://github.com/SPANDigital/cel2sql-conformance/releases/tag/v0.29.0) in `conformance/VERSION` and passes every case. See how every implementation does on each case on the [parity page](https://spandigital.github.io/cel2sql-conformance/parity.html), and this library's known gaps in [`conformance/gaps.yaml`](conformance/gaps.yaml).
+This library pins suite [v0.30.0](https://github.com/SPANDigital/cel2sql-conformance/releases/tag/v0.30.0) in `conformance/VERSION` and passes every case. See how every implementation does on each case on the [parity page](https://spandigital.github.io/cel2sql-conformance/parity.html), and this library's known gaps in [`conformance/gaps.yaml`](conformance/gaps.yaml).
 
 ## License
 
