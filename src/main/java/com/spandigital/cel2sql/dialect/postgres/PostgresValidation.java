@@ -1,9 +1,8 @@
 package com.spandigital.cel2sql.dialect.postgres;
 
+import com.spandigital.cel2sql.dialect.ReservedWords;
 import com.spandigital.cel2sql.error.ConversionException;
 
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -19,108 +18,13 @@ final class PostgresValidation {
     /** Pattern for valid PostgreSQL identifiers: starts with letter or underscore, then alphanumeric or underscore. */
     private static final Pattern FIELD_NAME_PATTERN = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]*$");
 
-    /**
-     * Set of PostgreSQL reserved SQL keywords (lowercased).
-     * These cannot be used as unquoted identifiers.
-     */
-    private static final Set<String> RESERVED_SQL_KEYWORDS;
+    private static final String DIALECT = "postgresql";
 
-    static {
-        Set<String> keywords = new HashSet<>();
-        keywords.add("all");
-        keywords.add("analyse");
-        keywords.add("analyze");
-        keywords.add("and");
-        keywords.add("any");
-        keywords.add("array");
-        keywords.add("as");
-        keywords.add("asc");
-        keywords.add("asymmetric");
-        keywords.add("both");
-        keywords.add("case");
-        keywords.add("cast");
-        keywords.add("check");
-        keywords.add("collate");
-        keywords.add("column");
-        keywords.add("constraint");
-        keywords.add("create");
-        keywords.add("cross");
-        keywords.add("current_catalog");
-        keywords.add("current_date");
-        keywords.add("current_role");
-        keywords.add("current_time");
-        keywords.add("current_timestamp");
-        keywords.add("current_user");
-        keywords.add("default");
-        keywords.add("deferrable");
-        keywords.add("desc");
-        keywords.add("distinct");
-        keywords.add("do");
-        keywords.add("else");
-        keywords.add("end");
-        keywords.add("except");
-        keywords.add("false");
-        keywords.add("fetch");
-        keywords.add("for");
-        keywords.add("foreign");
-        keywords.add("from");
-        keywords.add("grant");
-        keywords.add("group");
-        keywords.add("having");
-        keywords.add("in");
-        keywords.add("initially");
-        keywords.add("inner");
-        keywords.add("intersect");
-        keywords.add("into");
-        keywords.add("is");
-        keywords.add("join");
-        keywords.add("leading");
-        keywords.add("left");
-        keywords.add("like");
-        keywords.add("limit");
-        keywords.add("localtime");
-        keywords.add("localtimestamp");
-        keywords.add("natural");
-        keywords.add("not");
-        keywords.add("null");
-        keywords.add("offset");
-        keywords.add("on");
-        keywords.add("only");
-        keywords.add("or");
-        keywords.add("order");
-        keywords.add("outer");
-        keywords.add("overlaps");
-        keywords.add("placing");
-        keywords.add("primary");
-        keywords.add("references");
-        keywords.add("returning");
-        keywords.add("right");
-        keywords.add("select");
-        keywords.add("session_user");
-        keywords.add("similar");
-        keywords.add("some");
-        keywords.add("symmetric");
-        keywords.add("table");
-        keywords.add("then");
-        keywords.add("to");
-        keywords.add("trailing");
-        keywords.add("true");
-        keywords.add("union");
-        keywords.add("unique");
-        keywords.add("user");
-        keywords.add("using");
-        keywords.add("variadic");
-        keywords.add("when");
-        keywords.add("where");
-        keywords.add("window");
-        keywords.add("with");
-        keywords.add("alter");
-        keywords.add("delete");
-        keywords.add("drop");
-        keywords.add("insert");
-        keywords.add("update");
-        RESERVED_SQL_KEYWORDS = Collections.unmodifiableSet(keywords);
-    }
+    /**
+     * The dialect's reserved words, lowercased: the list in the conformance suite's SPEC.md,
+     * appendix "Reserved words" ({@link ReservedWords}).
+     */
+    private static final Set<String> RESERVED_SQL_KEYWORDS = ReservedWords.load(DIALECT);
 
     private PostgresValidation() {
         // utility class

@@ -242,13 +242,13 @@ class OpenSearchDialectTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"host", "message", "nested", "score", "_id"})
+    @ValueSource(strings = {"host", "message", "nested", "hour", "timestamp", "_id"})
     void validateFieldNameAccepts(String name) {
         assertThatCode(() -> d.validateFieldName(name)).doesNotThrowAnyException();
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"select", "timestamp", "SELECT", "bad-name", "", "1abc"})
+    @ValueSource(strings = {"select", "score", "Score", "SELECT", "bad-name", "", "1abc"})
     void validateFieldNameRejects(String name) {
         assertThatThrownBy(() -> d.validateFieldName(name)).isInstanceOf(ConversionException.class);
     }
