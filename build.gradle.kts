@@ -31,7 +31,7 @@ dependencies {
     api("dev.cel:compiler:0.14.0")
     api("dev.cel:runtime:0.14.0")
     implementation("com.google.guava:guava:33.8.0-jre")
-    implementation("org.slf4j:slf4j-api:2.0.18")
+    implementation("org.slf4j:slf4j-api:2.0.20")
 
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
