@@ -47,7 +47,7 @@ dependencies {
     "integrationTestImplementation"("org.postgresql:postgresql:42.7.13")
     "integrationTestImplementation"("com.mysql:mysql-connector-j:9.7.0")
     "integrationTestImplementation"("org.xerial:sqlite-jdbc:3.53.2.1")
-    "integrationTestImplementation"("org.duckdb:duckdb_jdbc:1.5.5.1")
+    "integrationTestImplementation"("org.duckdb:duckdb_jdbc:2.0.1.0")
 }
 
 tasks.test {
