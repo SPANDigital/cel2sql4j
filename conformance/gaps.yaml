@@ -16,8 +16,49 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.29.0 on every
-# dialect. The sync to v0.29.0 (loop variables checked where they are bound,
-# read or not, and the alias-limit edges) found no gap.
-[]
-
+# The sync to suite v0.30.0 found these: comprehensions over an empty literal
+# list are folded before their loop variable's name is checked, size() of
+# map()/filter() of [] is not written as 0, and the per-dialect reserved-word
+# lists differ from SPEC.md's appendix "Reserved words".
+- id: basic/field_named_hour
+  dialects: [spark, opensearch]
+  reason: 'spark: sql: conversion failed: Invalid field name (field name ''hour'' is a reserved SQL keyword and cannot be used without quoting) | opensearch: the same'
+- id: basic/field_named_score
+  dialects: [opensearch]
+  reason: 'opensearch: convert succeeded, want failure; got: score = 7'
+- id: comprehensions/empty_list_all_reserved_loop_variable
+  dialects: [postgresql, spark]
+  reason: 'postgresql: convert succeeded, want failure; got: TRUE AND age > 40 | spark: the same'
+- id: comprehensions/empty_list_exists_one_loop_variable_past_postgresql_limit
+  dialects: [postgresql]
+  reason: 'postgresql: convert succeeded, want failure; got: FALSE OR age > 40'
+- id: comprehensions/empty_list_exists_reserved_loop_variable
+  dialects: [postgresql, spark]
+  reason: 'postgresql: convert succeeded, want failure; got: FALSE OR age > 40 | spark: the same'
+- id: comprehensions/empty_list_filter_loop_variable_past_postgresql_limit
+  dialects: [mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'duckdb: sql: text differs; want: 0 = 0 AND age > 40; got: COALESCE(array_length(ARRAY(SELECT loop_variable_of_64_characters_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx FROM UNNEST([]::TEXT[]) AS _t(loop_variable_of_64_characters_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx) WHERE loop_variable_of_64_characters_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx IS DISTINCT FROM ''a'')), 0) = 0 AND age > 40 | mysql, sqlite, bigquery, spark: the same subquery or filter() over a typed empty array | opensearch: sql: conversion failed: Unsupported dialect feature (unsupported dialect feature: array length (OpenSearch SQL))'
+- id: comprehensions/empty_list_map_reserved_loop_variable
+  dialects: [mysql, sqlite, duckdb, bigquery, opensearch]
+  reason: 'duckdb: sql: text differs; want: 0 = 0 AND age > 40; got: COALESCE(array_length(ARRAY(SELECT user || ''!'' FROM UNNEST([]::TEXT[]) AS _t(user))), 0) = 0 AND age > 40 | mysql, sqlite, bigquery: the same subquery over a typed empty array | opensearch: sql: conversion failed: Unsupported dialect feature (unsupported dialect feature: array length (OpenSearch SQL))'
+- id: comprehensions/reserved_word_hour_loop_variable
+  dialects: [spark, opensearch]
+  reason: 'spark: sql: conversion failed: Invalid field name (field name ''hour'' is a reserved SQL keyword and cannot be used without quoting) | opensearch: the same'
+- id: comprehensions/reserved_word_lateral_loop_variable
+  dialects: [postgresql]
+  reason: 'postgresql: convert succeeded, want failure; got: EXISTS (SELECT 1 FROM UNNEST(string_list) AS lateral WHERE lateral = ''b'')'
+- id: comprehensions/reserved_word_qualify_loop_variable
+  dialects: [mysql, duckdb, bigquery]
+  reason: 'duckdb: convert succeeded, want failure; got: EXISTS (SELECT 1 FROM UNNEST(string_list) AS _t(qualify) WHERE qualify = ''b'') | mysql, bigquery: the same'
+- id: comprehensions/reserved_word_score_loop_variable
+  dialects: [opensearch]
+  reason: 'opensearch: convert succeeded, want failure; got: string_list = ''b'''
+- id: comprehensions/reserved_word_system_user_loop_variable
+  dialects: [postgresql]
+  reason: 'postgresql: convert succeeded, want failure; got: EXISTS (SELECT 1 FROM UNNEST(string_list) AS system_user WHERE system_user = ''b'')'
+- id: comprehensions/reserved_word_update_loop_variable
+  dialects: [postgresql, spark]
+  reason: 'postgresql: sql: conversion failed: Invalid field name (field name "update" is a reserved SQL keyword and cannot be used without quoting) | spark: the same'
+- id: comprehensions/unread_loop_variable_reserved_on_opensearch
+  dialects: [spark, opensearch]
+  reason: 'spark: sql: conversion failed: Invalid field name (field name ''month'' is a reserved SQL keyword and cannot be used without quoting) | opensearch: the same'
