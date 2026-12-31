@@ -2553,6 +2553,7 @@ class Converter {
             // JSON null, which no test of the field tells from a missing key (SPEC.md, "Missing
             // keys and JSON null").
             CelExpr elem = expr.call().args().get(0);
+            checkEmptyListNames(expr.call().args().get(1));
             if (isDynJSONValue(elem)) {
                 throw unsupportedFeature("the " + dialect.name() + " dialect cannot tell a JSON null from a "
                         + "missing key");
@@ -2564,6 +2565,7 @@ class Converter {
         Boolean constant = constantCondition(expr);
         if (constant != null) {
             // A constant condition is negated as the other constant.
+            checkConstantNames(expr);
             dialect.writeConstantCondition(str, !constant);
             return;
         }
@@ -2933,6 +2935,7 @@ class Converter {
         // the top, visitPredicate has written it already. Away from the top a JSON value that may
         // be missing is not: CEL fails on it ("Missing keys and JSON null").
         if (isEmptyListValue(collection)) {
+            checkEmptyListNames(collection);
             if (!top && isJSONValueElement(elem)) {
                 str.append("CASE WHEN ");
                 visitInElement(expr, elem);
@@ -3484,9 +3487,12 @@ class Converter {
         CelExpr target = withoutEmptyListOperands(written);
         CelType targetType = getType(target);
 
-        if (target.getKind() == Kind.LIST && target.list().elements().isEmpty()) {
+        if (isEmptyListValue(target)) {
             // The length of an empty literal list is the number 0, on every dialect: PostgreSQL
-            // cannot type ARRAY[], and OpenSearch has no array length.
+            // cannot type ARRAY[], and OpenSearch has no array length. So is the length of map()
+            // or filter() of one, once its iteration variables have passed the rules for a name
+            // (SPEC.md, "Empty lists", "Names come first").
+            checkEmptyListNames(target);
             str.append('0');
             return;
         }
@@ -4890,6 +4896,7 @@ class Converter {
             // where one is a condition, visitPredicate has written it already.
             Boolean constant = emptyListComprehensionValue(comp);
             if (constant != null) {
+                checkConstantNames(expr);
                 str.append(constant ^ negated ? "TRUE" : "FALSE");
                 return;
             }
@@ -6971,6 +6978,7 @@ class Converter {
     private void visitPredicate(CelExpr expr) throws ConversionException {
         Boolean constant = conditionConstant(expr);
         if (constant != null) {
+            checkConstantNames(expr);
             dialect.writeConstantCondition(str, constant);
             return;
         }
@@ -7035,6 +7043,44 @@ class Converter {
             case ALL -> true;
             default -> null;
         };
+    }
+
+    /**
+     * Checks the names of a constant condition ({@link #constantCondition}) before it is written:
+     * the iteration variables of {@code exists()}, {@code exists_one()} or {@code all()} over an
+     * empty list, and of the {@code map()} and {@code filter()} that make the empty list, as of
+     * {@code x in [].map(y, ...)}. Whether an expression converts does not depend on whether its
+     * list is empty (SPEC.md, "Empty lists", "Names come first"). A boolean literal has none.
+     */
+    private void checkConstantNames(CelExpr expr) throws ConversionException {
+        switch (expr.getKind()) {
+            case COMPREHENSION -> checkEmptyListNames(expr);
+            case CALL -> {
+                CelCall call = expr.call();
+                if ((IN.equals(call.function()) || OLD_IN.equals(call.function())) && call.args().size() == 2) {
+                    checkEmptyListNames(call.args().get(1));
+                }
+            }
+            default -> { }
+        }
+    }
+
+    /**
+     * Checks the iteration variables of the comprehensions of an empty list value
+     * ({@link #isEmptyListValue}) or of a comprehension over one, outermost first, against the
+     * rules for a loop variable's name ({@link Dialect#validateLoopVariableName}). Linear in the
+     * chain, which the expression's depth limit bounds.
+     */
+    private void checkEmptyListNames(CelExpr written) throws ConversionException {
+        CelExpr expr = withoutEmptyListOperands(written);
+        while (expr.getKind() == Kind.COMPREHENSION) {
+            CelComprehension comp = expr.comprehension();
+            dialect.validateLoopVariableName(comp.iterVar());
+            if (!comp.iterVar2().isEmpty()) {
+                dialect.validateLoopVariableName(comp.iterVar2());
+            }
+            expr = withoutEmptyListOperands(comp.iterRange());
+        }
     }
 
     /**

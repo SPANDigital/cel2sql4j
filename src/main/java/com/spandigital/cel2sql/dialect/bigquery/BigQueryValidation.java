@@ -1,9 +1,8 @@
 package com.spandigital.cel2sql.dialect.bigquery;
 
+import com.spandigital.cel2sql.dialect.ReservedWords;
 import com.spandigital.cel2sql.error.ConversionException;
 
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -19,111 +18,13 @@ final class BigQueryValidation {
     /** Pattern for valid BigQuery identifiers: starts with letter or underscore, then alphanumeric or underscore. */
     private static final Pattern FIELD_NAME_PATTERN = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]*$");
 
-    /**
-     * Set of BigQuery reserved SQL keywords (lowercased).
-     * These cannot be used as unquoted identifiers.
-     */
-    private static final Set<String> RESERVED_SQL_KEYWORDS;
+    private static final String DIALECT = "bigquery";
 
-    static {
-        Set<String> keywords = new HashSet<>();
-        keywords.add("all");
-        keywords.add("and");
-        keywords.add("any");
-        keywords.add("array");
-        keywords.add("as");
-        keywords.add("asc");
-        keywords.add("assert_rows_modified");
-        keywords.add("at");
-        keywords.add("between");
-        keywords.add("by");
-        keywords.add("case");
-        keywords.add("cast");
-        keywords.add("collate");
-        keywords.add("contains");
-        keywords.add("create");
-        keywords.add("cross");
-        keywords.add("cube");
-        keywords.add("current");
-        keywords.add("default");
-        keywords.add("define");
-        keywords.add("desc");
-        keywords.add("distinct");
-        keywords.add("else");
-        keywords.add("end");
-        keywords.add("enum");
-        keywords.add("escape");
-        keywords.add("except");
-        keywords.add("exclude");
-        keywords.add("exists");
-        keywords.add("extract");
-        keywords.add("false");
-        keywords.add("fetch");
-        keywords.add("following");
-        keywords.add("for");
-        keywords.add("from");
-        keywords.add("full");
-        keywords.add("group");
-        keywords.add("grouping");
-        keywords.add("groups");
-        keywords.add("hash");
-        keywords.add("having");
-        keywords.add("if");
-        keywords.add("ignore");
-        keywords.add("in");
-        keywords.add("inner");
-        keywords.add("intersect");
-        keywords.add("interval");
-        keywords.add("into");
-        keywords.add("is");
-        keywords.add("join");
-        keywords.add("lateral");
-        keywords.add("left");
-        keywords.add("like");
-        keywords.add("limit");
-        keywords.add("lookup");
-        keywords.add("merge");
-        keywords.add("natural");
-        keywords.add("new");
-        keywords.add("no");
-        keywords.add("not");
-        keywords.add("null");
-        keywords.add("nulls");
-        keywords.add("of");
-        keywords.add("on");
-        keywords.add("or");
-        keywords.add("order");
-        keywords.add("outer");
-        keywords.add("over");
-        keywords.add("partition");
-        keywords.add("preceding");
-        keywords.add("proto");
-        keywords.add("range");
-        keywords.add("recursive");
-        keywords.add("respect");
-        keywords.add("right");
-        keywords.add("rollup");
-        keywords.add("rows");
-        keywords.add("select");
-        keywords.add("set");
-        keywords.add("some");
-        keywords.add("struct");
-        keywords.add("tablesample");
-        keywords.add("then");
-        keywords.add("to");
-        keywords.add("treat");
-        keywords.add("true");
-        keywords.add("unbounded");
-        keywords.add("union");
-        keywords.add("unnest");
-        keywords.add("using");
-        keywords.add("when");
-        keywords.add("where");
-        keywords.add("window");
-        keywords.add("with");
-        keywords.add("within");
-        RESERVED_SQL_KEYWORDS = Collections.unmodifiableSet(keywords);
-    }
+    /**
+     * The dialect's reserved words, lowercased: the list in the conformance suite's SPEC.md,
+     * appendix "Reserved words" ({@link ReservedWords}).
+     */
+    private static final Set<String> RESERVED_SQL_KEYWORDS = ReservedWords.load(DIALECT);
 
     private BigQueryValidation() {
         // utility class

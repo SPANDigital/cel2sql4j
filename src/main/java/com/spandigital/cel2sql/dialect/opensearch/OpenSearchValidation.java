@@ -1,5 +1,6 @@
 package com.spandigital.cel2sql.dialect.opensearch;
 
+import com.spandigital.cel2sql.dialect.ReservedWords;
 import com.spandigital.cel2sql.error.ConversionException;
 
 import java.util.Set;
@@ -21,28 +22,13 @@ final class OpenSearchValidation {
      */
     private static final Pattern FIELD_NAME_PATTERN = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]*$");
 
+    private static final String DIALECT = "opensearch";
+
     /**
-     * The keywords of the OpenSearch SQL grammar ({@code OpenSearchSQLLexer.g4}) that cannot be
-     * used as a bare identifier. The grammar's {@code keywordsCanBeId} rule lets function names
-     * such as {@code nested}, {@code score}, {@code query} and words such as {@code host} or
-     * {@code message} be used as field names, so those are deliberately absent.
+     * The dialect's reserved words, lowercased: the list in the conformance suite's SPEC.md,
+     * appendix "Reserved words" ({@link ReservedWords}).
      */
-    private static final Set<String> RESERVED_SQL_KEYWORDS = Set.of(
-            "all", "and", "as", "asc", "between",
-            "boolean", "by", "case", "cast", "cross",
-            "date", "datetime", "day", "delete", "desc",
-            "describe", "distinct", "double", "else", "end",
-            "escape", "exists", "false", "first", "float",
-            "from", "group", "having", "hour", "in",
-            "inner", "int", "integer", "interval", "is",
-            "join", "last", "left", "like", "limit",
-            "long", "match", "microsecond", "minus", "minute",
-            "missing", "month", "natural", "not", "null",
-            "nulls", "on", "or", "order", "outer",
-            "over", "partition", "quarter", "regexp", "right",
-            "second", "select", "show", "string", "then",
-            "time", "timestamp", "true", "union", "using",
-            "week", "when", "where", "year");
+    private static final Set<String> RESERVED_SQL_KEYWORDS = ReservedWords.load(DIALECT);
 
     private OpenSearchValidation() {}
 
