@@ -310,7 +310,7 @@ and JSON null"):
 
 | CEL | PostgreSQL output |
 |---|---|
-| `!("new" in product.metadata.labels)` | `NOT (CASE WHEN product.metadata->'labels' IS NOT NULL THEN 'new' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->'labels'))) END)` |
+| `!("new" in product.metadata.labels)` | `NOT (CASE jsonb_typeof(product.metadata->'labels') WHEN 'array' THEN COALESCE('new' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->'labels'))), FALSE) WHEN 'object' THEN product.metadata->'labels'->'new' IS NOT NULL END)` (a `dyn` value may be a list or an object) |
 | `product.metadata.labels.all(l, l != "new")` | `CASE WHEN product.metadata->'labels' IS NOT NULL THEN NOT EXISTS (...) END` |
 | `!(page.title in [])` | `NOT (CASE WHEN page->>'title' IS NOT NULL THEN FALSE END)` |
 | `!product.items.exists(i, i.qty > 5)` | `NOT (TRUE IN (SELECT (i->>'qty')::numeric > 5 FROM jsonb_array_elements(product.items) AS i))` |
@@ -477,7 +477,7 @@ something else there:
 | `size(matrix)` (a `list<list<string>>`) | PostgreSQL, BigQuery | `COALESCE(ARRAY_LENGTH(matrix, 1), CARDINALITY(matrix))`; `ConversionException` on BigQuery | `CARDINALITY` counts every element of a 2-D array; BigQuery has no array of arrays |
 | `string_uint_map.big == 9223372036854775809u` (a JSON uint) | all | `CAST(x->>'big' AS NUMERIC)` (PostgreSQL, BigQuery, with `NUMERIC '…'` literals above 2^63 - 1), `UNSIGNED` (MySQL), `UBIGINT` (DuckDB), `DECIMAL(20, 0)` (Spark); `ConversionException` on SQLite and OpenSearch | A uint may exceed a signed 64-bit integer and a double rounds it. `/` is `DIV(a, b)` on PostgreSQL and refused on Spark, whose `div` of a `DECIMAL` wraps around |
 | `duration("90m").getMinutes()`, `(updated_at - created_at).getHours()` | all | `TRUNC(EXTRACT(EPOCH FROM d) / 60)` (PostgreSQL), `epoch_us(d) // 60000000` (DuckDB), `DIV(UNIX_MICROS(TIMESTAMP_MICROS(0) + d), 60000000)` (BigQuery), `unix_micros(timestamp_micros(0) + d) div 60000000` (Spark); `ConversionException` on MySQL, SQLite, OpenSearch | A duration's accessor is its total, truncated toward zero, not a field: `EXTRACT(MINUTE …)` of 90 minutes is 30. Up to cel2sql4j 0.21.x it was `EXTRACT`; up to suite v0.22 DuckDB's was `TRUNC(EXTRACT(EPOCH FROM d) / 60)`, whose seconds lose precision (1001ms gave 1000) |
-| `doc.labels[0]` (a list in JSON) | all but OpenSearch | `doc->'labels'->>0`, `doc->>'$.labels[0]'`, `json_extract(doc, '$.labels[0]')`, `(doc->'labels'->>0)`, `JSON_VALUE(doc, '$.labels[0]')`, `get_json_object(doc, '$.labels[0]')` | The index is a step of the JSON path |
+| `doc.labels[0]` (a list in JSON) | all but OpenSearch | `CASE WHEN jsonb_typeof(doc->'labels') = 'array' THEN doc->'labels'->>0 END`, `CASE WHEN JSON_TYPE(doc->'$.labels') = 'ARRAY' THEN doc->>'$.labels[0]' END`, `json_extract(doc, '$.labels[0]')`, `(doc->'labels'->>0)`, `JSON_VALUE(doc, '$.labels[0]')`, `get_json_object(doc, '$.labels[0]')` | The index is a step of the JSON path. An index reads only a list: PostgreSQL's `jsonb` and MySQL read a scalar or an object at an index, so they test the list first (suite v0.34.0). A negative, fractional or too-large literal index reads nothing and is written `NULL`; a computed index is bounded, `CASE WHEN i BETWEEN 0 AND 2147483647 THEN i END` |
 | `active == !adult` | all | `active = (NOT adult)`; `active = (adult = false)` on OpenSearch | `active = NOT adult` is a syntax error on MySQL and Spark |
 | `string_list[0]`, `created_at.getHours("Asia/Tokyo")` | Spark | `get(string_list, 0)`, `EXTRACT(HOUR FROM from_utc_timestamp(created_at, 'Asia/Tokyo'))` | `L[i]` fails the whole query past the end under ANSI mode; Spark has no `AT TIME ZONE` (`from_utc_timestamp` needs a UTC session) |
 | `size(string_list.filter(x, x != page.title)) == 0` | Spark | `array_size(aggregate(string_list, CAST(array() AS ARRAY<STRING>), (__result__, x) -> CASE p WHEN TRUE THEN concat(__result__, array(x)) WHEN FALSE THEN __result__ END)) = 0` | `filter()` drops an element whose predicate is NULL, where CEL fails; the single-pass `aggregate()` is NULL there instead. Up to suite v0.22 it was `CASE WHEN forall(L, x -> (p) IS NOT NULL) THEN filter(L, x -> p) END`, which wrote the list and predicate twice, so nested filters doubled at each level |
@@ -666,7 +666,7 @@ cel2sql is implemented in five languages. Every implementation converts CEL to S
 | .NET | [Cel2Sql.NET](https://github.com/SPANDigital/Cel2Sql.NET) | `Cel2Sql` (not yet on NuGet) | build from source |
 | Rust | [cel2sql-rs](https://github.com/SPANDigital/cel2sql-rs) | [`cel2sql`](https://crates.io/crates/cel2sql) | `cargo add cel2sql` |
 
-This library pins suite [v0.33.0](https://github.com/SPANDigital/cel2sql-conformance/releases/tag/v0.33.0) in `conformance/VERSION` and passes every case. See how every implementation does on each case on the [parity page](https://spandigital.github.io/cel2sql-conformance/parity.html), and this library's known gaps in [`conformance/gaps.yaml`](conformance/gaps.yaml).
+This library pins suite [v0.34.0](https://github.com/SPANDigital/cel2sql-conformance/releases/tag/v0.34.0) in `conformance/VERSION` and passes every case. See how every implementation does on each case on the [parity page](https://spandigital.github.io/cel2sql-conformance/parity.html), and this library's known gaps in [`conformance/gaps.yaml`](conformance/gaps.yaml).
 
 ## License
 

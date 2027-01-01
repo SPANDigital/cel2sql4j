@@ -213,19 +213,19 @@ class Cel2SqlReviewFollowupsV0221Test {
     @Test
     void jsonListElementsInConcatenationAndComparison() throws Exception {
         assertThat(convert("\"prefix\" + labels_doc.labels[0] == \"prefixa\"", PG))
-            .isEqualTo("'prefix' || (labels_doc->'labels'->>0) = 'prefixa'");
+            .isEqualTo("'prefix' || (CASE WHEN jsonb_typeof(labels_doc->'labels') = 'array' THEN labels_doc->'labels'->>0 END) = 'prefixa'");
         assertThat(convert("\"x\" + labels_doc.labels[0] + \"y\" == \"xay\"", PG))
-            .isEqualTo("'x' || (labels_doc->'labels'->>0) || 'y' = 'xay'");
+            .isEqualTo("'x' || (CASE WHEN jsonb_typeof(labels_doc->'labels') = 'array' THEN labels_doc->'labels'->>0 END) || 'y' = 'xay'");
         assertThat(convert("labels_doc.labels[0] + \"suffix\" == \"asuffix\"", PG))
-            .isEqualTo("labels_doc->'labels'->>0 || 'suffix' = 'asuffix'");
+            .isEqualTo("CASE WHEN jsonb_typeof(labels_doc->'labels') = 'array' THEN labels_doc->'labels'->>0 END || 'suffix' = 'asuffix'");
         assertThat(convert("\"prefix\" + labels_doc.labels[0] == \"prefixa\"", DUCKDB))
             .isEqualTo("'prefix' || (labels_doc->'labels'->>0) = 'prefixa'");
         assertThat(convert("\"prefix\" + labels_doc.labels[0] == \"prefixa\"", MYSQL))
-            .isEqualTo("CONCAT('prefix', labels_doc->>'$.labels[0]') = 'prefixa'");
+            .isEqualTo("CONCAT('prefix', CASE WHEN JSON_TYPE(labels_doc->'$.labels') = 'ARRAY' THEN labels_doc->>'$.labels[0]' END) = 'prefixa'");
         assertThat(convert("\"prefix\" + labels_doc.labels[0] == \"prefixa\"", SQLITE))
             .isEqualTo("'prefix' || json_extract(labels_doc, '$.labels[0]') = 'prefixa'");
-        assertThat(convert("nums_doc.nums[0] == 1", PG)).isEqualTo("(nums_doc->'nums'->>0)::numeric = 1");
-        assertThat(convert("1 == nums_doc.nums[0]", PG)).isEqualTo("1 = (nums_doc->'nums'->>0)::numeric");
+        assertThat(convert("nums_doc.nums[0] == 1", PG)).isEqualTo("(CASE WHEN jsonb_typeof(nums_doc->'nums') = 'array' THEN nums_doc->'nums'->>0 END)::numeric = 1");
+        assertThat(convert("1 == nums_doc.nums[0]", PG)).isEqualTo("1 = (CASE WHEN jsonb_typeof(nums_doc->'nums') = 'array' THEN nums_doc->'nums'->>0 END)::numeric");
     }
 
     /**

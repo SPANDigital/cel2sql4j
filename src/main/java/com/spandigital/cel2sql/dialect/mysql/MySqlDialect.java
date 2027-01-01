@@ -349,6 +349,17 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     private void writeRawPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
             throws ConversionException {
+        if (Dialect.hasComputedJSONListIndex(path)) {
+            // A computed index makes the path an expression, which ->> does not take:
+            // JSON_UNQUOTE(JSON_EXTRACT(x, CONCAT('$.rows[', K, '].a'))) (cel2sql-conformance
+            // SPEC.md, "Computed list indexes", "An index into a JSON list").
+            w.append(isFinal ? "JSON_UNQUOTE(JSON_EXTRACT(" : "JSON_EXTRACT(");
+            writeBase.write();
+            w.append(", ");
+            SqlEmitters.writeJsonPathString(w, path, MySqlDialect::escapeJSONFieldName, SqlEmitters.PathConcat.CONCAT);
+            w.append(isFinal ? "))" : ")");
+            return;
+        }
         writeBase.write();
         w.append(isFinal ? "->>'$" : "->'$");
         writePathText(w, path);
@@ -370,7 +381,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     private boolean writeArrayTests(StringBuilder w, SqlWriter writeBase, List<String> path)
             throws ConversionException {
         boolean any = false;
-        for (int i = 0; i < path.size() - 1; i++) {
+        for (int i = 0; i < path.size(); i++) {
             if (!Dialect.isJSONListIndexStep(path, i)) {
                 continue;
             }
@@ -389,14 +400,13 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         return any;
     }
 
-    /** Whether {@code path} has a list index that more steps follow. */
+    /**
+     * Whether {@code path} has a list index. From v0.34.0 a list index that is the last step is
+     * tested too: {@code doc->>'$.labels[0]'} was {@code x} where {@code labels} is the string
+     * {@code x} (cel2sql-conformance SPEC.md, "JSON key chains", "An index reads only a list").
+     */
     private static boolean needsArrayTest(List<String> path) {
-        for (int i = 0; i < path.size() - 1; i++) {
-            if (Dialect.isJSONListIndexStep(path, i)) {
-                return true;
-            }
-        }
-        return false;
+        return Dialect.hasJSONListIndexStep(path);
     }
 
     /**
@@ -441,22 +451,76 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /**
+     * {@code CASE JSON_TYPE(X) WHEN 'ARRAY' THEN JSON_OVERLAPS(JSON_ARRAY('q'), X) WHEN 'OBJECT' THEN
+     * 'q' MEMBER OF(JSON_KEYS(X)) END}: {@code JSON_KEYS} gives the keys as they are.
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
+                                       boolean coalesce, boolean objectOnly) throws ConversionException {
+        writeDynJSONMembership(w, writeElem, true, writeRoot, path, coalesce, objectOnly);
+    }
+
+    /**
+     * As {@link #writeDynJSONMembership(StringBuilder, SqlWriter, SqlWriter, List, boolean, boolean)};
+     * a value sought that is not a literal may be NULL, read from JSON where it is missing, and
+     * {@code JSON_ARRAY(NULL)} is {@code [null]}, not NULL: the test is NULL for it, as CEL fails
+     * ({@link #writeJSONOverlapsMembership}).
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                       SqlWriter writeRoot, List<String> path, boolean coalesce,
+                                       boolean objectOnly) throws ConversionException {
+        SqlWriter x = () -> writeJSONValueAt(w, writeRoot, path);
+        Dialect.writeJSONTypeMembershipCase(w, () -> {
+            w.append("JSON_TYPE(");
+            x.write();
+            w.append(')');
+        }, "ARRAY", "OBJECT", () -> writeJSONOverlapsMembership(w, writeElem, elemIsLiteral, x), () -> {
+            // NULL MEMBER OF(...) is NULL; a NULL column sought is FALSE (X is an object here).
+            if (!elemIsLiteral) {
+                w.append("COALESCE(");
+            }
+            writeElem.write();
+            w.append(" MEMBER OF(JSON_KEYS(");
+            x.write();
+            w.append("))");
+            if (!elemIsLiteral) {
+                w.append(", FALSE)");
+            }
+        }, false, objectOnly);
+    }
+
+    /** {@code JSON_TYPE(NULL) = 'NULL'}. */
+    @Override
+    public void writeJSONNullTestOf(StringBuilder w, SqlWriter writeJSON, boolean isJSONB)
+            throws ConversionException {
+        w.append("JSON_TYPE(");
+        writeJSON.write();
+        w.append(") = 'NULL'");
+    }
+
+    /** {@code SIGNED}. */
+    @Override
+    public String computedIndexIntType() {
+        return "SIGNED";
+    }
+
+    /** {@code JSON_TYPE(tree->'$.n') IN ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL')}. */
+    @Override
+    public void writeJSONIndexNumberTest(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        w.append("JSON_TYPE(");
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append(") IN ('INTEGER', 'UNSIGNED INTEGER', 'DOUBLE', 'DECIMAL')");
+    }
+
     /** {@code JSON_TYPE(x->'$.k') = 'NULL'}. */
     @Override
     public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
             throws ConversionException {
         w.append("JSON_TYPE(");
         writeJSONPathAccess(w, writeBase, path, false);
-        w.append(") = 'NULL'");
-    }
-
-    /** {@code JSON_TYPE(slots->'$[0]') = 'NULL'}: one path, the index in it. */
-    @Override
-    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
-                                             boolean isJSONB) throws ConversionException {
-        JSONPath full = JSONPath.of(path).copy().addIndex(index);
-        w.append("JSON_TYPE(");
-        writeArrayGuarded(w, writeBase, full, () -> writeRawPathAccess(w, writeBase, full, false));
         w.append(") = 'NULL'");
     }
 
@@ -549,9 +613,10 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
             throws ConversionException {
         w.append("JSON_CONTAINS_PATH(");
         writeRoot.write();
-        w.append(", 'one', '$");
-        writePathText(w, pathSegments);
-        w.append("')");
+        w.append(", 'one', ");
+        SqlEmitters.writeJsonPathString(w, pathSegments, MySqlDialect::escapeJSONFieldName,
+                SqlEmitters.PathConcat.CONCAT);
+        w.append(')');
     }
 
     @Override
@@ -570,6 +635,44 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append("), ");
         writeArray.write();
         w.append(')');
+    }
+
+    @Override
+    public void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                         boolean elemIsLiteral, SqlWriter writeArray) throws ConversionException {
+        writeJSONOverlapsMembership(w, writeElem, elemIsLiteral, writeArray);
+    }
+
+    @Override
+    public void writeNestedJSONArrayMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                               SqlWriter writeArray) throws ConversionException {
+        writeJSONOverlapsMembership(w, writeElem, elemIsLiteral, writeArray);
+    }
+
+    /**
+     * {@code JSON_OVERLAPS(JSON_ARRAY('q'), X)} for a literal; for any other value sought,
+     * {@code COALESCE(e MEMBER OF(X), CASE WHEN X IS NOT NULL THEN FALSE END)}:
+     * {@code JSON_ARRAY(NULL)} is {@code [null]} and would find a JSON null, where a NULL column
+     * sought is FALSE; a missing list stays NULL (a value read from JSON, NULL where it is missing,
+     * is guarded by the converter).
+     */
+    private static void writeJSONOverlapsMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                                    SqlWriter writeArray) throws ConversionException {
+        if (elemIsLiteral) {
+            w.append("JSON_OVERLAPS(JSON_ARRAY(");
+            writeElem.write();
+            w.append("), ");
+            writeArray.write();
+            w.append(')');
+            return;
+        }
+        w.append("COALESCE(");
+        writeElem.write();
+        w.append(" MEMBER OF(");
+        writeArray.write();
+        w.append("), CASE WHEN ");
+        writeArray.write();
+        w.append(" IS NOT NULL THEN FALSE END)");
     }
 
     // --- Timestamps ---
@@ -929,14 +1032,6 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
             }
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
-    }
-
-    /** {@code doc->>'$.labels[0]'}: one path, the index in it. */
-    @Override
-    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
-            throws ConversionException {
-        JSONPath full = JSONPath.of(path).copy().addIndex(index);
-        writeArrayGuarded(w, writeBase, full, () -> writeRawPathAccess(w, writeBase, full, true));
     }
 
     /** {@code CAST(x->>'$.k' AS UNSIGNED)}. */

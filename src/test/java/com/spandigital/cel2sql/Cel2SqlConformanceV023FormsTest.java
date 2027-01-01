@@ -164,10 +164,13 @@ class Cel2SqlConformanceV023FormsTest {
     /** A dyn JSON variable compared through an index, in other comparisons. */
     @Test
     void dynJsonListElementsInComparisons() throws Exception {
-        assertThat(convert("ranks[1] < age", PG)).isEqualTo("(ranks->>1)::numeric < age");
+        assertThat(convert("ranks[1] < age", PG)).isEqualTo("(CASE WHEN jsonb_typeof(ranks) = 'array' THEN ranks->>1 END)::numeric < age");
         // A dyn element beside a column: two values that can be null (suite v0.25.0).
-        assertThat(convert("labels[1] == name", MYSQL)).isEqualTo("CASE WHEN JSON_TYPE(labels->'$[1]') = 'NULL'"
-            + " OR name IS NULL THEN JSON_TYPE(labels->'$[1]') = 'NULL' AND name IS NULL ELSE labels->>'$[1]' = name END");
+        // A trailing index reads only an array on MySQL (SPEC.md, "An index reads only a list", v0.34.0).
+        String g = "CASE WHEN JSON_TYPE(labels) = 'ARRAY' THEN ";
+        assertThat(convert("labels[1] == name", MYSQL)).isEqualTo("CASE WHEN JSON_TYPE(" + g + "labels->'$[1]' END) = 'NULL'"
+            + " OR name IS NULL THEN JSON_TYPE(" + g + "labels->'$[1]' END) = 'NULL' AND name IS NULL ELSE "
+            + g + "labels->>'$[1]' END = name END");
         assertThat(convert("ranks[0] > 2", BQ)).isEqualTo("CAST(JSON_VALUE(ranks, '$[0]') AS FLOAT64) > 2");
         assertThat(convert("labels.exists(l, l == \"x\")", DUCKDB))
             .isEqualTo("EXISTS (SELECT 1 FROM UNNEST(CAST(labels AS VARCHAR[])) AS _t(l) WHERE l = 'x')");
@@ -181,7 +184,10 @@ class Cel2SqlConformanceV023FormsTest {
             .isEqualTo("age = ANY(CAST(ARRAY(SELECT jsonb_array_elements_text(nums_doc->'nums')) AS BIGINT[]))");
         assertThat(convert("age in nums_doc.nums", SPARK))
             .isEqualTo("array_contains(from_json(get_json_object(nums_doc, '$.nums'), 'ARRAY<BIGINT>'), age)");
-        assertThat(convert("age in nums_doc.nums", MYSQL)).isEqualTo("JSON_OVERLAPS(JSON_ARRAY(age), nums_doc->'$.nums')");
+        // JSON_ARRAY(NULL) is [null], which would find a JSON null: a column sought is tested by MEMBER OF
+        // (suite v0.34.0 review, "a NULL column sought is FALSE").
+        assertThat(convert("age in nums_doc.nums", MYSQL)).isEqualTo("COALESCE(age MEMBER OF(nums_doc->'$.nums'), "
+            + "CASE WHEN nums_doc->'$.nums' IS NOT NULL THEN FALSE END)");
     }
 
     /** MySQL: an element of a list of strings is text; of a list of ints it keeps JSON_EXTRACT. */

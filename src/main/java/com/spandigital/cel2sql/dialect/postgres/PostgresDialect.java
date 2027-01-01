@@ -8,6 +8,7 @@ import com.spandigital.cel2sql.dialect.IndexRecommendation;
 import com.spandigital.cel2sql.dialect.PatternType;
 import com.spandigital.cel2sql.dialect.RegexResult;
 import com.spandigital.cel2sql.dialect.SqlEmitters;
+import com.spandigital.cel2sql.dialect.JSONPath;
 import com.spandigital.cel2sql.dialect.SqlWriter;
 import com.spandigital.cel2sql.error.ConversionException;
 
@@ -238,6 +239,59 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
     }
 
     /**
+     * The arrow chain, a list index that is the last step of the path, or that another index
+     * follows, read only where the list it indexes is an array, on {@code jsonb}:
+     * {@code CASE WHEN jsonb_typeof(doc->'labels') = 'array' THEN doc->'labels'->>0 END}.
+     * {@code ->} and {@code ->>} of {@code jsonb} with an integer read a scalar as a list of one
+     * ({@code '"x"'::jsonb->>0} is {@code x}), where CEL fails; a key after the index finds
+     * nothing in a scalar, and {@code ->} of {@code json} gives NULL for a scalar, so neither
+     * takes a test (cel2sql-conformance SPEC.md, "JSON key chains", "An index reads only a list").
+     */
+    @Override
+    public void writeJSONPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
+        if (!Dialect.isJSONBPath(path) || !writeArrayTests(w, writeBase, path, true)) {
+            Dialect.super.writeJSONPathAccess(w, writeBase, path, isFinal);
+            return;
+        }
+        w.append("CASE WHEN ");
+        writeArrayTests(w, writeBase, path, false);
+        w.append(" THEN ");
+        Dialect.super.writeJSONPathAccess(w, writeBase, path, isFinal);
+        w.append(" END");
+    }
+
+    /**
+     * Writes {@code jsonb_typeof(<list>) = 'array'}, joined by {@code AND}, for each list index of
+     * {@code path} that is its last step or that another index follows, and answers whether there
+     * was one; {@code dryRun} writes nothing.
+     */
+    private boolean writeArrayTests(StringBuilder w, SqlWriter writeBase, List<String> path, boolean dryRun)
+            throws ConversionException {
+        boolean any = false;
+        for (int i = 0; i < path.size(); i++) {
+            if (!Dialect.isJSONListIndexStep(path, i)
+                    || (i < path.size() - 1 && !Dialect.isJSONListIndexStep(path, i + 1))) {
+                continue;
+            }
+            if (!dryRun) {
+                if (any) {
+                    w.append(" AND ");
+                }
+                w.append("jsonb_typeof(");
+                if (i == 0) {
+                    writeBase.write();
+                } else {
+                    Dialect.super.writeJSONPathAccess(w, writeBase, JSONPath.of(path).subList(0, i), false);
+                }
+                w.append(") = 'array'");
+            }
+            any = true;
+        }
+        return any;
+    }
+
+    /**
      * {@code ->>} and {@code ||} have the same precedence and associate to the left, so a JSON
      * access that is the right operand of {@code ||} is parenthesized:
      * {@code 'x' || (page->>'title')}, not {@code ('x' || page)->>'title'}.
@@ -323,30 +377,95 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
     public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
             throws ConversionException {
         w.append(isJSONB ? "jsonb_typeof(" : "json_typeof(");
-        writeJSONPathAccess(w, writeBase, path, false);
+        writeJSONPathAccess(w, writeBase, Dialect.jsonPathOf(path, isJSONB), false);
         w.append(") = 'null'");
     }
 
-    /** {@code jsonb_typeof(slots->0) = 'null'}, {@code jsonb_typeof(doc->'labels'->0) = 'null'}. */
-    @Override
-    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
-                                             boolean isJSONB) throws ConversionException {
-        w.append(isJSONB ? "jsonb_typeof(" : "json_typeof(");
-        if (path.isEmpty()) {
-            writeBase.write();
-        } else {
-            writeJSONPathAccess(w, writeBase, path, false);
-        }
-        w.append("->").append(index).append(") = 'null'");
-    }
-
-    /** {@code jsonb_typeof(x->'a') = 'object'}, {@code json_typeof} for a {@code json} value. */
+    /**
+     * {@code jsonb_typeof(x->'a') = 'object'}, {@code json_typeof} for a {@code json} value. The
+     * parent is read unguarded, {@code jsonb_typeof(tree->'rows'->0)}: a scalar read as a list of
+     * one is no object.
+     */
     @Override
     public void writeJSONObjectTest(StringBuilder w, SqlWriter writeBase, List<String> parentPath, boolean isJSONB)
             throws ConversionException {
         w.append(isJSONB ? "jsonb_typeof(" : "json_typeof(");
-        writeJSONValueAt(w, writeBase, parentPath);
+        if (parentPath.isEmpty()) {
+            writeBase.write();
+        } else {
+            Dialect.super.writeJSONPathAccess(w, writeBase, parentPath, false);
+        }
         w.append(") = 'object'");
+    }
+
+    /**
+     * {@code CASE jsonb_typeof(X) WHEN 'array' THEN 'q' = ANY(ARRAY(SELECT jsonb_array_elements_text(X)))
+     * WHEN 'object' THEN X->'q' IS NOT NULL END}, the {@code json_} functions for a {@code json}
+     * column: the key is a value, {@code X->'a.b'}, never a path.
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
+                                       boolean coalesce, boolean objectOnly) throws ConversionException {
+        boolean jsonb = Dialect.isJSONBPath(path);
+        SqlWriter x = () -> writeJSONValueAt(w, writeRoot, path);
+        Dialect.writeJSONTypeMembershipCase(w, () -> {
+            w.append(jsonb ? "jsonb_typeof(" : "json_typeof(");
+            x.write();
+            w.append(')');
+        }, "array", "object", () -> {
+            writeElem.write();
+            w.append(" = ANY(ARRAY(SELECT ").append(jsonb ? "jsonb_array_elements_text(" : "json_array_elements_text(");
+            x.write();
+            w.append(")))");
+        }, () -> {
+            x.write();
+            w.append("->");
+            writeKeyOperand(w, writeElem);
+            w.append(" IS NOT NULL");
+        }, coalesce, objectOnly);
+    }
+
+    /** A literal, a bound parameter or a name: an operand of {@code ->} as it is. */
+    private static final java.util.regex.Pattern SIMPLE_KEY = java.util.regex.Pattern.compile(
+            "'(?:[^']|'')*'|\\$\\d+|[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*");
+
+    /**
+     * Writes the key of {@code X->key}: in parentheses unless it is a literal, a bound parameter
+     * or a name, as {@code ->} binds more tightly than {@code ||}: {@code page->(name || 'x')}, where
+     * {@code page->name || 'x'} would be {@code (page->name) || 'x'}.
+     */
+    private static void writeKeyOperand(StringBuilder w, SqlWriter writeElem) throws ConversionException {
+        int start = w.length();
+        writeElem.write();
+        if (!SIMPLE_KEY.matcher(w.subSequence(start, w.length())).matches()) {
+            w.insert(start, '(').append(')');
+        }
+    }
+
+    /** {@code jsonb_typeof(NULL) = 'null'}, {@code json_typeof} for a {@code json} value. */
+    @Override
+    public void writeJSONNullTestOf(StringBuilder w, SqlWriter writeJSON, boolean isJSONB)
+            throws ConversionException {
+        w.append(isJSONB ? "jsonb_typeof(" : "json_typeof(");
+        writeJSON.write();
+        w.append(") = 'null'");
+    }
+
+    /** {@code CAST(i AS INTEGER)}: {@code ->} of {@code jsonb} takes an int4, and has no {@code jsonb -> bigint}. */
+    @Override
+    public void writeComputedIntIndexValue(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        w.append("CAST(");
+        writeValue.write();
+        w.append(" AS INTEGER)");
+    }
+
+    /** {@code jsonb_typeof(tree->'n') = 'number'}, {@code json_typeof} for a {@code json} value. */
+    @Override
+    public void writeJSONIndexNumberTest(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        w.append(Dialect.isJSONBPath(path) ? "jsonb_typeof(" : "json_typeof(");
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append(") = 'number'");
     }
 
     @Override
@@ -379,7 +498,12 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         }
         writeRoot.write();
         for (int i = 0; i < pathSegments.size(); i++) {
-            if (Dialect.isJSONListIndexStep(pathSegments, i)) {
+            SqlWriter computed = Dialect.computedJSONListIndex(pathSegments, i);
+            if (computed != null) {
+                w.append("->(");
+                computed.write();
+                w.append(')');
+            } else if (Dialect.isJSONListIndexStep(pathSegments, i)) {
                 w.append("->").append(pathSegments.get(i));
             } else {
                 w.append("->'").append(escapeJSONFieldName(pathSegments.get(i))).append('\'');

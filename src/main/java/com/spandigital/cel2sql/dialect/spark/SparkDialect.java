@@ -254,11 +254,9 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         }
         w.append("get_json_object(");
         writeBase.write();
-        w.append(", '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append("')");
+        w.append(", ");
+        writePathString(w, path);
+        w.append(')');
     }
 
     /**
@@ -308,24 +306,9 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             throws ConversionException {
         w.append("is_variant_null(variant_get(parse_json(");
         writeBase.write();
-        w.append("), '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append("'))");
-    }
-
-    /** {@code is_variant_null(variant_get(parse_json(slots), '$[0]'))}: one path, the index in it. */
-    @Override
-    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
-                                             boolean isJSONB) throws ConversionException {
-        w.append("is_variant_null(variant_get(parse_json(");
-        writeBase.write();
-        w.append("), '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append('[').append(index).append("]'))");
+        w.append("), ");
+        writePathString(w, path);
+        w.append("))");
     }
 
     /**
@@ -338,24 +321,9 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             throws ConversionException {
         w.append("schema_of_variant(variant_get(parse_json(");
         writeBase.write();
-        w.append("), '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append("')) = 'VOID'");
-    }
-
-    /** {@code schema_of_variant(variant_get(parse_json(slots), '$[0]')) = 'VOID'}. */
-    @Override
-    public void writeJSONListElementNullValueTest(StringBuilder w, SqlWriter writeBase, List<String> path,
-                                                  long index, boolean isJSONB) throws ConversionException {
-        w.append("schema_of_variant(variant_get(parse_json(");
-        writeBase.write();
-        w.append("), '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append('[').append(index).append("]')) = 'VOID'");
+        w.append("), ");
+        writePathString(w, path);
+        w.append(")) = 'VOID'");
     }
 
     /** {@code NOT (x <=> v)}: {@code <=>} is the null-safe equality (SPEC.md, "NULL columns"). */
@@ -427,10 +395,10 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         }
         w.append("CASE WHEN ");
         SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot, parent, " IS NOT NULL",
-                SparkDialect::escapeJSONFieldName);
+                SparkDialect::escapeJSONFieldName, SqlEmitters.PathConcat.LOWER_CONCAT);
         w.append(" THEN ");
         writeMapContainsKey(w, () -> SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot, element, "",
-                SparkDialect::escapeJSONFieldName), keys, key);
+                SparkDialect::escapeJSONFieldName, SqlEmitters.PathConcat.LOWER_CONCAT), keys, key);
         w.append(" END");
     }
 
@@ -452,11 +420,219 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         }
         w.append("map_contains_key(from_json(");
         writeRoot.write();
-        w.append(", '").append(schema).append("')");
+        w.append(", '").append(schema).append('\'');
+        writeCorruptRecordOption(w, keys);
+        w.append(')');
         for (String k : keys) {
             w.append(".`").append(k).append('`');
         }
         w.append(", '").append(escapeJSONFieldName(key)).append("')");
+    }
+
+    /**
+     * {@code , map('columnNameOfCorruptRecord', '-')} where the outermost field of a struct schema
+     * of {@code from_json} is {@code _corrupt_record}: {@code from_json} takes a field of that name
+     * for the column of corrupt records and refuses the schema unless it is a nullable string
+     * (cel2sql-conformance SPEC.md, "has() on BigQuery and Spark", "_corrupt_record"). {@code -} is
+     * no plain name and so no key. A field of that name deeper in the schema takes no option.
+     */
+    static void writeCorruptRecordOption(StringBuilder w, List<String> structFields) {
+        if (!structFields.isEmpty() && "_corrupt_record".equals(structFields.get(0))) {
+            w.append(", map('columnNameOfCorruptRecord', '-')");
+        }
+    }
+
+    /** The SQL string of the path {@code $} and {@code path}, a computed index joined by {@code concat(...)}. */
+    private static void writePathString(StringBuilder w, List<String> path) throws ConversionException {
+        SqlEmitters.writeJsonPathString(w, path, SparkDialect::escapeJSONFieldName, SqlEmitters.PathConcat.LOWER_CONCAT);
+    }
+
+    /**
+     * {@code CASE WHEN A IS NOT NULL THEN array_contains(A, 'q') ELSE map_contains_key(M, 'q') END}, {@code A}
+     * and {@code M} the value read with {@code from_json} from the root of the path as
+     * {@code ARRAY<STRING>} and as {@code MAP<STRING, STRING>}, each NULL for any other value
+     * (cel2sql-conformance SPEC.md, "Membership in a {@code dyn} value"). After a list index the root
+     * is the element, read with {@code get_json_object} under the test that the key after the index
+     * is not NULL, as for {@code has()}; the test needs a key between the index and the value, so
+     * that a string element holding JSON text is not parsed, and is refused without one.
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
+                                       boolean coalesce, boolean objectOnly) throws ConversionException {
+        writeDynJSONMembership(w, writeElem, true, writeRoot, path, coalesce, objectOnly);
+    }
+
+    /**
+     * As {@link #writeDynJSONMembership(StringBuilder, SqlWriter, SqlWriter, List, boolean, boolean)};
+     * away from the top a value sought that is not a literal may be a NULL column, for which
+     * {@code map_contains_key} is NULL where CEL gives false: {@code COALESCE(map_contains_key(M, v),
+     * CASE WHEN M IS NOT NULL THEN FALSE END)}, NULL still for a missing map.
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                       SqlWriter writeRoot, List<String> path, boolean coalesce,
+                                       boolean objectOnly) throws ConversionException {
+        boolean coalesceKey = coalesce && !elemIsLiteral;
+        int lastIndex = -1;
+        for (int i = 0; i < path.size(); i++) {
+            if (Dialect.isJSONListIndexStep(path, i)) {
+                lastIndex = i;
+            }
+        }
+        if (lastIndex < 0) {
+            writeFromJSONMembership(w, writeElem, writeRoot, path, coalesce, coalesceKey, objectOnly);
+            return;
+        }
+        List<String> keys = path.subList(lastIndex + 1, path.size());
+        if (keys.size() < 2) {
+            throw ConversionException.of("Unsupported dialect feature",
+                    "membership in an element of a JSON list, or in a key of one, is not supported by the Spark dialect");
+        }
+        List<String> element = path.subList(0, lastIndex + 1);
+        w.append("CASE WHEN ");
+        SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot, path.subList(0, path.size() - 1),
+                " IS NOT NULL", SparkDialect::escapeJSONFieldName, SqlEmitters.PathConcat.LOWER_CONCAT);
+        w.append(" THEN ");
+        writeFromJSONMembership(w, writeElem, () -> SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot,
+                element, "", SparkDialect::escapeJSONFieldName, SqlEmitters.PathConcat.LOWER_CONCAT),
+                keys, coalesce, coalesceKey, objectOnly);
+        w.append(" END");
+    }
+
+    /**
+     * False: the elements of a comprehension over a JSON list are {@code ARRAY<STRING>}, and a
+     * string that holds JSON text cannot be told from an object.
+     */
+    @Override
+    public boolean supportsJSONPresenceOnComprehensionElement() {
+        return false;
+    }
+
+    /** True: {@code map_contains_key(from_json(page, 'MAP<STRING, STRING>'), 'title')}. */
+    @Override
+    public boolean writesJSONObjectMembershipAsCall() {
+        return true;
+    }
+
+    /** Refused: the element of a comprehension is read as {@code ARRAY<STRING>}, a string. */
+    @Override
+    public void writeDynJSONElementMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                              String iterVar, SqlWriter writeRoot, boolean coalesce)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "membership in the element of a comprehension over a JSON list is not supported by the Spark dialect");
+    }
+
+    /** {@link #writeDynJSONMembership} of the keys {@code keys} (possibly none) of {@code writeRoot}. */
+    private void writeFromJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> keys,
+                                         boolean coalesce, boolean coalesceKey, boolean objectOnly)
+            throws ConversionException {
+        SqlWriter map = () -> writeFromJSON(w, writeRoot, keys, "MAP<STRING, STRING>");
+        SqlWriter hasKey = () -> {
+            if (coalesceKey) {
+                w.append("COALESCE(");
+            }
+            w.append("map_contains_key(");
+            map.write();
+            w.append(", ");
+            writeElem.write();
+            w.append(')');
+            if (coalesceKey) {
+                w.append(", CASE WHEN ");
+                map.write();
+                w.append(" IS NOT NULL THEN FALSE END)");
+            }
+        };
+        if (objectOnly) {
+            hasKey.write();
+            return;
+        }
+        SqlWriter array = () -> writeFromJSON(w, writeRoot, keys, "ARRAY<STRING>");
+        w.append("CASE WHEN ");
+        array.write();
+        w.append(" IS NOT NULL THEN ");
+        w.append(coalesce ? "COALESCE(array_contains(" : "array_contains(");
+        array.write();
+        w.append(", ");
+        writeElem.write();
+        w.append(coalesce ? "), FALSE)" : ")");
+        w.append(" ELSE ");
+        hasKey.write();
+        w.append(" END");
+    }
+
+    /**
+     * {@code from_json(x, 'STRUCT<`a`: STRUCT<`b`: T>>').`a`.`b`}, or {@code from_json(x, 'T')} for no
+     * keys, with the option of {@link #writeCorruptRecordOption}.
+     */
+    private void writeFromJSON(StringBuilder w, SqlWriter writeRoot, List<String> keys, String type)
+            throws ConversionException {
+        for (String k : keys) {
+            validateJSONKey(k);
+        }
+        String schema = type;
+        for (int i = keys.size() - 1; i >= 0; i--) {
+            schema = "STRUCT<`" + keys.get(i) + "`: " + schema + ">";
+        }
+        w.append("from_json(");
+        writeRoot.write();
+        w.append(", '").append(schema).append('\'');
+        writeCorruptRecordOption(w, keys);
+        w.append(')');
+        for (String k : keys) {
+            w.append(".`").append(k).append('`');
+        }
+    }
+
+    /** {@code is_variant_null(NULL)}. */
+    @Override
+    public void writeJSONNullTestOf(StringBuilder w, SqlWriter writeJSON, boolean isJSONB)
+            throws ConversionException {
+        w.append("is_variant_null(");
+        writeJSON.write();
+        w.append(')');
+    }
+
+    /** {@code INT}. */
+    @Override
+    public String computedIndexIntType() {
+        return "INT";
+    }
+
+    /** False: {@link #writeJSONIndexValue} is NULL for a string, null or a missing key already. */
+    @Override
+    public boolean jsonIndexNeedsNumberTest() {
+        return false;
+    }
+
+    /**
+     * {@code from_json(tree, 'STRUCT<`n`: DOUBLE>').`n`}: the number at the keys of {@code path},
+     * NULL for a string, JSON null or a missing key, where {@code get_json_object} read the string
+     * {@code "0"} as 0 (cel2sql-conformance SPEC.md, "An index into a JSON list"). A path with a list
+     * index has no struct schema, and is refused.
+     */
+    @Override
+    public void writeJSONIndexValue(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        if (Dialect.hasJSONListIndexStep(path)) {
+            throw ConversionException.of("Unsupported dialect feature",
+                    "a list index read through another list index is not supported by the Spark dialect");
+        }
+        for (String k : path) {
+            validateJSONKey(k);
+        }
+        String schema = "DOUBLE";
+        for (int i = path.size() - 1; i >= 0; i--) {
+            schema = "STRUCT<`" + path.get(i) + "`: " + schema + ">";
+        }
+        w.append("from_json(");
+        writeBase.write();
+        w.append(", '").append(schema).append('\'');
+        writeCorruptRecordOption(w, path);
+        w.append(')');
+        for (String k : path) {
+            w.append(".`").append(k).append('`');
+        }
     }
 
     /** False: {@link #writeJSONExtractPath} is NULL wherever the parent is not an object. */
@@ -867,19 +1043,6 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     @Override
     public boolean isCompoundDurationTotal() {
         return true;
-    }
-
-    /** {@code get_json_object(doc, '$.labels[0]')}: one path, the index in it. */
-    @Override
-    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
-            throws ConversionException {
-        w.append("get_json_object(");
-        writeBase.write();
-        w.append(", '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append('[').append(index).append("]')");
     }
 
     /** {@code CAST(get_json_object(x, '$.k') AS DECIMAL(20, 0))}, exact for every uint. */
