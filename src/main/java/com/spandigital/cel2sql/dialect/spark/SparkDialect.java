@@ -459,6 +459,20 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
                                        boolean coalesce, boolean objectOnly) throws ConversionException {
+        writeDynJSONMembership(w, writeElem, true, writeRoot, path, coalesce, objectOnly);
+    }
+
+    /**
+     * As {@link #writeDynJSONMembership(StringBuilder, SqlWriter, SqlWriter, List, boolean, boolean)};
+     * away from the top a value sought that is not a literal may be a NULL column, for which
+     * {@code map_contains_key} is NULL where CEL gives false: {@code COALESCE(map_contains_key(M, v),
+     * CASE WHEN M IS NOT NULL THEN FALSE END)}, NULL still for a missing map.
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                       SqlWriter writeRoot, List<String> path, boolean coalesce,
+                                       boolean objectOnly) throws ConversionException {
+        boolean coalesceKey = coalesce && !elemIsLiteral;
         int lastIndex = -1;
         for (int i = 0; i < path.size(); i++) {
             if (Dialect.isJSONListIndexStep(path, i)) {
@@ -466,7 +480,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
             }
         }
         if (lastIndex < 0) {
-            writeFromJSONMembership(w, writeElem, writeRoot, path, coalesce, objectOnly);
+            writeFromJSONMembership(w, writeElem, writeRoot, path, coalesce, coalesceKey, objectOnly);
             return;
         }
         List<String> keys = path.subList(lastIndex + 1, path.size());
@@ -481,7 +495,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append(" THEN ");
         writeFromJSONMembership(w, writeElem, () -> SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot,
                 element, "", SparkDialect::escapeJSONFieldName, SqlEmitters.PathConcat.LOWER_CONCAT),
-                keys, coalesce, objectOnly);
+                keys, coalesce, coalesceKey, objectOnly);
         w.append(" END");
     }
 
@@ -500,16 +514,37 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         return true;
     }
 
+    /** Refused: the element of a comprehension is read as {@code ARRAY<STRING>}, a string. */
+    @Override
+    public void writeDynJSONElementMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                              String iterVar, SqlWriter writeRoot, boolean coalesce)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "membership in the element of a comprehension over a JSON list is not supported by the Spark dialect");
+    }
+
     /** {@link #writeDynJSONMembership} of the keys {@code keys} (possibly none) of {@code writeRoot}. */
     private void writeFromJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> keys,
-                                         boolean coalesce, boolean objectOnly) throws ConversionException {
+                                         boolean coalesce, boolean coalesceKey, boolean objectOnly)
+            throws ConversionException {
         SqlWriter map = () -> writeFromJSON(w, writeRoot, keys, "MAP<STRING, STRING>");
-        if (objectOnly) {
+        SqlWriter hasKey = () -> {
+            if (coalesceKey) {
+                w.append("COALESCE(");
+            }
             w.append("map_contains_key(");
             map.write();
             w.append(", ");
             writeElem.write();
             w.append(')');
+            if (coalesceKey) {
+                w.append(", CASE WHEN ");
+                map.write();
+                w.append(" IS NOT NULL THEN FALSE END)");
+            }
+        };
+        if (objectOnly) {
+            hasKey.write();
             return;
         }
         SqlWriter array = () -> writeFromJSON(w, writeRoot, keys, "ARRAY<STRING>");
@@ -521,11 +556,9 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append(", ");
         writeElem.write();
         w.append(coalesce ? "), FALSE)" : ")");
-        w.append(" ELSE map_contains_key(");
-        map.write();
-        w.append(", ");
-        writeElem.write();
-        w.append(") END");
+        w.append(" ELSE ");
+        hasKey.write();
+        w.append(" END");
     }
 
     /**

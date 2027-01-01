@@ -326,17 +326,39 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
                                        boolean coalesce, boolean objectOnly) throws ConversionException {
+        writeDynJSONMembership(w, writeElem, true, writeRoot, path, coalesce, objectOnly);
+    }
+
+    /**
+     * As {@link #writeDynJSONMembership(StringBuilder, SqlWriter, SqlWriter, List, boolean, boolean)};
+     * a value sought that is not a literal is written outside the subquery over
+     * {@code json_each}, {@code e IN (SELECT json_extract_string(value, '$') FROM json_each(X))},
+     * so that a column {@code value} is not captured.
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                       SqlWriter writeRoot, List<String> path, boolean coalesce,
+                                       boolean objectOnly) throws ConversionException {
         SqlWriter x = () -> writeJSONValueAt(w, writeRoot, path);
         Dialect.writeJSONTypeMembershipCase(w, () -> {
             w.append("json_type(");
             x.write();
             w.append(')');
-        }, "ARRAY", "OBJECT", () -> writeJsonEachTextMembership(w, x, writeElem), () -> {
+        }, "ARRAY", "OBJECT", () -> {
+            writeJsonEachTextMembership(w, x, writeElem, elemIsLiteral);
+        }, () -> {
+            // list_contains(l, NULL) is NULL; a NULL column sought is FALSE.
+            if (!elemIsLiteral) {
+                w.append("COALESCE(");
+            }
             w.append("list_contains(json_keys(");
             x.write();
             w.append("), ");
             writeElem.write();
             w.append(')');
+            if (!elemIsLiteral) {
+                w.append(", FALSE)");
+            }
         }, false, objectOnly);
     }
 
@@ -383,6 +405,38 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
      * string parses the string as JSON, which fails; {@code json_extract_string} gives the
      * element as text.
      */
+    @Override
+    public void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                         boolean elemIsLiteral, SqlWriter writeArray) throws ConversionException {
+        writeJsonEachTextMembership(w, writeArray, writeElem, elemIsLiteral);
+    }
+
+    @Override
+    public void writeNestedJSONArrayMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                               SqlWriter writeArray) throws ConversionException {
+        writeJsonEachTextMembership(w, writeArray, writeElem, elemIsLiteral);
+    }
+
+    /**
+     * {@link #writeJsonEachTextMembership(StringBuilder, SqlWriter, SqlWriter)} for a literal; any
+     * other value sought is read outside the subquery, so that a column {@code value} is not
+     * captured, {@code COALESCE(e IN (SELECT json_extract_string(value, '$') FROM json_each(X)), FALSE)}:
+     * a JSON null in the list or a NULL column does not make it NULL (a value read from JSON is
+     * guarded by the converter).
+     */
+    private static void writeJsonEachTextMembership(StringBuilder w, SqlWriter writeArray, SqlWriter writeElem,
+                                                    boolean elemIsLiteral) throws ConversionException {
+        if (elemIsLiteral) {
+            writeJsonEachTextMembership(w, writeArray, writeElem);
+            return;
+        }
+        w.append("COALESCE(");
+        writeElem.write();
+        w.append(" IN (SELECT json_extract_string(value, '$') FROM json_each(");
+        writeArray.write();
+        w.append(")), FALSE)");
+    }
+
     private static void writeJsonEachTextMembership(StringBuilder w, SqlWriter writeArray, SqlWriter writeElem)
             throws ConversionException {
         w.append("EXISTS (SELECT 1 FROM json_each(");
@@ -390,6 +444,17 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append(") WHERE json_extract_string(value, '$') = ");
         writeElem.write();
         w.append(')');
+    }
+
+    /** A JSON value sought that names a column of {@code json_each} is read outside the subquery. */
+    @Override
+    public void writeJSONValueInJSONArray(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                          boolean exposesName, SqlWriter writeArray) throws ConversionException {
+        if (exposesName) {
+            writeJsonEachTextMembership(w, writeArray, writeElem, false);
+        } else {
+            writeJSONValueInJSONArray(w, jsonFunc, writeElem, writeArray);
+        }
     }
 
     @Override

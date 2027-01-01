@@ -377,7 +377,7 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
     public void writeJSONNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isJSONB)
             throws ConversionException {
         w.append(isJSONB ? "jsonb_typeof(" : "json_typeof(");
-        writeJSONPathAccess(w, writeBase, path, false);
+        writeJSONPathAccess(w, writeBase, Dialect.jsonPathOf(path, isJSONB), false);
         w.append(") = 'null'");
     }
 
@@ -420,9 +420,26 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         }, () -> {
             x.write();
             w.append("->");
-            writeElem.write();
+            writeKeyOperand(w, writeElem);
             w.append(" IS NOT NULL");
         }, coalesce, objectOnly);
+    }
+
+    /** A literal, a bound parameter or a name: an operand of {@code ->} as it is. */
+    private static final java.util.regex.Pattern SIMPLE_KEY = java.util.regex.Pattern.compile(
+            "'(?:[^']|'')*'|\\$\\d+|[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*");
+
+    /**
+     * Writes the key of {@code X->key}: in parentheses unless it is a literal, a bound parameter
+     * or a name, as {@code ->} binds more tightly than {@code ||}: {@code page->(name || 'x')}, where
+     * {@code page->name || 'x'} would be {@code (page->name) || 'x'}.
+     */
+    private static void writeKeyOperand(StringBuilder w, SqlWriter writeElem) throws ConversionException {
+        int start = w.length();
+        writeElem.write();
+        if (!SIMPLE_KEY.matcher(w.subSequence(start, w.length())).matches()) {
+            w.insert(start, '(').append(')');
+        }
     }
 
     /** {@code jsonb_typeof(NULL) = 'null'}, {@code json_typeof} for a {@code json} value. */

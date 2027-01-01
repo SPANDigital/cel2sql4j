@@ -522,6 +522,17 @@ public interface Dialect {
         }
     }
 
+    /**
+     * {@link #writeJSONValueInJSONArray}, told whether the JSON value sought names a column that a
+     * subquery over the list could capture ({@code exposesName}: {@code key}, {@code value},
+     * {@code rowid}, ...); SQLite and DuckDB then read it outside the subquery. The default
+     * ignores the flag.
+     */
+    default void writeJSONValueInJSONArray(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                           boolean exposesName, SqlWriter writeArray) throws ConversionException {
+        writeJSONValueInJSONArray(w, jsonFunc, writeElem, writeArray);
+    }
+
     // --- Type Casting ---
 
     /** Writes a cast to numeric type. */
@@ -1174,6 +1185,14 @@ public interface Dialect {
         return !(path instanceof JSONPath p) || p.isJSONB();
     }
 
+    /**
+     * {@code path} as a {@link JSONPath} whose {@link JSONPath#isJSONB} is {@code isJSONB}, a copy
+     * where it is a {@code JSONPath} already: for a helper given a plain list and the flag.
+     */
+    static JSONPath jsonPathOf(List<String> path, boolean isJSONB) {
+        return JSONPath.of(path).copy().withJSONB(isJSONB);
+    }
+
     /** Whether any step of {@code path} is a list index ({@link #isJSONListIndexStep(List, int)}). */
     static boolean hasJSONListIndexStep(List<String> path) {
         return path instanceof JSONPath p && p.hasIndex();
@@ -1347,6 +1366,51 @@ public interface Dialect {
                                         boolean coalesce, boolean objectOnly) throws ConversionException {
         throw ConversionException.of("Unsupported dialect feature",
                 "membership in a JSON value is not supported by the " + name() + " dialect");
+    }
+
+    /**
+     * {@link #writeDynJSONMembership}, told whether the value sought is a literal or a bound
+     * parameter ({@code elemIsLiteral}). A value that is not may name a column, such as
+     * {@code key} or {@code value}, that a subquery over {@code json_each} would capture: SQLite
+     * and DuckDB then write {@code e IN (SELECT key FROM json_each(X))}, the value outside the
+     * subquery. The default ignores the flag.
+     */
+    default void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                        SqlWriter writeRoot, List<String> path, boolean coalesce,
+                                        boolean objectOnly) throws ConversionException {
+        writeDynJSONMembership(w, writeElem, writeRoot, path, coalesce, objectOnly);
+    }
+
+    /**
+     * {@link #writeJSONArrayMembership}, told whether the value sought is a literal or a bound
+     * parameter, as {@link #writeDynJSONMembership(StringBuilder, SqlWriter, boolean, SqlWriter,
+     * List, boolean, boolean)} is. The default ignores the flag.
+     */
+    default void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                          boolean elemIsLiteral, SqlWriter writeArray) throws ConversionException {
+        writeJSONArrayMembership(w, jsonFunc, writeElem, writeArray);
+    }
+
+    /**
+     * {@link #writeNestedJSONArrayMembership}, told whether the value sought is a literal or a
+     * bound parameter. The default ignores the flag.
+     */
+    default void writeNestedJSONArrayMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                                SqlWriter writeArray) throws ConversionException {
+        writeNestedJSONArrayMembership(w, writeElem, writeArray);
+    }
+
+    /**
+     * Writes {@code v in r} for {@code r} the element {@code iterVar} of a comprehension over a JSON
+     * list, written by {@code writeRoot}: {@link #writeDynJSONMembership} of the element itself. The
+     * default is that. SQLite tests the element's {@code type} column, as {@code json_type(r.value)}
+     * fails on a string element; Spark refuses, as it cannot tell a string holding JSON text from
+     * a list or an object (cel2sql-conformance SPEC.md, "has() on a loop element").
+     */
+    default void writeDynJSONElementMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                               String iterVar, SqlWriter writeRoot, boolean coalesce)
+            throws ConversionException {
+        writeDynJSONMembership(w, writeElem, elemIsLiteral, writeRoot, List.of(), coalesce, false);
     }
 
     /**
@@ -1564,7 +1628,7 @@ public interface Dialect {
      */
     default void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
                                               boolean isJSONB) throws ConversionException {
-        writeJSONNullTest(w, writeBase, JSONPath.of(path).copy().addIndex(index), isJSONB);
+        writeJSONNullTest(w, writeBase, JSONPath.of(path).copy().addIndex(index).withJSONB(isJSONB), isJSONB);
     }
 
     /**
@@ -1586,7 +1650,7 @@ public interface Dialect {
      */
     default void writeJSONListElementNullValueTest(StringBuilder w, SqlWriter writeBase, List<String> path,
                                                    long index, boolean isJSONB) throws ConversionException {
-        writeJSONNullValueTest(w, writeBase, JSONPath.of(path).copy().addIndex(index), isJSONB);
+        writeJSONNullValueTest(w, writeBase, JSONPath.of(path).copy().addIndex(index).withJSONB(isJSONB), isJSONB);
     }
 
     /**

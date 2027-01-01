@@ -458,22 +458,36 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
                                        boolean coalesce, boolean objectOnly) throws ConversionException {
+        writeDynJSONMembership(w, writeElem, true, writeRoot, path, coalesce, objectOnly);
+    }
+
+    /**
+     * As {@link #writeDynJSONMembership(StringBuilder, SqlWriter, SqlWriter, List, boolean, boolean)};
+     * a value sought that is not a literal may be NULL, read from JSON where it is missing, and
+     * {@code JSON_ARRAY(NULL)} is {@code [null]}, not NULL: the test is NULL for it, as CEL fails
+     * ({@link #writeJSONOverlapsMembership}).
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                       SqlWriter writeRoot, List<String> path, boolean coalesce,
+                                       boolean objectOnly) throws ConversionException {
         SqlWriter x = () -> writeJSONValueAt(w, writeRoot, path);
         Dialect.writeJSONTypeMembershipCase(w, () -> {
             w.append("JSON_TYPE(");
             x.write();
             w.append(')');
-        }, "ARRAY", "OBJECT", () -> {
-            w.append("JSON_OVERLAPS(JSON_ARRAY(");
-            writeElem.write();
-            w.append("), ");
-            x.write();
-            w.append(')');
-        }, () -> {
+        }, "ARRAY", "OBJECT", () -> writeJSONOverlapsMembership(w, writeElem, elemIsLiteral, x), () -> {
+            // NULL MEMBER OF(...) is NULL; a NULL column sought is FALSE (X is an object here).
+            if (!elemIsLiteral) {
+                w.append("COALESCE(");
+            }
             writeElem.write();
             w.append(" MEMBER OF(JSON_KEYS(");
             x.write();
             w.append("))");
+            if (!elemIsLiteral) {
+                w.append(", FALSE)");
+            }
         }, false, objectOnly);
     }
 
@@ -621,6 +635,44 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append("), ");
         writeArray.write();
         w.append(')');
+    }
+
+    @Override
+    public void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                         boolean elemIsLiteral, SqlWriter writeArray) throws ConversionException {
+        writeJSONOverlapsMembership(w, writeElem, elemIsLiteral, writeArray);
+    }
+
+    @Override
+    public void writeNestedJSONArrayMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                               SqlWriter writeArray) throws ConversionException {
+        writeJSONOverlapsMembership(w, writeElem, elemIsLiteral, writeArray);
+    }
+
+    /**
+     * {@code JSON_OVERLAPS(JSON_ARRAY('q'), X)} for a literal; for any other value sought,
+     * {@code COALESCE(e MEMBER OF(X), CASE WHEN X IS NOT NULL THEN FALSE END)}:
+     * {@code JSON_ARRAY(NULL)} is {@code [null]} and would find a JSON null, where a NULL column
+     * sought is FALSE; a missing list stays NULL (a value read from JSON, NULL where it is missing,
+     * is guarded by the converter).
+     */
+    private static void writeJSONOverlapsMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                                    SqlWriter writeArray) throws ConversionException {
+        if (elemIsLiteral) {
+            w.append("JSON_OVERLAPS(JSON_ARRAY(");
+            writeElem.write();
+            w.append("), ");
+            writeArray.write();
+            w.append(')');
+            return;
+        }
+        w.append("COALESCE(");
+        writeElem.write();
+        w.append(" MEMBER OF(");
+        writeArray.write();
+        w.append("), CASE WHEN ");
+        writeArray.write();
+        w.append(" IS NOT NULL THEN FALSE END)");
     }
 
     // --- Timestamps ---

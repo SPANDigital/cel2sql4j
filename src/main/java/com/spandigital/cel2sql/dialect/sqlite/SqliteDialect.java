@@ -331,6 +331,18 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
                                        boolean coalesce, boolean objectOnly) throws ConversionException {
+        writeDynJSONMembership(w, writeElem, true, writeRoot, path, coalesce, objectOnly);
+    }
+
+    /**
+     * As {@link #writeDynJSONMembership(StringBuilder, SqlWriter, SqlWriter, List, boolean, boolean)};
+     * a value sought that is not a literal is written outside the subquery, {@code e IN (SELECT key
+     * FROM json_each(X))}, so that a column {@code key} or {@code value} is not captured.
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                       SqlWriter writeRoot, List<String> path, boolean coalesce,
+                                       boolean objectOnly) throws ConversionException {
         SqlWriter x = () -> writeJSONValueAt(w, writeRoot, path);
         Dialect.writeJSONTypeMembershipCase(w, () -> {
             w.append("json_type(");
@@ -340,19 +352,47 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                 writeJSONPath(w, path);
             }
             w.append(')');
-        }, "array", "object", () -> {
+        }, "array", "object", () -> writeJsonEachMembership(w, x, "value", writeElem, elemIsLiteral),
+                () -> writeJsonEachMembership(w, x, "key", writeElem, elemIsLiteral), false, objectOnly);
+    }
+
+    /**
+     * {@code CASE r.type WHEN 'array' THEN ... WHEN 'object' THEN ... END}: {@code json_each} gives
+     * the JSON type of the element, and {@code json_type(r.value)} fails on a string element.
+     */
+    @Override
+    public void writeDynJSONElementMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                              String iterVar, SqlWriter writeRoot, boolean coalesce)
+            throws ConversionException {
+        Dialect.writeJSONTypeMembershipCase(w, () -> w.append(iterVar).append(".type"), "array", "object",
+                () -> writeJsonEachMembership(w, writeRoot, "value", writeElem, elemIsLiteral),
+                () -> writeJsonEachMembership(w, writeRoot, "key", writeElem, elemIsLiteral), false, false);
+    }
+
+    /**
+     * {@code EXISTS (SELECT 1 FROM json_each(X) WHERE <column> = 'q')} for a literal, and
+     * {@code COALESCE(e IN (SELECT <column> FROM json_each(X)), FALSE)} for any other value sought,
+     * read outside the subquery so that no column of {@code json_each} ({@code key}, {@code value},
+     * {@code type}, {@code rowid}, ...) captures a name in it.
+     */
+    private static void writeJsonEachMembership(StringBuilder w, SqlWriter writeJSON, String column,
+                                                SqlWriter writeElem, boolean elemIsLiteral) throws ConversionException {
+        if (elemIsLiteral) {
             w.append("EXISTS (SELECT 1 FROM json_each(");
-            x.write();
-            w.append(") WHERE value = ");
+            writeJSON.write();
+            w.append(") WHERE ").append(column).append(" = ");
             writeElem.write();
             w.append(')');
-        }, () -> {
-            w.append("EXISTS (SELECT 1 FROM json_each(");
-            x.write();
-            w.append(") WHERE key = ");
-            writeElem.write();
-            w.append(')');
-        }, false, objectOnly);
+            return;
+        }
+        // IN is NULL for a NULL value sought (a NULL column) or a list holding a JSON null, where
+        // EXISTS was FALSE. A value read from JSON, NULL where it is missing, is guarded by the
+        // converter, so that it stays NULL.
+        w.append("COALESCE(");
+        writeElem.write();
+        w.append(" IN (SELECT ").append(column).append(" FROM json_each(");
+        writeJSON.write();
+        w.append(")), FALSE)");
     }
 
     /** {@code json_type(NULL) = 'null'}. */
@@ -444,9 +484,34 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         SqlEmitters.writeJsonEachMembership(w, writeArray, writeElem);
     }
 
+    /** A JSON value sought that names a column of {@code json_each} is read outside the subquery. */
+    @Override
+    public void writeJSONValueInJSONArray(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                          boolean exposesName, SqlWriter writeArray) throws ConversionException {
+        if (exposesName) {
+            writeJsonEachMembership(w, writeArray, "value", writeElem, false);
+        } else {
+            writeJSONValueInJSONArray(w, jsonFunc, writeElem, writeArray);
+        }
+    }
+
     @Override
     public void writeNestedJSONArrayMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeArray) throws ConversionException {
         SqlEmitters.writeJsonEachMembership(w, writeArray, writeElem);
+    }
+
+    /** As {@link #writeDynJSONMembership}: a value that is not a literal is read outside the subquery. */
+    @Override
+    public void writeJSONArrayMembership(StringBuilder w, String jsonFunc, SqlWriter writeElem,
+                                         boolean elemIsLiteral, SqlWriter writeArray) throws ConversionException {
+        writeJsonEachMembership(w, writeArray, "value", writeElem, elemIsLiteral);
+    }
+
+    /** As {@link #writeDynJSONMembership}: a value that is not a literal is read outside the subquery. */
+    @Override
+    public void writeNestedJSONArrayMembership(StringBuilder w, SqlWriter writeElem, boolean elemIsLiteral,
+                                               SqlWriter writeArray) throws ConversionException {
+        writeJsonEachMembership(w, writeArray, "value", writeElem, elemIsLiteral);
     }
 
     // --- Timestamps ---

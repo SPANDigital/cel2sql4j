@@ -1199,6 +1199,12 @@ class Converter {
     private void writeComputedJSONListIndex(CelExpr index) throws ConversionException {
         CelType type = getType(index);
         CelKind kind = type == null ? CelKind.DYN : type.kind();
+        // A value read from JSON is JSON text on every dialect, whatever its checked type
+        // (string_int_map.one is an int): it is read as a JSON number, never compared as text.
+        if (isJSONIndexValue(index)) {
+            writeJSONNumberListIndex(index);
+            return;
+        }
         if (kind == CelKind.INT || kind == CelKind.UINT) {
             dialect.writeComputedListIndex(str, null, () -> visitWhole(index), true);
             return;
@@ -1207,21 +1213,22 @@ class Converter {
             dialect.writeComputedListIndex(str, null, () -> visitWhole(index), false);
             return;
         }
-        if (isJSONIndexValue(index)) {
-            JSONRead read = jsonRead(index);
-            if (read.path().readsNothing()) {
-                str.append("NULL");
-                return;
-            }
-            withPathDepth(read.path().size(), () -> dialect.writeComputedListIndex(str,
-                    dialect.jsonIndexNeedsNumberTest()
-                            ? () -> dialect.writeJSONIndexNumberTest(str, () -> visit(read.root()), read.path())
-                            : null,
-                    () -> dialect.writeJSONIndexValue(str, () -> visit(read.root()), read.path()), false));
-            return;
-        }
         throw unsupportedFeature("a list index of this type into a JSON list is not supported by the "
                 + dialect.name() + " dialect");
+    }
+
+    /** The list index of a JSON value read by {@code index}, a number tested and bounded. */
+    private void writeJSONNumberListIndex(CelExpr index) throws ConversionException {
+        JSONRead read = jsonRead(index);
+        if (read.path().readsNothing()) {
+            str.append("NULL");
+            return;
+        }
+        withPathDepth(read.path().size(), () -> dialect.writeComputedListIndex(str,
+                dialect.jsonIndexNeedsNumberTest()
+                        ? () -> dialect.writeJSONIndexNumberTest(str, () -> visit(read.root()), read.path())
+                        : null,
+                () -> dialect.writeJSONIndexValue(str, () -> visit(read.root()), read.path()), false));
     }
 
     /** A JSON read: the value at the root of a JSON path, and the path's steps below it. */
@@ -2025,7 +2032,10 @@ class Converter {
             return false;
         }
         CelExpr operand = expr.call().args().get(0);
-        return isJSONListIndexOperand(expr.call().args().get(1)) && !isMapType(getType(operand))
+        // A string element (map<string, list<string>>) keeps the length of its text.
+        CelType element = getType(expr);
+        boolean listOrDyn = element == null || element.kind() == CelKind.DYN || isListType(element);
+        return listOrDyn && isJSONListIndexOperand(expr.call().args().get(1)) && !isMapType(getType(operand))
                 && (isJSONFieldAccess(operand) || isDynJSONVariable(operand));
     }
 
@@ -3438,8 +3448,82 @@ class Converter {
             return;
         }
         boolean coalesce = !top && dialect.jsonArrayMembershipNeedsCoalesce();
-        withPathDepth(path.size(), () -> dialect.writeDynJSONMembership(str, () -> visitInElement(in, elem),
-                () -> visit(read.root()), path, coalesce, objectOnly));
+        boolean literal = elem.getKind() == Kind.CONSTANT;
+        CelExpr root = read.root();
+        // A value sought that is not a literal is FALSE where it is NULL as a column, and the
+        // dialects coalesce to it; read from JSON where it is missing it stays NULL, as CEL fails,
+        // so away from the top it is guarded. The guard writes the value twice, so a value that
+        // holds a membership test or a comprehension is not guarded, and conversion stays linear.
+        boolean guard = !top && !literal && isJSONValueElement(elem) && !holdsMembershipOrLoop(elem);
+        if (guard) {
+            str.append("CASE WHEN ");
+            visitInElement(in, elem);
+            str.append(" IS NOT NULL THEN ");
+        }
+        if (root.getKind() == Kind.IDENT && path.isEmpty() && mixedElementVars.contains(root.ident().name())
+                && isJSONElementVar(root.ident().name())) {
+            throw ConversionException.of("Unsupported dialect feature", "membership in the element of a "
+                    + "comprehension that is also used as a scalar is not supported");
+        }
+        if (path.isEmpty() && !objectOnly && root.getKind() == Kind.IDENT && isJSONElementVar(root.ident().name())) {
+            // Membership in the element of a comprehension itself (SPEC.md, "has() on a loop element").
+            dialect.writeDynJSONElementMembership(str, () -> visitInElement(in, elem), literal,
+                    root.ident().name(), () -> visit(root), coalesce);
+        } else {
+            withPathDepth(path.size(), () -> dialect.writeDynJSONMembership(str, () -> visitInElement(in, elem),
+                    literal, () -> visit(root), path, coalesce, objectOnly));
+        }
+        if (guard) {
+            str.append(" END");
+        }
+    }
+
+    /** The columns of {@code json_each} on SQLite and DuckDB, the rowid aliases among them. */
+    private static final Set<String> SUBQUERY_COLUMNS = Set.of("key", "value", "type", "atom", "id", "parent",
+            "fullkey", "path", "json", "root", "rowid", "_rowid_", "oid");
+
+    /**
+     * Whether {@code expr} names, by an identifier of the AST at any depth, a column that a
+     * subquery over {@code json_each} would capture.
+     */
+    private static boolean namesSubqueryColumn(CelExpr expr) {
+        return switch (expr.getKind()) {
+            case IDENT -> SUBQUERY_COLUMNS.contains(expr.ident().name().toLowerCase(java.util.Locale.ROOT));
+            case SELECT -> namesSubqueryColumn(expr.select().operand());
+            case CALL -> (expr.call().target().isPresent() && namesSubqueryColumn(expr.call().target().get()))
+                    || expr.call().args().stream().anyMatch(Converter::namesSubqueryColumn);
+            case LIST -> expr.list().elements().stream().anyMatch(Converter::namesSubqueryColumn);
+            case COMPREHENSION -> true;
+            default -> false;
+        };
+    }
+
+    /** Whether {@code expr} holds a membership test or a comprehension, at any depth. */
+    private static boolean holdsMembershipOrLoop(CelExpr expr) {
+        return switch (expr.getKind()) {
+            case COMPREHENSION -> true;
+            case SELECT -> holdsMembershipOrLoop(expr.select().operand());
+            case CALL -> {
+                CelCall call = expr.call();
+                if (IN.equals(call.function()) || OLD_IN.equals(call.function())) {
+                    yield true;
+                }
+                if (call.target().isPresent() && holdsMembershipOrLoop(call.target().get())) {
+                    yield true;
+                }
+                for (CelExpr arg : call.args()) {
+                    if (holdsMembershipOrLoop(arg)) {
+                        yield true;
+                    }
+                }
+                yield false;
+            }
+            case LIST -> expr.list().elements().stream().anyMatch(Converter::holdsMembershipOrLoop);
+            case MAP -> expr.map().entries().stream()
+                    .anyMatch(e -> holdsMembershipOrLoop(e.key()) || holdsMembershipOrLoop(e.value()));
+            case STRUCT -> expr.struct().entries().stream().anyMatch(e -> holdsMembershipOrLoop(e.value()));
+            default -> false;
+        };
     }
 
     /**
@@ -3516,9 +3600,11 @@ class Converter {
                         writeArrayMembership(in, elem,
                                 () -> dialect.writeTypedJSONArray(str, writeArray, isJSONB, typed));
                     } else if (isJSONValueElement(elem)) {
-                        dialect.writeJSONValueInJSONArray(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
+                        dialect.writeJSONValueInJSONArray(str, jsonFunc, () -> visitInElement(in, elem),
+                                namesSubqueryColumn(elem), writeArray);
                     } else {
-                        dialect.writeJSONArrayMembership(str, jsonFunc, () -> visitInElement(in, elem), writeArray);
+                        dialect.writeJSONArrayMembership(str, jsonFunc, () -> visitInElement(in, elem),
+                                elem.getKind() == Kind.CONSTANT, writeArray);
                     }
                 });
                 if (!top && isRepeatedJSONField(collection) && dialect.jsonColumnMembershipNeedsGuard()) {
@@ -3547,12 +3633,12 @@ class Converter {
                             () -> visitJSONSelect(collection, false), isJSONBValue(collection), typed));
                 } else if (isJSONValueElement(elem)) {
                     dialect.writeJSONValueInJSONArray(str, null, () -> visitInElement(in, elem),
-                            () -> visitJSONArray(collection));
+                            namesSubqueryColumn(elem), () -> visitJSONArray(collection));
                 } else {
                     // The list is read as JSON at every step, its last key too:
                     // tree->'a'->'labels', not tree->'a'->>'labels' (SPEC.md, "JSON key chains").
                     dialect.writeNestedJSONArrayMembership(str, () -> visitInElement(in, elem),
-                            () -> visitJSONArray(collection));
+                            elem.getKind() == Kind.CONSTANT, () -> visitJSONArray(collection));
                 }
             });
             return;
@@ -3570,7 +3656,7 @@ class Converter {
             return;
         }
         str.append("CASE WHEN ");
-        if (isJSONValueElement(elem)) {
+        if (isJSONValueElement(elem) && !holdsMembershipOrLoop(elem)) {
             visitInElement(in, elem);
             str.append(" IS NOT NULL AND ");
         }
@@ -5688,8 +5774,86 @@ class Converter {
         if (!isJSONArrayRange(range) || !selectsFieldOf(comp.loopStep(), comp.iterVar())) {
             return null;
         }
+        if (usesElementBare(comp.loopStep(), comp.iterVar())) {
+            // The element is read as JSON for a membership test in it, and is also compared or
+            // used as a scalar: refused (mixedElementVars), as the scalar needs its text.
+            mixedElementVars.add(comp.iterVar());
+        }
         return isJSONBValue(range);
     }
+
+    /**
+     * Names of comprehension elements that a membership test reads as JSON ({@code "q" in r})
+     * and that are also used as a scalar ({@code r == "x"}); the membership test is refused.
+     */
+    private final Set<String> mixedElementVars = new java.util.HashSet<>();
+
+    /**
+     * Whether {@code expr} holds a membership test in {@code name} itself and also uses
+     * {@code name} other than as the root of a field or index read, the collection of a
+     * membership test, the argument of {@code size} or the range of a comprehension.
+     */
+    private static boolean usesElementBare(CelExpr expr, String name) {
+        boolean[] found = new boolean[2]; // [membership in name, bare use of name]
+        Deque<CelExpr> todo = new ArrayDeque<>();
+        todo.push(expr);
+        while (!todo.isEmpty()) {
+            CelExpr e = todo.pop();
+            switch (e.getKind()) {
+                case IDENT -> {
+                    if (e.ident().name().equals(name)) {
+                        found[1] = true;
+                    }
+                }
+                case SELECT -> {
+                    if (!isIdentNamed(e.select().operand(), name)) {
+                        todo.push(e.select().operand());
+                    }
+                }
+                case CALL -> {
+                    CelCall call = e.call();
+                    String fn = call.function();
+                    boolean in = (IN.equals(fn) || OLD_IN.equals(fn)) && call.args().size() == 2;
+                    if (in && isIdentNamed(call.args().get(1), name)) {
+                        found[0] = true;
+                    }
+                    call.target().ifPresent(t -> {
+                        if (!("size".equals(fn) && isIdentNamed(t, name))) {
+                            todo.push(t);
+                        }
+                    });
+                    for (int i = 0; i < call.args().size(); i++) {
+                        CelExpr arg = call.args().get(i);
+                        boolean root = (in && i == 1) || (INDEX.equals(fn) && i == 0) || "size".equals(fn);
+                        if (!(root && isIdentNamed(arg, name))) {
+                            todo.push(arg);
+                        }
+                    }
+                }
+                case LIST -> e.list().elements().forEach(todo::push);
+                case MAP -> e.map().entries().forEach(en -> {
+                    todo.push(en.key());
+                    todo.push(en.value());
+                });
+                case STRUCT -> e.struct().entries().forEach(en -> todo.push(en.value()));
+                case COMPREHENSION -> {
+                    CelComprehension c = e.comprehension();
+                    if (!isIdentNamed(c.iterRange(), name)) {
+                        todo.push(c.iterRange());
+                    }
+                    if (!name.equals(c.iterVar()) && !name.equals(c.accuVar())) {
+                        todo.push(c.loopCondition());
+                        todo.push(c.loopStep());
+                        todo.push(c.result());
+                    }
+                    todo.push(c.accuInit());
+                }
+                default -> { }
+            }
+        }
+        return found[0] && found[1];
+    }
+
 
     /**
      * Whether the predicate of a comprehension over a list of scalars ({@link #jsonElementsOf} is
@@ -5780,6 +5944,12 @@ class Converter {
             }
             case CALL -> {
                 CelCall call = expr.call();
+                if ((IN.equals(call.function()) || OLD_IN.equals(call.function())) && call.args().size() == 2
+                        && call.args().get(1).getKind() == Kind.IDENT
+                        && call.args().get(1).ident().name().equals(name)) {
+                    // "q" in r: the element is a list or an object, read as JSON.
+                    return true;
+                }
                 if (call.target().isPresent() && selectsFieldOf(call.target().get(), name)) {
                     return true;
                 }
@@ -7220,7 +7390,7 @@ class Converter {
                 // (SPEC.md, "JSON key chains", "A chain after a list index"): tree["rows"][0]["a"]
                 // is tree.rows[0].a.
                 boolean json = INDEX.equals(call.function()) && args.size() == 2 && args.get(0).json()
-                        && isJSONListIndexOperand(call.args().get(1)) && !isMapType(getType(call.args().get(0)));
+                        && isJSONListIndexOperand(args.get(1).expr()) && !isMapType(getType(call.args().get(0)));
                 if (!changed) {
                     return new KeyRewrite(e, json);
                 }

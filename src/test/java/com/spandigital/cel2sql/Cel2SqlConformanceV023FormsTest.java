@@ -184,7 +184,10 @@ class Cel2SqlConformanceV023FormsTest {
             .isEqualTo("age = ANY(CAST(ARRAY(SELECT jsonb_array_elements_text(nums_doc->'nums')) AS BIGINT[]))");
         assertThat(convert("age in nums_doc.nums", SPARK))
             .isEqualTo("array_contains(from_json(get_json_object(nums_doc, '$.nums'), 'ARRAY<BIGINT>'), age)");
-        assertThat(convert("age in nums_doc.nums", MYSQL)).isEqualTo("JSON_OVERLAPS(JSON_ARRAY(age), nums_doc->'$.nums')");
+        // JSON_ARRAY(NULL) is [null], which would find a JSON null: a column sought is tested by MEMBER OF
+        // (suite v0.34.0 review, "a NULL column sought is FALSE").
+        assertThat(convert("age in nums_doc.nums", MYSQL)).isEqualTo("COALESCE(age MEMBER OF(nums_doc->'$.nums'), "
+            + "CASE WHEN nums_doc->'$.nums' IS NOT NULL THEN FALSE END)");
     }
 
     /** MySQL: an element of a list of strings is text; of a list of ints it keeps JSON_EXTRACT. */
