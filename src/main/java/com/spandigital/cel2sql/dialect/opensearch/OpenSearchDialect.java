@@ -433,10 +433,6 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONFieldAccess(StringBuilder w, SqlWriter writeBase, String fieldName, boolean isFinal)
             throws ConversionException {
-        if (Dialect.isJSONListIndexStep(fieldName)) {
-            // A chain after a list index (SPEC.md, "JSON key chains"): OpenSearch has no list index.
-            throw unsupported("list index");
-        }
         validateJSONKey(fieldName);
         writeBase.write();
         w.append('.').append(fieldName);
@@ -977,6 +973,13 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
             case "current_datetime", "timestamp" -> throw unsupported(function + "() with a time zone");
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
+    }
+
+    /** A chain after a list index (SPEC.md, "JSON key chains"): OpenSearch has no list index. */
+    @Override
+    public void writeJSONListIndexStep(StringBuilder w, SqlWriter writeBase, long index, boolean isFinal)
+            throws ConversionException {
+        throw unsupported("list index");
     }
 
     /** OpenSearch has no list index. */

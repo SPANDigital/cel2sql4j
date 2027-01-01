@@ -1148,52 +1148,63 @@ public interface Dialect {
     }
 
     /**
-     * Whether a step of a JSON path is a list index rather than a key: the converter writes the
-     * literal index of an element of a JSON list that more steps follow as its decimal digits
-     * (cel2sql-conformance SPEC.md, "JSON key chains", "A chain after a list index"). A key is a
-     * plain name, which never starts with a digit ({@link #validateJSONKey}), so the two are
-     * never confused.
+     * Whether step {@code i} of {@code path} is a list index rather than a key: only a
+     * {@link JSONPath} holds indexes, and it records which steps they are by position, not by
+     * their text (cel2sql-conformance SPEC.md, "JSON key chains", "A chain after a list index").
+     * Every step of any other list is a key, so a key is never written as an index, whatever
+     * text it holds.
      */
-    static boolean isJSONListIndexStep(String step) {
-        if (step.isEmpty()) {
-            return false;
-        }
-        for (int i = 0; i < step.length(); i++) {
-            char c = step.charAt(i);
-            if (c < '0' || c > '9') {
-                return false;
-            }
-        }
-        return true;
+    static boolean isJSONListIndexStep(List<String> path, int i) {
+        return path instanceof JSONPath p && p.isIndex(i);
     }
 
-    /** Whether any step of {@code path} is a list index ({@link #isJSONListIndexStep}). */
+    /** Whether any step of {@code path} is a list index ({@link #isJSONListIndexStep(List, int)}). */
     static boolean hasJSONListIndexStep(List<String> path) {
-        for (String step : path) {
-            if (isJSONListIndexStep(step)) {
-                return true;
-            }
-        }
-        return false;
+        return path instanceof JSONPath p && p.hasIndex();
     }
 
     /**
-     * The text of one step of a path in the {@code $.a.b} syntax: {@code [0]} for a list index
-     * ({@link #isJSONListIndexStep}), otherwise {@code .} and the escaped key.
+     * The text of step {@code i} of {@code path} in the {@code $.a.b} syntax: {@code [0]} for a
+     * list index ({@link #isJSONListIndexStep(List, int)}), otherwise {@code .} and
+     * {@code escaped}, the key as the dialect escapes it for the SQL string the path stands in.
+     * The syntax has no room for a key that is not a plain name ({@code a.b}, {@code [0]},
+     * {@code a b}), so such a key fails with "Invalid field name" here too, whoever calls.
      */
-    static String jsonPathStep(String step, String escaped) {
-        return isJSONListIndexStep(step) ? "[" + step + "]" : "." + escaped;
+    static String jsonPathStep(List<String> path, int i, String escaped) throws ConversionException {
+        if (isJSONListIndexStep(path, i)) {
+            return "[" + path.get(i) + "]";
+        }
+        String key = path.get(i);
+        if (key == null || !PLAIN_NAME.matcher(key).matches()) {
+            throw ConversionException.of("Invalid field name", String.format(
+                    "JSON key \"%s\" must start with a letter or underscore and contain only "
+                            + "alphanumeric characters and underscores", key));
+        }
+        return "." + escaped;
+    }
+
+    /**
+     * Writes element {@code index} of the JSON list {@code writeBase} as a step of a path, JSON
+     * where more steps follow and text where {@code isFinal}: the default is the arrow of
+     * PostgreSQL and DuckDB, {@code ->0} and {@code ->>0}. It is the index step of the default
+     * {@link #writeJSONPathAccess}, as {@link #writeJSONFieldAccess} is its key step. OpenSearch,
+     * which has no list index, fails.
+     */
+    default void writeJSONListIndexStep(StringBuilder w, SqlWriter writeBase, long index, boolean isFinal)
+            throws ConversionException {
+        writeBase.write();
+        w.append(isFinal ? "->>" : "->").append(index);
     }
 
     private static void writeJSONPathStep(Dialect dialect, StringBuilder w, SqlWriter writeBase, List<String> path,
                                           int length, boolean isFinal) throws ConversionException {
-        if (length == 1) {
-            dialect.writeJSONFieldAccess(w, writeBase, path.get(0), isFinal);
-            return;
+        SqlWriter inner = length == 1 ? writeBase
+                : () -> writeJSONPathStep(dialect, w, writeBase, path, length - 1, false);
+        if (isJSONListIndexStep(path, length - 1)) {
+            dialect.writeJSONListIndexStep(w, inner, Long.parseLong(path.get(length - 1)), isFinal);
+        } else {
+            dialect.writeJSONFieldAccess(w, inner, path.get(length - 1), isFinal);
         }
-        dialect.writeJSONFieldAccess(w,
-                () -> writeJSONPathStep(dialect, w, writeBase, path, length - 1, false),
-                path.get(length - 1), isFinal);
     }
 
     /**

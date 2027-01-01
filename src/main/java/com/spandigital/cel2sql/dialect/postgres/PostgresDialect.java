@@ -378,11 +378,11 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
             return;
         }
         writeRoot.write();
-        for (String segment : pathSegments) {
-            if (Dialect.isJSONListIndexStep(segment)) {
-                w.append("->").append(segment);
+        for (int i = 0; i < pathSegments.size(); i++) {
+            if (Dialect.isJSONListIndexStep(pathSegments, i)) {
+                w.append("->").append(pathSegments.get(i));
             } else {
-                w.append("->'").append(escapeJSONFieldName(segment)).append('\'');
+                w.append("->'").append(escapeJSONFieldName(pathSegments.get(i))).append('\'');
             }
         }
         w.append(" IS NOT NULL");

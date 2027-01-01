@@ -1,6 +1,7 @@
 package com.spandigital.cel2sql.dialect.mysql;
 
 import com.spandigital.cel2sql.dialect.Dialect;
+import com.spandigital.cel2sql.dialect.JSONPath;
 import com.spandigital.cel2sql.dialect.DialectName;
 import com.spandigital.cel2sql.dialect.IndexAdvisor;
 import com.spandigital.cel2sql.dialect.IndexPattern;
@@ -323,6 +324,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONFieldAccess(StringBuilder w, SqlWriter writeBase, String fieldName, boolean isFinal) throws ConversionException {
+        validateJSONKey(fieldName); // a step of a $ path has room only for a plain name
         writeBase.write();
         String escapedField = escapeJSONFieldName(fieldName);
         if (isFinal) {
@@ -353,9 +355,9 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         w.append('\'');
     }
 
-    private static void writePathText(StringBuilder w, List<String> path) {
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+    private static void writePathText(StringBuilder w, List<String> path) throws ConversionException {
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
     }
 
@@ -369,7 +371,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
             throws ConversionException {
         boolean any = false;
         for (int i = 0; i < path.size() - 1; i++) {
-            if (!Dialect.isJSONListIndexStep(path.get(i))) {
+            if (!Dialect.isJSONListIndexStep(path, i)) {
                 continue;
             }
             if (any) {
@@ -390,7 +392,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     /** Whether {@code path} has a list index that more steps follow. */
     private static boolean needsArrayTest(List<String> path) {
         for (int i = 0; i < path.size() - 1; i++) {
-            if (Dialect.isJSONListIndexStep(path.get(i))) {
+            if (Dialect.isJSONListIndexStep(path, i)) {
                 return true;
             }
         }
@@ -416,6 +418,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
+        validateJSONKey(fieldName); // a step of a $ path has room only for a plain name
         String escapedField = escapeJSONFieldName(fieldName);
         w.append("JSON_CONTAINS_PATH(");
         writeBase.write();
@@ -451,8 +454,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
                                              boolean isJSONB) throws ConversionException {
-        List<String> full = new java.util.ArrayList<>(path);
-        full.add(Long.toString(index));
+        JSONPath full = JSONPath.of(path).copy().addIndex(index);
         w.append("JSON_TYPE(");
         writeArrayGuarded(w, writeBase, full, () -> writeRawPathAccess(w, writeBase, full, false));
         w.append(") = 'NULL'");
@@ -933,8 +935,7 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
             throws ConversionException {
-        List<String> full = new java.util.ArrayList<>(path);
-        full.add(Long.toString(index));
+        JSONPath full = JSONPath.of(path).copy().addIndex(index);
         writeArrayGuarded(w, writeBase, full, () -> writeRawPathAccess(w, writeBase, full, true));
     }
 

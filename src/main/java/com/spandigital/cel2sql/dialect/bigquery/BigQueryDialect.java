@@ -225,6 +225,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONFieldAccess(StringBuilder w, SqlWriter writeBase, String fieldName, boolean isFinal) throws ConversionException {
+        validateJSONKey(fieldName); // a step of a $ path has room only for a plain name
         String escapedField = escapeJSONFieldName(fieldName);
         if (isFinal) {
             w.append("JSON_VALUE(");
@@ -251,8 +252,8 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(isFinal ? "JSON_VALUE(" : "JSON_QUERY(");
         writeBase.write();
         w.append(", '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append("')");
     }
@@ -265,6 +266,7 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
      */
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
+        validateJSONKey(fieldName); // a step of a $ path has room only for a plain name
         String escapedField = escapeJSONFieldName(fieldName);
         w.append("JSON_QUERY(");
         writeBase.write();
@@ -302,8 +304,8 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append("JSON_TYPE(JSON_QUERY(");
         writeBase.write();
         w.append(", '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append('[').append(index).append("]')) = 'null'");
     }
@@ -671,8 +673,8 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append("JSON_VALUE(");
         writeBase.write();
         w.append(", '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append('[').append(index).append("]')");
     }

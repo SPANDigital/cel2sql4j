@@ -268,6 +268,7 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
+        validateJSONKey(fieldName); // a step of a $ path has room only for a plain name
         w.append("json_exists(");
         writeBase.write();
         String escapedField = escapeJSONFieldName(fieldName);
