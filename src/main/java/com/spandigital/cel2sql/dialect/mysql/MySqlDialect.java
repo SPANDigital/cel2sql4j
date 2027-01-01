@@ -342,12 +342,76 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         if (path.isEmpty()) {
             throw new IllegalArgumentException("a JSON path needs at least one key");
         }
+        writeArrayGuarded(w, writeBase, path, () -> writeRawPathAccess(w, writeBase, path, isFinal));
+    }
+
+    private void writeRawPathAccess(StringBuilder w, SqlWriter writeBase, List<String> path, boolean isFinal)
+            throws ConversionException {
         writeBase.write();
         w.append(isFinal ? "->>'$" : "->'$");
-        for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
-        }
+        writePathText(w, path);
         w.append('\'');
+    }
+
+    private static void writePathText(StringBuilder w, List<String> path) {
+        for (String key : path) {
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        }
+    }
+
+    /**
+     * Writes {@code JSON_TYPE(x->'$.rows') = 'ARRAY'}, joined by {@code AND}, for each list that
+     * a list index of {@code path} reads with more steps after it, and answers whether there was
+     * one. MySQL reads {@code [0]} of a value that is not an array as the value itself, where CEL
+     * fails (cel2sql-conformance SPEC.md, "JSON key chains", "A chain after a list index").
+     */
+    private boolean writeArrayTests(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        boolean any = false;
+        for (int i = 0; i < path.size() - 1; i++) {
+            if (!Dialect.isJSONListIndexStep(path.get(i))) {
+                continue;
+            }
+            if (any) {
+                w.append(" AND ");
+            }
+            w.append("JSON_TYPE(");
+            if (i == 0) {
+                writeBase.write();
+            } else {
+                writeRawPathAccess(w, writeBase, path.subList(0, i), false);
+            }
+            w.append(") = 'ARRAY'");
+            any = true;
+        }
+        return any;
+    }
+
+    /** Whether {@code path} has a list index that more steps follow. */
+    private static boolean needsArrayTest(List<String> path) {
+        for (int i = 0; i < path.size() - 1; i++) {
+            if (Dialect.isJSONListIndexStep(path.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Writes {@code read} as it is, or as {@code CASE WHEN <array tests> THEN <read> END} where
+     * {@code path} reads through a list index ({@link #writeArrayTests}).
+     */
+    private void writeArrayGuarded(StringBuilder w, SqlWriter writeBase, List<String> path, SqlWriter read)
+            throws ConversionException {
+        if (!needsArrayTest(path)) {
+            read.write();
+            return;
+        }
+        w.append("CASE WHEN ");
+        writeArrayTests(w, writeBase, path);
+        w.append(" THEN ");
+        read.write();
+        w.append(" END");
     }
 
     @Override
@@ -387,13 +451,11 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
                                              boolean isJSONB) throws ConversionException {
+        List<String> full = new java.util.ArrayList<>(path);
+        full.add(Long.toString(index));
         w.append("JSON_TYPE(");
-        writeBase.write();
-        w.append("->'$");
-        for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
-        }
-        w.append('[').append(index).append("]') = 'NULL'");
+        writeArrayGuarded(w, writeBase, full, () -> writeRawPathAccess(w, writeBase, full, false));
+        w.append(") = 'NULL'");
     }
 
     /** {@code NOT (x <=> v)}: {@code <=>} is the null-safe equality (SPEC.md, "NULL columns"). */
@@ -445,14 +507,48 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
         return true;
     }
 
+    /** {@code JSON_TYPE(x->'$.a') = 'OBJECT'}, {@code JSON_TYPE(x)} for no steps. */
+    @Override
+    public void writeJSONObjectTest(StringBuilder w, SqlWriter writeBase, List<String> parentPath, boolean isJSONB)
+            throws ConversionException {
+        w.append("JSON_TYPE(");
+        if (parentPath.isEmpty()) {
+            writeBase.write();
+        } else {
+            writeRawPathAccess(w, writeBase, parentPath, false);
+        }
+        w.append(") = 'OBJECT'");
+    }
+
+    /**
+     * The guard of {@code has()} away from the top: the tests that each list a list index reads
+     * is an array join the test of the parent, {@code CASE WHEN JSON_TYPE(tree->'$.rows') = 'ARRAY'
+     * AND JSON_TYPE(tree->'$.rows[0].a') = 'OBJECT' THEN JSON_CONTAINS_PATH(...) END}.
+     */
+    @Override
+    public void writeGuardedJSONPresence(StringBuilder w, boolean isJSONB, List<String> path, SqlWriter writeRoot)
+            throws ConversionException {
+        w.append("CASE WHEN ");
+        if (writeArrayTests(w, writeRoot, path)) {
+            w.append(" AND ");
+        }
+        writeJSONObjectTest(w, writeRoot, path.subList(0, path.size() - 1), isJSONB);
+        w.append(" THEN ");
+        writeRawExtractPath(w, path, writeRoot);
+        w.append(" END");
+    }
+
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
+        writeArrayGuarded(w, writeRoot, pathSegments, () -> writeRawExtractPath(w, pathSegments, writeRoot));
+    }
+
+    private void writeRawExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot)
+            throws ConversionException {
         w.append("JSON_CONTAINS_PATH(");
         writeRoot.write();
         w.append(", 'one', '$");
-        for (String segment : pathSegments) {
-            w.append('.').append(escapeJSONFieldName(segment));
-        }
+        writePathText(w, pathSegments);
         w.append("')");
     }
 
@@ -837,12 +933,9 @@ public final class MySqlDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
             throws ConversionException {
-        writeBase.write();
-        w.append("->>'$");
-        for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
-        }
-        w.append('[').append(index).append("]'");
+        List<String> full = new java.util.ArrayList<>(path);
+        full.add(Long.toString(index));
+        writeArrayGuarded(w, writeBase, full, () -> writeRawPathAccess(w, writeBase, full, true));
     }
 
     /** {@code CAST(x->>'$.k' AS UNSIGNED)}. */

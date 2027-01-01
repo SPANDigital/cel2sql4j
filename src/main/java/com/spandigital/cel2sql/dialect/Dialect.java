@@ -1147,6 +1147,44 @@ public interface Dialect {
         writeElement.write();
     }
 
+    /**
+     * Whether a step of a JSON path is a list index rather than a key: the converter writes the
+     * literal index of an element of a JSON list that more steps follow as its decimal digits
+     * (cel2sql-conformance SPEC.md, "JSON key chains", "A chain after a list index"). A key is a
+     * plain name, which never starts with a digit ({@link #validateJSONKey}), so the two are
+     * never confused.
+     */
+    static boolean isJSONListIndexStep(String step) {
+        if (step.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < step.length(); i++) {
+            char c = step.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Whether any step of {@code path} is a list index ({@link #isJSONListIndexStep}). */
+    static boolean hasJSONListIndexStep(List<String> path) {
+        for (String step : path) {
+            if (isJSONListIndexStep(step)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The text of one step of a path in the {@code $.a.b} syntax: {@code [0]} for a list index
+     * ({@link #isJSONListIndexStep}), otherwise {@code .} and the escaped key.
+     */
+    static String jsonPathStep(String step, String escaped) {
+        return isJSONListIndexStep(step) ? "[" + step + "]" : "." + escaped;
+    }
+
     private static void writeJSONPathStep(Dialect dialect, StringBuilder w, SqlWriter writeBase, List<String> path,
                                           int length, boolean isFinal) throws ConversionException {
         if (length == 1) {
@@ -1168,6 +1206,79 @@ public interface Dialect {
      */
     default boolean supportsJSONKeyPresence() {
         return true;
+    }
+
+    /**
+     * Whether {@code has()} of a JSON key away from the top of the condition is guarded by a test
+     * that its parent is an object, {@code CASE WHEN <test> THEN <has() form> END}
+     * ({@link #writeJSONObjectTest}): {@code has(e.f)} is an error where {@code e} is not an
+     * object, and there the condition must be NULL (cel2sql-conformance SPEC.md, "JSON key
+     * chains", "has() where CEL fails"). The default is true. Spark, whose form is NULL there
+     * already, answers false.
+     */
+    default boolean guardsJSONPresence() {
+        return true;
+    }
+
+    /**
+     * Writes the test that the value at {@code parentPath} (keys and list indexes, possibly none)
+     * inside the JSON value {@code writeBase} is an object: TRUE where it is, and FALSE or NULL
+     * where it is another JSON type, missing, or the column is NULL. For no steps the value is the
+     * column or variable itself. The default fails, as a dialect that guards must say how.
+     *
+     * @param isJSONB whether the value is {@code jsonb} rather than {@code json}, where the
+     *                dialect tells them apart
+     */
+    default void writeJSONObjectTest(StringBuilder w, SqlWriter writeBase, List<String> parentPath, boolean isJSONB)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "has() of a JSON key away from the top is not supported by the " + name() + " dialect");
+    }
+
+    /**
+     * Writes the value at {@code path} inside {@code writeBase} as JSON, for
+     * {@link #writeJSONObjectTest}: the value itself for no steps, otherwise
+     * {@link #writeJSONPathAccess} with every step as JSON.
+     */
+    default void writeJSONValueAt(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        if (path.isEmpty()) {
+            writeBase.write();
+        } else {
+            writeJSONPathAccess(w, writeBase, path, false);
+        }
+    }
+
+    /**
+     * Writes {@code has()} of the JSON key {@code fieldName} of the value {@code writeBase}, one
+     * key. The default is {@link #writeJSONExistence}. PostgreSQL overrides it with
+     * {@code x->'k' IS NOT NULL} on {@code jsonb} as on {@code json}: {@code x ? 'k'} is true of a
+     * list that holds the string {@code k} and of that string itself, where CEL fails
+     * (cel2sql-conformance SPEC.md, "JSON key chains", "has() where CEL fails").
+     */
+    default void writeJSONKeyPresence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase)
+            throws ConversionException {
+        writeJSONExistence(w, isJSONB, fieldName, writeBase);
+    }
+
+    /**
+     * Writes {@code has()} of {@code path} (at least one key) inside {@code writeRoot} away from the
+     * top, where it must be NULL wherever the parent is not an object:
+     * {@code CASE WHEN <writeJSONObjectTest of the parent> THEN <form> END}, the form
+     * {@link #writeJSONKeyPresence} for one key and {@link #writeJSONExtractPath} for more. Only
+     * called where {@link #guardsJSONPresence}. MySQL joins its list tests to the object test.
+     */
+    default void writeGuardedJSONPresence(StringBuilder w, boolean isJSONB, List<String> path, SqlWriter writeRoot)
+            throws ConversionException {
+        w.append("CASE WHEN ");
+        writeJSONObjectTest(w, writeRoot, path.subList(0, path.size() - 1), isJSONB);
+        w.append(" THEN ");
+        if (path.size() == 1) {
+            writeJSONKeyPresence(w, isJSONB, path.get(0), writeRoot);
+        } else {
+            writeJSONExtractPath(w, isJSONB, path, writeRoot);
+        }
+        w.append(" END");
     }
 
     /** Writes a JSON key existence check. */

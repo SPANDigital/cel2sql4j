@@ -255,7 +255,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         writeBase.write();
         w.append(", '$");
         for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
         }
         w.append("')");
     }
@@ -309,7 +309,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         writeBase.write();
         w.append("), '$");
         for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
         }
         w.append("'))");
     }
@@ -322,7 +322,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         writeBase.write();
         w.append("), '$");
         for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
         }
         w.append('[').append(index).append("]'))");
     }
@@ -339,7 +339,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         writeBase.write();
         w.append("), '$");
         for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
         }
         w.append("')) = 'VOID'");
     }
@@ -352,7 +352,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         writeBase.write();
         w.append("), '$");
         for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
         }
         w.append('[').append(index).append("]')) = 'VOID'");
     }
@@ -388,17 +388,74 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
     }
 
     /**
-     * {@code array_contains(json_object_keys(get_json_object(x, '$.a')), 'b')}: the keys of the
-     * parent, read with {@code get_json_object} (which gives an object as its JSON text), as
-     * {@link #writeJSONExistence}. A missing parent makes the test NULL.
+     * {@code map_contains_key(from_json(x, 'STRUCT<`a`: MAP<STRING, STRING>>').`a`, 'b')}: the
+     * parent, the object the keys before the last reach, is read with {@code from_json} from the
+     * value at the root of the path, each key before it a struct field and the parent a map of
+     * strings, which takes any JSON value as its text (cel2sql-conformance SPEC.md, "has() on
+     * BigQuery and Spark"). A parent that is not an object, a missing one, one under a key that is
+     * not an object and a NULL column make the field, and so the test, NULL, with and without ANSI
+     * mode, so the form takes no guard ({@link #guardsJSONPresence}). Before v0.33.0 the
+     * parent was read with {@code get_json_object}, which strips the quotes of a string, so a
+     * string holding {@code {"b":null}} was read as an object.
      */
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
         List<String> parent = pathSegments.subList(0, pathSegments.size() - 1);
         String key = pathSegments.get(pathSegments.size() - 1);
-        w.append("array_contains(json_object_keys(");
-        SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot, parent, "", SparkDialect::escapeJSONFieldName);
-        w.append("), '").append(escapeJSONFieldName(key)).append("')");
+        int lastIndex = -1;
+        for (int i = 0; i < parent.size(); i++) {
+            if (Dialect.isJSONListIndexStep(parent.get(i))) {
+                lastIndex = i;
+            }
+        }
+        if (lastIndex < 0) {
+            writeMapContainsKey(w, writeRoot, parent, key);
+            return;
+        }
+        // After a list index the root is the element, read by get_json_object with the path up to
+        // the index and parsed by itself, so that another element that is not an object does not
+        // hide it; get_json_object of the parent's path is NULL where a list is not a list, the
+        // element is not an object (a string holding one included), or the parent is missing
+        // (SPEC.md, "has() on BigQuery and Spark"). The test needs a key between the index and
+        // the last one; the suite gives no form for the element as the parent.
+        List<String> element = parent.subList(0, lastIndex + 1);
+        List<String> keys = parent.subList(lastIndex + 1, parent.size());
+        if (keys.isEmpty()) {
+            throw ConversionException.of("Unsupported dialect feature",
+                    "has() of a key of a JSON list element is not supported by the Spark dialect");
+        }
+        w.append("CASE WHEN ");
+        SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot, parent, " IS NOT NULL",
+                SparkDialect::escapeJSONFieldName);
+        w.append(" THEN ");
+        writeMapContainsKey(w, () -> SqlEmitters.writeJsonPathProbe(w, "get_json_object", writeRoot, element, "",
+                SparkDialect::escapeJSONFieldName), keys, key);
+        w.append(" END");
+    }
+
+    /**
+     * {@code map_contains_key(from_json(x, 'STRUCT<`a`: MAP<STRING, STRING>>').`a`, 'b')}: each of
+     * {@code keys} a struct field, the last of them the parent, a map.
+     */
+    private static void writeMapContainsKey(StringBuilder w, SqlWriter writeRoot, List<String> keys, String key)
+            throws ConversionException {
+        String schema = "MAP<STRING, STRING>";
+        for (int i = keys.size() - 1; i >= 0; i--) {
+            schema = "STRUCT<`" + keys.get(i) + "`: " + schema + ">";
+        }
+        w.append("map_contains_key(from_json(");
+        writeRoot.write();
+        w.append(", '").append(schema).append("')");
+        for (String k : keys) {
+            w.append(".`").append(k).append('`');
+        }
+        w.append(", '").append(escapeJSONFieldName(key)).append("')");
+    }
+
+    /** False: {@link #writeJSONExtractPath} is NULL wherever the parent is not an object. */
+    @Override
+    public boolean guardsJSONPresence() {
+        return false;
     }
 
     /**
@@ -813,7 +870,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         writeBase.write();
         w.append(", '$");
         for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
         }
         w.append('[').append(index).append("]')");
     }

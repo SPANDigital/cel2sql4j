@@ -277,6 +277,19 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         }
     }
 
+    /**
+     * {@code x->'k' IS NOT NULL} on {@code jsonb} as on {@code json}: {@code ->} gives NULL where
+     * {@code x} is not an object and the JSON value null for a key whose value is null, where
+     * {@code x ? 'k'} is true of a list holding the string {@code k} and of that string
+     * (cel2sql-conformance SPEC.md, "JSON key chains", "has() where CEL fails").
+     */
+    @Override
+    public void writeJSONKeyPresence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase)
+            throws ConversionException {
+        writeBase.write();
+        w.append("->'").append(escapeJSONFieldName(fieldName)).append("' IS NOT NULL");
+    }
+
     @Override
     public void writeJSONArrayElements(StringBuilder w, boolean isJSONB, boolean asText, SqlWriter writeExpr) throws ConversionException {
         if (isJSONB) {
@@ -327,6 +340,15 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
         w.append("->").append(index).append(") = 'null'");
     }
 
+    /** {@code jsonb_typeof(x->'a') = 'object'}, {@code json_typeof} for a {@code json} value. */
+    @Override
+    public void writeJSONObjectTest(StringBuilder w, SqlWriter writeBase, List<String> parentPath, boolean isJSONB)
+            throws ConversionException {
+        w.append(isJSONB ? "jsonb_typeof(" : "json_typeof(");
+        writeJSONValueAt(w, writeBase, parentPath);
+        w.append(") = 'object'");
+    }
+
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
         // Not jsonb_extract_path_text: it gives SQL NULL for a key whose value is JSON null,
@@ -348,13 +370,20 @@ public final class PostgresDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONExtractPath(StringBuilder w, boolean isJSONB, List<String> pathSegments,
                                      SqlWriter writeRoot) throws ConversionException {
-        if (isJSONB) {
+        // jsonb_extract_path reads a list index '0' as a key of an object too, so a path with
+        // one is the chain of ->, whose integer step reads only an array (SPEC.md, "JSON key
+        // chains", "A chain after a list index").
+        if (isJSONB && !Dialect.hasJSONListIndexStep(pathSegments)) {
             writeJSONExtractPath(w, pathSegments, writeRoot);
             return;
         }
         writeRoot.write();
         for (String segment : pathSegments) {
-            w.append("->'").append(escapeJSONFieldName(segment)).append('\'');
+            if (Dialect.isJSONListIndexStep(segment)) {
+                w.append("->").append(segment);
+            } else {
+                w.append("->'").append(escapeJSONFieldName(segment)).append('\'');
+            }
         }
         w.append(" IS NOT NULL");
     }

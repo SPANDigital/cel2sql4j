@@ -123,7 +123,7 @@ public final class SqlEmitters {
         writeRoot.write();
         w.append(", '$");
         for (String segment : pathSegments) {
-            w.append('.').append(escape.apply(segment));
+            w.append(Dialect.jsonPathStep(segment, escape.apply(segment)));
         }
         w.append("')").append(suffix);
     }
@@ -197,6 +197,11 @@ public final class SqlEmitters {
                                             boolean isFinal, UnaryOperator<String> escape)
             throws ConversionException {
         writeBase.write();
+        if (Dialect.isJSONListIndexStep(fieldName)) {
+            // A list index that is a step of the path: doc->'rows'->0->'a'.
+            w.append(isFinal ? "->>" : "->").append(fieldName);
+            return;
+        }
         w.append(isFinal ? "->>'" : "->'");
         w.append(escape.apply(fieldName)).append('\'');
     }

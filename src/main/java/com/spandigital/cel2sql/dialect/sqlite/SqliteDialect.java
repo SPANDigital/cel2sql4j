@@ -318,7 +318,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     private static void writeJSONPath(StringBuilder w, List<String> path) {
         w.append('$');
         for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
         }
     }
 
@@ -367,9 +367,25 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         writeBase.write();
         w.append(", '$");
         for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
         }
         w.append('[').append(index).append("]') = 'null'");
+    }
+
+    /** {@code json_type(x, '$.a') = 'object'}: one path under {@code json_type}; {@code json_type(x)} for none. */
+    @Override
+    public void writeJSONObjectTest(StringBuilder w, SqlWriter writeBase, List<String> parentPath, boolean isJSONB)
+            throws ConversionException {
+        w.append("json_type(");
+        writeBase.write();
+        if (!parentPath.isEmpty()) {
+            w.append(", '$");
+            for (String key : parentPath) {
+                w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+            }
+            w.append('\'');
+        }
+        w.append(") = 'object'");
     }
 
     @Override
@@ -884,7 +900,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         writeBase.write();
         w.append(", '$");
         for (String key : path) {
-            w.append('.').append(escapeJSONFieldName(key));
+            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
         }
         w.append('[').append(index).append("]')");
     }
