@@ -982,6 +982,19 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
         throw unsupported("list index");
     }
 
+    /** False: OpenSearch has no list index. */
+    @Override
+    public boolean supportsJSONListIndex() {
+        return false;
+    }
+
+    /** OpenSearch has no list index. */
+    @Override
+    public void writeJSONComputedIndexStep(StringBuilder w, SqlWriter writeBase, SqlWriter writeIndex,
+                                           boolean isFinal) throws ConversionException {
+        throw unsupported("list index");
+    }
+
     /** OpenSearch has no list index. */
     @Override
     public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)

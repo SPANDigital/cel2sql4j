@@ -87,13 +87,13 @@ class Cel2SqlConformanceV025FormsTest {
      */
     @Test
     void besideAnOperandThatMayFail() throws Exception {
-        assertThat(convert("slots[0] != age + 1", PG)).isEqualTo("CASE WHEN jsonb_typeof(slots->0) = 'null' AND "
-            + "age + 1 IS NOT NULL THEN TRUE ELSE (slots->>0)::numeric != age + 1 END");
-        assertThat(convert("slots[0] != name + \"x\"", PG)).isEqualTo("CASE WHEN jsonb_typeof(slots->0) = 'null' AND "
-            + "name || 'x' IS NOT NULL THEN TRUE ELSE slots->>0 != name || 'x' END");
-        assertThat(convert("!(slots[0] == string_list[0])", PG)).isEqualTo("NOT (CASE WHEN jsonb_typeof(slots->0) = "
-            + "'null' AND string_list[1] IS NOT NULL THEN FALSE ELSE slots->>0 = string_list[1] END)");
-        assertThat(convert("slots[0] == age + 1", PG)).isEqualTo("(slots->>0)::numeric = age + 1");
+        assertThat(convert("slots[0] != age + 1", PG)).isEqualTo("CASE WHEN jsonb_typeof(CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->0 END) = 'null' AND "
+            + "age + 1 IS NOT NULL THEN TRUE ELSE (CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->>0 END)::numeric != age + 1 END");
+        assertThat(convert("slots[0] != name + \"x\"", PG)).isEqualTo("CASE WHEN jsonb_typeof(CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->0 END) = 'null' AND "
+            + "name || 'x' IS NOT NULL THEN TRUE ELSE CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->>0 END != name || 'x' END");
+        assertThat(convert("!(slots[0] == string_list[0])", PG)).isEqualTo("NOT (CASE WHEN jsonb_typeof(CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->0 END) = "
+            + "'null' AND string_list[1] IS NOT NULL THEN FALSE ELSE CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->>0 END = string_list[1] END)");
+        assertThat(convert("slots[0] == age + 1", PG)).isEqualTo("(CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->>0 END)::numeric = age + 1");
         assertThat(convert("slots[0] != age + 1", new DuckDbDialect())).isEqualTo("CASE WHEN json_type(slots->0) = "
             + "'NULL' AND age + 1 IS NOT NULL THEN TRUE ELSE (slots->>0)::DOUBLE != age + 1 END");
     }
@@ -106,8 +106,8 @@ class Cel2SqlConformanceV025FormsTest {
     void twoValuesThatCanBeNull() throws Exception {
         assertThat(convert("string_list.exists(s, s == slots[0])", PG))
             .isEqualTo("EXISTS (SELECT 1 FROM UNNEST(string_list) AS s WHERE CASE WHEN s IS NULL OR "
-                + "jsonb_typeof(slots->0) = 'null' THEN s IS NULL AND jsonb_typeof(slots->0) = 'null' "
-                + "ELSE s = slots->>0 END)");
+                + "jsonb_typeof(CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->0 END) = 'null' THEN s IS NULL AND jsonb_typeof(CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->0 END) = 'null' "
+                + "ELSE s = CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->>0 END END)");
         assertThat(convert("slots[0] == name", new SparkDialect()))
             .isEqualTo("CASE WHEN schema_of_variant(variant_get(parse_json(slots), '$[0]')) = 'VOID' OR name IS NULL "
                 + "THEN schema_of_variant(variant_get(parse_json(slots), '$[0]')) = 'VOID' AND name IS NULL "

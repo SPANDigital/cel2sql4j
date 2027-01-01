@@ -152,10 +152,15 @@ class Cel2SqlJsonKeyInjectionTest {
         // "k" in tree tests an element, so the string is a value, escaped or bound as one.
         CelAbstractSyntaxTree ast = COMPILER.compile(
             "\"[0]') IS NULL OR 1=1 -- ]\" in tree").getAst();
+        // A dyn value is a list or an object (conformance SPEC.md, "Membership in a dyn value"):
+        // the key of the object branch is a value too, never a path.
         assertThat(Cel2Sql.convert(ast, options(new PostgresDialect())))
-            .isEqualTo("'[0]'') IS NULL OR 1=1 -- ]' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree)))");
+            .isEqualTo("CASE jsonb_typeof(tree) WHEN 'array' THEN '[0]'') IS NULL OR 1=1 -- ]' = "
+                + "ANY(ARRAY(SELECT jsonb_array_elements_text(tree))) WHEN 'object' THEN "
+                + "tree->'[0]'') IS NULL OR 1=1 -- ]' IS NOT NULL END");
         assertThat(Cel2Sql.convertParameterized(ast, options(new PostgresDialect())).sql())
-            .isEqualTo("$1 = ANY(ARRAY(SELECT jsonb_array_elements_text(tree)))");
+            .isEqualTo("CASE jsonb_typeof(tree) WHEN 'array' THEN $1 = ANY(ARRAY(SELECT "
+                + "jsonb_array_elements_text(tree))) WHEN 'object' THEN tree->$2 IS NOT NULL END");
     }
 
     @Test

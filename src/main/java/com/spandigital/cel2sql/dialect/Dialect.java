@@ -1095,18 +1095,13 @@ public interface Dialect {
     /**
      * Writes element {@code index} (from 0) of the list at {@code path} (at least one key) inside
      * the JSON value {@code writeBase}, as text: the index is a step of the path
-     * (cel2sql-conformance SPEC.md, "JSON lists"). The default is PostgreSQL's
-     * {@code doc->'labels'->>0}: the path read as JSON and {@code ->>} for the index.
+     * (cel2sql-conformance SPEC.md, "JSON lists"). The default is {@link #writeJSONPathAccess} of
+     * the path with the index as its last step, read as text: PostgreSQL's
+     * {@code doc->'labels'->>0}.
      */
     default void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
             throws ConversionException {
-        if (path.isEmpty()) {
-            // A list that is a JSON column or variable itself: labels->>0.
-            writeBase.write();
-        } else {
-            writeJSONPathAccess(w, writeBase, path, false);
-        }
-        w.append("->>").append(index);
+        writeJSONPathAccess(w, writeBase, JSONPath.of(path).copy().addIndex(index), true);
     }
 
     /**
@@ -1158,6 +1153,27 @@ public interface Dialect {
         return path instanceof JSONPath p && p.isIndex(i);
     }
 
+    /**
+     * The writer of step {@code i} of {@code path} if it is a list index computed at run time
+     * ({@link JSONPath#prependComputedIndex}), which writes the int {@code K}, otherwise null.
+     */
+    static SqlWriter computedJSONListIndex(List<String> path, int i) {
+        return path instanceof JSONPath p ? p.computedIndex(i) : null;
+    }
+
+    /** Whether any step of {@code path} is a computed list index ({@link #computedJSONListIndex}). */
+    static boolean hasComputedJSONListIndex(List<String> path) {
+        return path instanceof JSONPath p && p.hasComputedIndex();
+    }
+
+    /**
+     * Whether the JSON value {@code path} starts from is {@code jsonb} ({@link JSONPath#isJSONB});
+     * true for a path of keys only.
+     */
+    static boolean isJSONBPath(List<String> path) {
+        return !(path instanceof JSONPath p) || p.isJSONB();
+    }
+
     /** Whether any step of {@code path} is a list index ({@link #isJSONListIndexStep(List, int)}). */
     static boolean hasJSONListIndexStep(List<String> path) {
         return path instanceof JSONPath p && p.hasIndex();
@@ -1171,6 +1187,10 @@ public interface Dialect {
      * {@code a b}), so such a key fails with "Invalid field name" here too, whoever calls.
      */
     static String jsonPathStep(List<String> path, int i, String escaped) throws ConversionException {
+        if (computedJSONListIndex(path, i) != null) {
+            // A computed index has no text: the path is written by SqlEmitters.writeJsonPathString.
+            throw new IllegalStateException("a computed list index of a JSON path written as text");
+        }
         if (isJSONListIndexStep(path, i)) {
             return "[" + path.get(i) + "]";
         }
@@ -1196,15 +1216,187 @@ public interface Dialect {
         w.append(isFinal ? "->>" : "->").append(index);
     }
 
+    /**
+     * Writes element {@code K} of the JSON list {@code writeBase}, {@code K} a computed index
+     * ({@link #computedJSONListIndex}), as a step of a path: the default is the arrow of
+     * PostgreSQL and DuckDB, {@code ->(K)} and {@code ->>(K)}, NULL for a NULL {@code K}.
+     */
+    default void writeJSONComputedIndexStep(StringBuilder w, SqlWriter writeBase, SqlWriter writeIndex,
+                                            boolean isFinal) throws ConversionException {
+        writeBase.write();
+        w.append(isFinal ? "->>(" : "->(");
+        writeIndex.write();
+        w.append(')');
+    }
+
+    /**
+     * Writes the int {@code K} of a list index computed at run time, NULL wherever CEL fails on the
+     * index (cel2sql-conformance SPEC.md, "Computed list indexes", "An index into a JSON list").
+     * With {@code integral}, {@code writeValue} is an int, and {@code K} is
+     * {@code CASE WHEN i BETWEEN 0 AND 2147483647 THEN i END}; otherwise it is a number that may be
+     * a fraction, {@code CASE WHEN v BETWEEN 0 AND 2147483647 AND v = FLOOR(v) THEN CAST(v AS int)
+     * END}, inside {@code CASE WHEN <numberTest> THEN ... END} where {@code writeNumberTest} is not
+     * null. The bound is PostgreSQL's int4, which its {@code ->} takes. The default names the int
+     * {@link #computedIndexIntType()} and casts only a fraction.
+     */
+    default void writeComputedListIndex(StringBuilder w, SqlWriter writeNumberTest, SqlWriter writeValue,
+                                        boolean integral) throws ConversionException {
+        if (integral) {
+            w.append("CASE WHEN ");
+            writeValue.write();
+            w.append(" BETWEEN 0 AND 2147483647 THEN ");
+            writeComputedIntIndexValue(w, writeValue);
+            w.append(" END");
+            return;
+        }
+        if (writeNumberTest != null) {
+            w.append("CASE WHEN ");
+            writeNumberTest.write();
+            w.append(" THEN ");
+        }
+        w.append("CASE WHEN ");
+        writeValue.write();
+        w.append(" BETWEEN 0 AND 2147483647 AND ");
+        writeValue.write();
+        w.append(" = FLOOR(");
+        writeValue.write();
+        w.append(") THEN CAST(");
+        writeValue.write();
+        w.append(" AS ").append(computedIndexIntType()).append(") END");
+        if (writeNumberTest != null) {
+            w.append(" END");
+        }
+    }
+
+    /** The int an int index is, in the {@code THEN} of {@link #writeComputedListIndex}: the default is the value. */
+    default void writeComputedIntIndexValue(StringBuilder w, SqlWriter writeValue) throws ConversionException {
+        writeValue.write();
+    }
+
+    /** The integer type a computed index that may be a fraction is cast to. The default is {@code INTEGER}. */
+    default String computedIndexIntType() {
+        return "INTEGER";
+    }
+
+    /**
+     * Whether an index read from JSON is tested for being a JSON number
+     * ({@link #writeJSONIndexNumberTest}). The default is true. Spark answers false: its
+     * {@link #writeJSONIndexValue} is NULL for any other type already.
+     */
+    default boolean jsonIndexNeedsNumberTest() {
+        return true;
+    }
+
+    /**
+     * Writes the test that the value at {@code path} inside {@code writeBase} is a JSON number, for
+     * an index read from JSON ({@link #writeComputedListIndex}). The default fails.
+     */
+    default void writeJSONIndexNumberTest(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "a list index read from JSON is not supported by the " + name() + " dialect");
+    }
+
+    /**
+     * Writes the number at {@code path} inside {@code writeBase}, an index read from JSON, as
+     * {@code v} of {@link #writeComputedListIndex}. The default is {@link #writeJSONNumber} of the
+     * value read as text.
+     */
+    default void writeJSONIndexValue(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        writeJSONNumber(w, () -> writeJSONPathAccess(w, writeBase, path, true));
+    }
+
+    /**
+     * Writes the JSON null test of the JSON value {@code writeJSON}: {@code jsonb_typeof(X) = 'null'}
+     * and its like, for a read that reads nothing ({@link JSONPath#readsNothing}), whose JSON is
+     * {@code NULL}. {@code isJSONB} as for {@link #writeJSONNullTest}. The default fails.
+     */
+    default void writeJSONNullTestOf(StringBuilder w, SqlWriter writeJSON, boolean isJSONB)
+            throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "a JSON null test is not supported by the " + name() + " dialect");
+    }
+
     private static void writeJSONPathStep(Dialect dialect, StringBuilder w, SqlWriter writeBase, List<String> path,
                                           int length, boolean isFinal) throws ConversionException {
         SqlWriter inner = length == 1 ? writeBase
                 : () -> writeJSONPathStep(dialect, w, writeBase, path, length - 1, false);
-        if (isJSONListIndexStep(path, length - 1)) {
+        SqlWriter computed = computedJSONListIndex(path, length - 1);
+        if (computed != null) {
+            dialect.writeJSONComputedIndexStep(w, inner, computed, isFinal);
+        } else if (isJSONListIndexStep(path, length - 1)) {
             dialect.writeJSONListIndexStep(w, inner, Long.parseLong(path.get(length - 1)), isFinal);
         } else {
             dialect.writeJSONFieldAccess(w, inner, path.get(length - 1), isFinal);
         }
+    }
+
+    /**
+     * Writes {@code v in X} for a {@code dyn} JSON value {@code X}, the value at {@code path} (keys
+     * and list indexes, possibly none) inside {@code writeRoot}: a {@code CASE} on its JSON type,
+     * an array testing its elements, an object its keys, and NULL for any other value or a missing
+     * one, as CEL fails there (cel2sql-conformance SPEC.md, "JSON lists", "Membership in a
+     * {@code dyn} value"). {@code writeElem} writes the value sought, never into a path. With
+     * {@code coalesce} the list branch is {@code COALESCE(<form>, FALSE)} (away from the top, where
+     * {@link #jsonArrayMembershipNeedsCoalesce}). With {@code objectOnly}, for a value whose CEL type
+     * is a map, only the object branch is written, under a test that the value is an object. The
+     * default fails: OpenSearch has no membership in a JSON value.
+     */
+    default void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
+                                        boolean coalesce, boolean objectOnly) throws ConversionException {
+        throw ConversionException.of("Unsupported dialect feature",
+                "membership in a JSON value is not supported by the " + name() + " dialect");
+    }
+
+    /**
+     * Whether {@link #writeDynJSONMembership} with {@code objectOnly}, on a path without a list
+     * index, writes one function call, which {@code NOT} takes without parentheses. The default is
+     * false; Spark's {@code map_contains_key(...)} answers true.
+     */
+    default boolean writesJSONObjectMembershipAsCall() {
+        return false;
+    }
+
+    /**
+     * Writes {@code CASE <typeOf> WHEN <array> THEN <arrayForm> WHEN <object> THEN <objectForm> END},
+     * the list branch in {@code COALESCE(..., FALSE)} where {@code coalesce}, or, with
+     * {@code objectOnly}, {@code CASE WHEN <typeOf> = <object> THEN <objectForm> END}: the shape of
+     * {@link #writeDynJSONMembership} on the dialects that test the JSON type by name.
+     */
+    static void writeJSONTypeMembershipCase(StringBuilder w, SqlWriter typeOf, String array, String object,
+                                            SqlWriter arrayForm, SqlWriter objectForm, boolean coalesce,
+                                            boolean objectOnly) throws ConversionException {
+        if (objectOnly) {
+            w.append("CASE WHEN ");
+            typeOf.write();
+            w.append(" = '").append(object).append("' THEN ");
+            objectForm.write();
+            w.append(" END");
+            return;
+        }
+        w.append("CASE ");
+        typeOf.write();
+        w.append(" WHEN '").append(array).append("' THEN ");
+        if (coalesce) {
+            w.append("COALESCE(");
+        }
+        arrayForm.write();
+        if (coalesce) {
+            w.append(", FALSE)");
+        }
+        w.append(" WHEN '").append(object).append("' THEN ");
+        objectForm.write();
+        w.append(" END");
+    }
+
+    /**
+     * Whether a list held in JSON can be indexed. The default is true. OpenSearch answers false,
+     * and the converter fails with "Unsupported dialect feature" (cel2sql-conformance SPEC.md,
+     * "JSON key chains", "A chain after a list index").
+     */
+    default boolean supportsJSONListIndex() {
+        return true;
     }
 
     /**
@@ -1292,6 +1484,26 @@ public interface Dialect {
         w.append(" END");
     }
 
+    /**
+     * Whether {@code has()} of a key of the element of a comprehension over a JSON list can be
+     * written. The default is true; Spark answers false: it reads the elements as
+     * {@code ARRAY<STRING>}, and cannot tell a string that holds JSON text from an object
+     * (cel2sql-conformance SPEC.md, "has() on a loop element").
+     */
+    default boolean supportsJSONPresenceOnComprehensionElement() {
+        return true;
+    }
+
+    /**
+     * Writes the test that the element {@code iterVar} of a comprehension over a JSON list is an
+     * object, and answers whether it did, for a dialect whose JSON path reads the element only
+     * where it is JSON: SQLite's {@code r.type = 'object'}, as {@code json_type(r.value, '$.a')}
+     * fails on a string element. The default writes nothing and answers false.
+     */
+    default boolean writeComprehensionElementObjectTest(StringBuilder w, String iterVar) {
+        return false;
+    }
+
     /** Writes a JSON key existence check. */
     void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException;
 
@@ -1347,13 +1559,12 @@ public interface Dialect {
      * possibly none) inside the JSON value {@code writeBase} is JSON null: the index is a step of
      * the path, as for {@link #writeJSONListIndex}, and the test is that of
      * {@link #writeJSONNullTest} (cel2sql-conformance SPEC.md, "Missing keys and JSON null"). An
-     * index past the end, or a missing list, gives a NULL type and so a NULL test. The default
-     * fails, as {@link #writeJSONNullTest} does.
+     * index past the end, or a missing list, gives a NULL type and so a NULL test. The default is
+     * {@link #writeJSONNullTest} of the path with the index as its last step.
      */
     default void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
                                               boolean isJSONB) throws ConversionException {
-        throw ConversionException.of("Unsupported dialect feature",
-                "comparing a JSON value that may be JSON null is not supported by the " + name() + " dialect");
+        writeJSONNullTest(w, writeBase, JSONPath.of(path).copy().addIndex(index), isJSONB);
     }
 
     /**
@@ -1370,11 +1581,12 @@ public interface Dialect {
 
     /**
      * The null test of an element of a JSON list at an index, as {@link #writeJSONNullValueTest}
-     * is of a key. The default is {@link #writeJSONListElementNullTest}.
+     * is of a key. The default is {@link #writeJSONNullValueTest} of the path with the index as its
+     * last step.
      */
     default void writeJSONListElementNullValueTest(StringBuilder w, SqlWriter writeBase, List<String> path,
                                                    long index, boolean isJSONB) throws ConversionException {
-        writeJSONListElementNullTest(w, writeBase, path, index, isJSONB);
+        writeJSONNullValueTest(w, writeBase, JSONPath.of(path).copy().addIndex(index), isJSONB);
     }
 
     /**

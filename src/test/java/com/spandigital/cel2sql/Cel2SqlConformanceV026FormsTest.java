@@ -87,8 +87,8 @@ class Cel2SqlConformanceV026FormsTest {
     /** exists_one() over scalars compared with a dyn value takes the scalar subquery of elements lacking a field. */
     @Test
     void existsOneOverScalarsVersusDynValue() throws Exception {
-        String p = "CASE WHEN x IS NULL OR jsonb_typeof(slots->0) = 'null' THEN x IS NULL AND "
-            + "jsonb_typeof(slots->0) = 'null' ELSE x = slots->>0 END";
+        String p = "CASE WHEN x IS NULL OR jsonb_typeof(CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->0 END) = 'null' THEN x IS NULL AND "
+            + "jsonb_typeof(CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->0 END) = 'null' ELSE x = CASE WHEN jsonb_typeof(slots) = 'array' THEN slots->>0 END END";
         assertThat(convert("string_list.exists_one(x, x == slots[0])", PG))
             .isEqualTo("(SELECT CASE WHEN COUNT(*) = COUNT(" + p + ") THEN COUNT(CASE WHEN " + p
                 + " THEN 1 END) = 1 END FROM UNNEST(string_list) AS x)");

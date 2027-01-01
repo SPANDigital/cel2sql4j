@@ -319,17 +319,43 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append(") = 'NULL'");
     }
 
-    /** {@code json_type(slots->0) = 'NULL'}, {@code json_type(doc->'labels'->0) = 'NULL'}. */
+    /**
+     * {@code CASE json_type(X) WHEN 'ARRAY' THEN EXISTS (SELECT 1 FROM json_each(X) WHERE
+     * json_extract_string(value, '$') = 'q') WHEN 'OBJECT' THEN list_contains(json_keys(X), 'q') END}.
+     */
     @Override
-    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
-                                             boolean isJSONB) throws ConversionException {
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
+                                       boolean coalesce, boolean objectOnly) throws ConversionException {
+        SqlWriter x = () -> writeJSONValueAt(w, writeRoot, path);
+        Dialect.writeJSONTypeMembershipCase(w, () -> {
+            w.append("json_type(");
+            x.write();
+            w.append(')');
+        }, "ARRAY", "OBJECT", () -> writeJsonEachTextMembership(w, x, writeElem), () -> {
+            w.append("list_contains(json_keys(");
+            x.write();
+            w.append("), ");
+            writeElem.write();
+            w.append(')');
+        }, false, objectOnly);
+    }
+
+    /** {@code json_type(NULL) = 'NULL'}. */
+    @Override
+    public void writeJSONNullTestOf(StringBuilder w, SqlWriter writeJSON, boolean isJSONB)
+            throws ConversionException {
         w.append("json_type(");
-        if (path.isEmpty()) {
-            writeBase.write();
-        } else {
-            Dialect.super.writeJSONPathAccess(w, writeBase, path, false);
-        }
-        w.append("->").append(index).append(") = 'NULL'");
+        writeJSON.write();
+        w.append(") = 'NULL'");
+    }
+
+    /** {@code json_type(tree->'n') IN ('BIGINT', 'UBIGINT', 'DOUBLE')}. */
+    @Override
+    public void writeJSONIndexNumberTest(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        w.append("json_type(");
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append(") IN ('BIGINT', 'UBIGINT', 'DOUBLE')");
     }
 
     /** {@code json_type(x->'a') = 'OBJECT'}, a path of two steps or more in parentheses. */
@@ -343,7 +369,8 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
-        SqlEmitters.writeJsonPathProbe(w, "json_exists", writeRoot, pathSegments, "", DuckDbDialect::escapeJSONFieldName);
+        SqlEmitters.writeJsonPathProbe(w, "json_exists", writeRoot, pathSegments, "",
+                DuckDbDialect::escapeJSONFieldName, SqlEmitters.PathConcat.PIPES);
     }
 
     @Override
@@ -616,21 +643,6 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         if (!isOneParenGroup(w, start)) {
             w.insert(start, '(').append(')');
         }
-    }
-
-    /** {@code (doc->'labels'->>0)}: a chain, so in parentheses ("JSON access on DuckDB"). */
-    @Override
-    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
-            throws ConversionException {
-        if (path.isEmpty()) {
-            // One step, labels->>0, parenthesized where it is a comparison operand as any is.
-            writeBase.write();
-            w.append("->>").append(index);
-            return;
-        }
-        w.append('(');
-        Dialect.super.writeJSONPathAccess(w, writeBase, path, false);
-        w.append("->>").append(index).append(')');
     }
 
     /**

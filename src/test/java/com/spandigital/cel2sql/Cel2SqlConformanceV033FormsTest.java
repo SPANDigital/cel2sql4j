@@ -144,14 +144,14 @@ class Cel2SqlConformanceV033FormsTest {
             assertThat(convert("tree[\"rows\"][0][\"a\"][\"b\"] == \"r\"", d)).as(d.name().toString())
                 .isEqualTo(convert("tree.rows[0].a.b == \"r\"", d));
         }
-        assertThat(convert("tree.rows[0][1].a == \"x\"", DIALECTS.get(0))).isEqualTo("tree->'rows'->0->1->>'a' = 'x'");
+        assertThat(convert("tree.rows[0][1].a == \"x\"", DIALECTS.get(0))).isEqualTo("CASE WHEN jsonb_typeof(tree->'rows') = 'array' THEN tree->'rows'->0->1->>'a' END = 'x'");
         assertThat(convert("tree.rows[0][1].a == \"x\"", DIALECTS.get(1))).isEqualTo("CASE WHEN JSON_TYPE(tree->'$.rows') = 'ARRAY' AND JSON_TYPE(tree->'$.rows[0]') = 'ARRAY' "
                 + "THEN tree->>'$.rows[0][1].a' END = 'x'");
         assertThat(convert("tree.rows[1].a.labels[0] == \"x\"", DIALECTS.get(0)))
-            .isEqualTo("tree->'rows'->1->'a'->'labels'->>0 = 'x'");
+            .isEqualTo("CASE WHEN jsonb_typeof(tree->'rows'->1->'a'->'labels') = 'array' THEN tree->'rows'->1->'a'->'labels'->>0 END = 'x'");
         assertThat(convert("product.attributes.rows[0].a.b == \"x\"", DIALECTS.get(0)))
             .isEqualTo("product.attributes->'rows'->0->'a'->>'b' = 'x'");
-        assertThat(convert("tree.rows[0] == \"x\"", DIALECTS.get(0))).isEqualTo("tree->'rows'->>0 = 'x'");
+        assertThat(convert("tree.rows[0] == \"x\"", DIALECTS.get(0))).isEqualTo("CASE WHEN jsonb_typeof(tree->'rows') = 'array' THEN tree->'rows'->>0 END = 'x'");
         assertThat(convert("tree.rows[0].a.b == \"x\"", DIALECTS.get(6))).contains("Unsupported dialect feature");
     }
 

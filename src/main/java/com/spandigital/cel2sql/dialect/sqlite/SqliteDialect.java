@@ -310,17 +310,76 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         }
         w.append("json_extract(");
         writeBase.write();
-        w.append(", '");
+        w.append(", ");
         writeJSONPath(w, path);
-        w.append("')");
+        w.append(')');
     }
 
-    /** {@code $.a.b}: the keys of {@code path}, escaped. */
+    /**
+     * {@code '$.a.b'}: the keys of {@code path}, escaped, in a string literal; a computed list index
+     * joins it by {@code ||}, in parentheses, {@code '$.rows[' || (K) || '].a'}.
+     */
     private static void writeJSONPath(StringBuilder w, List<String> path) throws ConversionException {
-        w.append('$');
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
+        SqlEmitters.writeJsonPathString(w, path, SqliteDialect::escapeJSONFieldName, SqlEmitters.PathConcat.PIPES);
+    }
+
+    /**
+     * {@code CASE json_type(tree, '$.p') WHEN 'array' THEN EXISTS (SELECT 1 FROM json_each(X) WHERE
+     * value = 'q') WHEN 'object' THEN EXISTS (SELECT 1 FROM json_each(X) WHERE key = 'q') END}: the
+     * key is the {@code key} column of {@code json_each}, never a path.
+     */
+    @Override
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
+                                       boolean coalesce, boolean objectOnly) throws ConversionException {
+        SqlWriter x = () -> writeJSONValueAt(w, writeRoot, path);
+        Dialect.writeJSONTypeMembershipCase(w, () -> {
+            w.append("json_type(");
+            writeRoot.write();
+            if (!path.isEmpty()) {
+                w.append(", ");
+                writeJSONPath(w, path);
+            }
+            w.append(')');
+        }, "array", "object", () -> {
+            w.append("EXISTS (SELECT 1 FROM json_each(");
+            x.write();
+            w.append(") WHERE value = ");
+            writeElem.write();
+            w.append(')');
+        }, () -> {
+            w.append("EXISTS (SELECT 1 FROM json_each(");
+            x.write();
+            w.append(") WHERE key = ");
+            writeElem.write();
+            w.append(')');
+        }, false, objectOnly);
+    }
+
+    /** {@code json_type(NULL) = 'null'}. */
+    @Override
+    public void writeJSONNullTestOf(StringBuilder w, SqlWriter writeJSON, boolean isJSONB)
+            throws ConversionException {
+        w.append("json_type(");
+        writeJSON.write();
+        w.append(") = 'null'");
+    }
+
+    /** {@code json_type(tree, '$.n') IN ('integer', 'real')}. */
+    @Override
+    public void writeJSONIndexNumberTest(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        w.append("json_type(");
+        writeBase.write();
+        w.append(", ");
+        writeJSONPath(w, path);
+        w.append(") IN ('integer', 'real')");
+    }
+
+    /** {@code json_extract(tree, '$.n')}, a number already for a JSON number. */
+    @Override
+    public void writeJSONIndexValue(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        writeJSONPathAccess(w, writeBase, path, true);
     }
 
     @Override
@@ -356,22 +415,9 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
             throws ConversionException {
         w.append("json_type(");
         writeBase.write();
-        w.append(", '");
+        w.append(", ");
         writeJSONPath(w, path);
-        w.append("') = 'null'");
-    }
-
-    /** {@code json_type(slots, '$[0]') = 'null'}: one path, the index in it. */
-    @Override
-    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
-                                             boolean isJSONB) throws ConversionException {
-        w.append("json_type(");
-        writeBase.write();
-        w.append(", '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append('[').append(index).append("]') = 'null'");
+        w.append(") = 'null'");
     }
 
     /** {@code json_type(x, '$.a') = 'object'}: one path under {@code json_type}; {@code json_type(x)} for none. */
@@ -381,18 +427,16 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append("json_type(");
         writeBase.write();
         if (!parentPath.isEmpty()) {
-            w.append(", '$");
-            for (int i = 0; i < parentPath.size(); i++) {
-                w.append(Dialect.jsonPathStep(parentPath, i, escapeJSONFieldName(parentPath.get(i))));
-            }
-            w.append('\'');
+            w.append(", ");
+            writeJSONPath(w, parentPath);
         }
         w.append(") = 'object'");
     }
 
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
-        SqlEmitters.writeJsonPathProbe(w, "json_type", writeRoot, pathSegments, " IS NOT NULL", SqliteDialect::escapeJSONFieldName);
+        SqlEmitters.writeJsonPathProbe(w, "json_type", writeRoot, pathSegments, " IS NOT NULL",
+                SqliteDialect::escapeJSONFieldName, SqlEmitters.PathConcat.PIPES);
     }
 
     @Override
@@ -726,6 +770,16 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append(')');
     }
 
+    /**
+     * {@code r.type = 'object'}: {@code json_each} gives the JSON type of each element, and
+     * {@code json_type(r.value, '$.a')} fails on a string element, whose {@code value} is text.
+     */
+    @Override
+    public boolean writeComprehensionElementObjectTest(StringBuilder w, String iterVar) {
+        w.append(iterVar).append(".type = 'object'");
+        return true;
+    }
+
     /** The source is {@code json_each(...) AS x}, a row whose {@code value} column is the element. */
     @Override
     public void writeComprehensionElement(StringBuilder w, String iterVar) {
@@ -892,19 +946,6 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
                     function + "() with a time zone is not supported in SQLite");
             default -> Dialect.super.writeSqlTypeFunction(w, function, args);
         }
-    }
-
-    /** {@code json_extract(doc, '$.labels[0]')}: one path, the index in it. */
-    @Override
-    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
-            throws ConversionException {
-        w.append("json_extract(");
-        writeBase.write();
-        w.append(", '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append('[').append(index).append("]')");
     }
 
     /** Refused: {@code json_extract} gives a {@code REAL} for an integer above 2^63 - 1. */

@@ -103,7 +103,7 @@ class Cel2SqlConformanceV031FormsTest {
         assertThat(convert("doc[\"a\"][\"b\"] != \"x\"", pg)).isEqualTo(convert("doc.a.b != \"x\"", pg))
             .isEqualTo("CASE WHEN jsonb_typeof(doc->'a'->'b') = 'null' THEN TRUE ELSE doc->'a'->>'b' != 'x' END");
         assertThat(convert("doc[\"a\"][\"n\"] > 1", pg)).isEqualTo("(doc->'a'->>'n')::numeric > 1");
-        assertThat(convert("doc[\"a\"][\"labels\"][0] == \"x\"", pg)).isEqualTo("doc->'a'->'labels'->>0 = 'x'");
+        assertThat(convert("doc[\"a\"][\"labels\"][0] == \"x\"", pg)).isEqualTo("CASE WHEN jsonb_typeof(doc->'a'->'labels') = 'array' THEN doc->'a'->'labels'->>0 END = 'x'");
         assertThat(convert("doc[\"a\"][\"l\"].exists(v, v == \"x\")", pg))
             .isEqualTo("EXISTS (SELECT 1 FROM jsonb_array_elements_text(doc->'a'->'l') AS v WHERE v = 'x')");
     }

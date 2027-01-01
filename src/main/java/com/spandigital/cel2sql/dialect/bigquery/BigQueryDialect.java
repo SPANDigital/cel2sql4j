@@ -8,6 +8,7 @@ import com.spandigital.cel2sql.dialect.IndexRecommendation;
 import com.spandigital.cel2sql.dialect.PatternType;
 import com.spandigital.cel2sql.dialect.RegexResult;
 import com.spandigital.cel2sql.dialect.SqlEmitters;
+import com.spandigital.cel2sql.dialect.JSONPath;
 import com.spandigital.cel2sql.dialect.SqlWriter;
 import com.spandigital.cel2sql.error.ConversionException;
 
@@ -249,6 +250,53 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             Dialect.super.writeJSONPathAccess(w, writeBase, path, isFinal);
             return;
         }
+        int computed = -1;
+        for (int i = 0; i < path.size() && computed < 0; i++) {
+            if (Dialect.computedJSONListIndex(path, i) != null) {
+                computed = i;
+            }
+        }
+        if (computed >= 0) {
+            // A computed index K reads the element from the list as an array,
+            // JSON_QUERY_ARRAY(tree, '$.rows')[SAFE_OFFSET(K)], NULL past the end and for a NULL K,
+            // and the rest of the path from the element (cel2sql-conformance SPEC.md, "Computed
+            // list indexes", "An index into a JSON list").
+            int c = computed;
+            JSONPath full = JSONPath.of(path);
+            SqlWriter index = Dialect.computedJSONListIndex(path, c);
+            SqlWriter element = () -> {
+                w.append("JSON_QUERY_ARRAY(");
+                writeBase.write();
+                if (c > 0) {
+                    w.append(", ");
+                    SqlEmitters.writeJsonPathString(w, full.subList(0, c), BigQueryDialect::escapeJSONFieldName,
+                            SqlEmitters.PathConcat.CONCAT);
+                }
+                w.append(")[SAFE_OFFSET(");
+                index.write();
+                w.append(")]");
+            };
+            JSONPath rest = full.subList(c + 1, path.size());
+            if (rest.isEmpty()) {
+                if (isFinal) {
+                    w.append("JSON_VALUE(");
+                    element.write();
+                    w.append(')');
+                } else {
+                    element.write();
+                }
+            } else if (Dialect.hasComputedJSONListIndex(rest)) {
+                writeJSONPathAccess(w, element, rest, isFinal);
+            } else {
+                w.append(isFinal ? "JSON_VALUE(" : "JSON_QUERY(");
+                element.write();
+                w.append(", ");
+                SqlEmitters.writeJsonPathString(w, rest, BigQueryDialect::escapeJSONFieldName,
+                        SqlEmitters.PathConcat.CONCAT);
+                w.append(')');
+            }
+            return;
+        }
         w.append(isFinal ? "JSON_VALUE(" : "JSON_QUERY(");
         writeBase.write();
         w.append(", '$");
@@ -297,20 +345,57 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
         w.append(") = 'null'");
     }
 
-    /** {@code JSON_TYPE(JSON_QUERY(slots, '$[0]')) = 'null'}: one path, the index in it. */
+    /**
+     * {@code CASE JSON_TYPE(X) WHEN 'array' THEN 'q' IN UNNEST(JSON_VALUE_ARRAY(X)) WHEN 'object' THEN
+     * X['q'] IS NOT NULL END}: the JSON subscript operator takes the key as a value, and gives SQL
+     * NULL only for a missing key, JSON null for a key that holds null. {@code JSON_KEYS} is not
+     * used: it quotes a key "containing special characters".
+     */
     @Override
-    public void writeJSONListElementNullTest(StringBuilder w, SqlWriter writeBase, List<String> path, long index,
-                                             boolean isJSONB) throws ConversionException {
-        w.append("JSON_TYPE(JSON_QUERY(");
-        writeBase.write();
-        w.append(", '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append('[').append(index).append("]')) = 'null'");
+    public void writeDynJSONMembership(StringBuilder w, SqlWriter writeElem, SqlWriter writeRoot, List<String> path,
+                                       boolean coalesce, boolean objectOnly) throws ConversionException {
+        SqlWriter x = () -> writeJSONValueAt(w, writeRoot, path);
+        Dialect.writeJSONTypeMembershipCase(w, () -> {
+            w.append("JSON_TYPE(");
+            x.write();
+            w.append(')');
+        }, "array", "object", () -> {
+            writeElem.write();
+            w.append(" IN UNNEST(JSON_VALUE_ARRAY(");
+            x.write();
+            w.append("))");
+        }, () -> {
+            x.write();
+            w.append('[');
+            writeElem.write();
+            w.append("] IS NOT NULL");
+        }, coalesce, objectOnly);
     }
 
-    /** {@code JSON_QUERY(x, '$.a.b') IS NOT NULL}, as {@link #writeJSONExistence}. */
+    /** {@code JSON_TYPE(NULL) = 'null'}. */
+    @Override
+    public void writeJSONNullTestOf(StringBuilder w, SqlWriter writeJSON, boolean isJSONB)
+            throws ConversionException {
+        w.append("JSON_TYPE(");
+        writeJSON.write();
+        w.append(") = 'null'");
+    }
+
+    /** {@code INT64}. */
+    @Override
+    public String computedIndexIntType() {
+        return "INT64";
+    }
+
+    /** {@code JSON_TYPE(JSON_QUERY(tree, '$.n')) = 'number'}. */
+    @Override
+    public void writeJSONIndexNumberTest(StringBuilder w, SqlWriter writeBase, List<String> path)
+            throws ConversionException {
+        w.append("JSON_TYPE(");
+        writeJSONPathAccess(w, writeBase, path, false);
+        w.append(") = 'number'");
+    }
+
     /** {@code JSON_TYPE(JSON_QUERY(x, '$.a')) = 'object'}, {@code JSON_TYPE(x)} for no steps. */
     @Override
     public void writeJSONObjectTest(StringBuilder w, SqlWriter writeBase, List<String> parentPath, boolean isJSONB)
@@ -322,6 +407,11 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
+        if (Dialect.hasComputedJSONListIndex(pathSegments)) {
+            writeJSONPathAccess(w, writeRoot, pathSegments, false);
+            w.append(" IS NOT NULL");
+            return;
+        }
         SqlEmitters.writeJsonPathProbe(w, "JSON_QUERY", writeRoot, pathSegments, " IS NOT NULL", BigQueryDialect::escapeJSONFieldName);
     }
 
@@ -664,19 +754,6 @@ public final class BigQueryDialect implements Dialect, IndexAdvisor {
             w.append(')');
         }
         w.append("), ").append(Dialect.durationPartMicros(part)).append(')');
-    }
-
-    /** {@code JSON_VALUE(doc, '$.labels[0]')}: one path, the index in it. */
-    @Override
-    public void writeJSONListIndex(StringBuilder w, SqlWriter writeBase, List<String> path, long index)
-            throws ConversionException {
-        w.append("JSON_VALUE(");
-        writeBase.write();
-        w.append(", '$");
-        for (int i = 0; i < path.size(); i++) {
-            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
-        }
-        w.append('[').append(index).append("]')");
     }
 
     /** A literal above 2^63 - 1, the largest {@code INT64} literal, is {@code NUMERIC '...'}. */

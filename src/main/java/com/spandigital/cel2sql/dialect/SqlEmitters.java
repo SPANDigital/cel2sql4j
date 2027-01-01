@@ -119,13 +119,83 @@ public final class SqlEmitters {
     public static void writeJsonPathProbe(StringBuilder w, String func, SqlWriter writeRoot,
                                           List<String> pathSegments, String suffix, UnaryOperator<String> escape)
             throws ConversionException {
+        writeJsonPathProbe(w, func, writeRoot, pathSegments, suffix, escape, PathConcat.CONCAT);
+    }
+
+    /**
+     * {@link #writeJsonPathProbe(StringBuilder, String, SqlWriter, List, String, UnaryOperator)},
+     * a computed list index joined into the path by {@code concat}.
+     */
+    public static void writeJsonPathProbe(StringBuilder w, String func, SqlWriter writeRoot,
+                                          List<String> pathSegments, String suffix, UnaryOperator<String> escape,
+                                          PathConcat concat) throws ConversionException {
         w.append(func).append('(');
         writeRoot.write();
-        w.append(", '$");
-        for (int i = 0; i < pathSegments.size(); i++) {
-            w.append(Dialect.jsonPathStep(pathSegments, i, escape.apply(pathSegments.get(i))));
+        w.append(", ");
+        writeJsonPathString(w, pathSegments, escape, concat);
+        w.append(')').append(suffix);
+    }
+
+    /** How a path with a computed list index in it is joined: {@code CONCAT(...)}, {@code concat(...)} or {@code ||}. */
+    public enum PathConcat {
+        /** {@code CONCAT('$.rows[', K, '].a')}: MySQL. */
+        CONCAT,
+        /** {@code concat('$.rows[', K, '].a')}: Spark. */
+        LOWER_CONCAT,
+        /** {@code '$.rows[' || (K) || '].a'}: SQLite and DuckDB, whose {@code ||} binds tightly. */
+        PIPES
+    }
+
+    /**
+     * Writes the SQL string of the JSON path {@code $} followed by {@code path}: the literal
+     * {@code '$.a[0].b'}, or, where a step is a list index computed at run time
+     * ({@link Dialect#computedJSONListIndex}), the text around it joined to its int {@code K} by
+     * {@code concat}: {@code CONCAT('$.rows[', K, '].a')} (cel2sql-conformance SPEC.md, "Computed
+     * list indexes", "An index into a JSON list"). A NULL {@code K} makes the path NULL. Each key is
+     * escaped by {@code escape} for the string literal.
+     */
+    public static void writeJsonPathString(StringBuilder w, List<String> path, UnaryOperator<String> escape,
+                                           PathConcat concat) throws ConversionException {
+        if (!Dialect.hasComputedJSONListIndex(path)) {
+            w.append("'$");
+            for (int i = 0; i < path.size(); i++) {
+                w.append(Dialect.jsonPathStep(path, i, escape.apply(path.get(i))));
+            }
+            w.append('\'');
+            return;
         }
-        w.append("')").append(suffix);
+        String sep = concat == PathConcat.PIPES ? " || " : ", ";
+        if (concat != PathConcat.PIPES) {
+            w.append(concat == PathConcat.CONCAT ? "CONCAT(" : "concat(");
+        }
+        StringBuilder text = new StringBuilder("$");
+        boolean first = true;
+        for (int i = 0; i < path.size(); i++) {
+            SqlWriter index = Dialect.computedJSONListIndex(path, i);
+            if (index == null) {
+                text.append(Dialect.jsonPathStep(path, i, escape.apply(path.get(i))));
+                continue;
+            }
+            text.append('[');
+            if (!first) {
+                w.append(sep);
+            }
+            w.append('\'').append(text).append('\'').append(sep);
+            if (concat == PathConcat.PIPES) {
+                w.append('(');
+                index.write();
+                w.append(')');
+            } else {
+                index.write();
+            }
+            first = false;
+            text.setLength(0);
+            text.append(']');
+        }
+        w.append(sep).append('\'').append(text).append('\'');
+        if (concat != PathConcat.PIPES) {
+            w.append(')');
+        }
     }
 
     /**

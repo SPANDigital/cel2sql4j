@@ -1,6 +1,7 @@
 package com.spandigital.cel2sql;
 
 import com.spandigital.cel2sql.dialect.Dialect;
+import com.spandigital.cel2sql.error.ConversionException;
 import com.spandigital.cel2sql.dialect.bigquery.BigQueryDialect;
 import com.spandigital.cel2sql.dialect.duckdb.DuckDbDialect;
 import com.spandigital.cel2sql.dialect.mysql.MySqlDialect;
@@ -25,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -33,6 +35,7 @@ import java.util.Optional;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Access into JSON columns of a row-typed variable, described by a {@link Schema}: in
@@ -128,7 +131,9 @@ class Cel2SqlJsonColumnTest {
     @Test
     void nestedJsonArrayIsJson() throws Exception {
         assertThat(convert("\"x\" in product.metadata.list", PG))
-            .isEqualTo("'x' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->'list')))");
+            .isEqualTo("CASE jsonb_typeof(product.metadata->'list') WHEN 'array' THEN 'x' = ANY(ARRAY(SELECT "
+                + "jsonb_array_elements_text(product.metadata->'list'))) WHEN 'object' THEN "
+                + "product.metadata->'list'->'x' IS NOT NULL END");
     }
 
     // A variable named with withJsonVariables is the JSON column itself.
@@ -273,11 +278,20 @@ class Cel2SqlJsonColumnTest {
             // "has() on BigQuery and Spark"); the suite covers one and two keys. These are one key
             // under the element of a comprehension, three keys, and has() inside all().
             Arguments.of(hasOne, BQ, "EXISTS (SELECT 1 FROM UNNEST(JSON_QUERY_ARRAY(product.items)) AS i WHERE JSON_QUERY(i, '$.sku') IS NOT NULL)"),
-            Arguments.of(hasOne, SPARK, "exists(from_json(product.items, 'ARRAY<STRING>'), i -> array_contains(json_object_keys(i), 'sku'))"),
             Arguments.of("has(product.metadata.a.b.c)", BQ, "JSON_QUERY(product.metadata, '$.a.b.c') IS NOT NULL"),
             Arguments.of("has(product.metadata.a.b.c)", SPARK, "map_contains_key(from_json(product.metadata, 'STRUCT<`a`: STRUCT<`b`: MAP<STRING, STRING>>>').`a`.`b`, 'c')"),
-            Arguments.of(allNested, BQ, "CASE WHEN product.parts IS NOT NULL THEN FALSE NOT IN (SELECT CASE WHEN JSON_TYPE(JSON_QUERY(p, '$.sku')) = 'object' THEN JSON_QUERY(p, '$.sku.code') IS NOT NULL END FROM UNNEST(JSON_QUERY_ARRAY(product.parts)) AS p) END"),
-            Arguments.of(allNested, SPARK, "forall(from_json(product.parts, 'ARRAY<STRING>'), p -> map_contains_key(from_json(p, 'STRUCT<`sku`: MAP<STRING, STRING>>').`sku`, 'code'))"));
+            Arguments.of(allNested, BQ, "CASE WHEN product.parts IS NOT NULL THEN FALSE NOT IN (SELECT CASE WHEN JSON_TYPE(JSON_QUERY(p, '$.sku')) = 'object' THEN JSON_QUERY(p, '$.sku.code') IS NOT NULL END FROM UNNEST(JSON_QUERY_ARRAY(product.parts)) AS p) END"));
+    }
+
+    // Spark reads the elements of a JSON list as ARRAY<STRING>, and cannot tell a string holding
+    // JSON text from an object: has() on a loop element fails (conformance SPEC.md, "has() on a
+    // loop element", v0.34.0).
+    @ParameterizedTest
+    @ValueSource(strings = {"product.items.exists(i, has(i.sku))", "product.parts.all(p, has(p.sku.code))"})
+    void sparkRefusesHasOnALoopElement(String cel) {
+        assertThatThrownBy(() -> convert(cel, SPARK))
+            .isInstanceOf(ConversionException.class)
+            .hasMessageContaining("Unsupported dialect feature");
     }
 
     @ParameterizedTest(name = "{0} [{1}]")
