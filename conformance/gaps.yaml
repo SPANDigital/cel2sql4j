@@ -16,8 +16,215 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.32.0 on every
-# dialect. The gaps that the sync to v0.32.0 found (JSON key chains written with
-# a key by index on a schema JSON column, and chains in the null test, numeric
-# cast, has(), size(), in and exists()) are fixed.
-[]
+# The sync to v0.33.0 found 333 units (69 cases): chains on loop elements read
+# by index (v["k"] over jsonb_array_elements_text as v['k' + 1]), a chain after a
+# list index (->>0-> and nested path calls), has() away from the top without the
+# object guard, Spark has() of a path by get_json_object, PostgreSQL one-key
+# has() as ?, and OpenSearch string functions in exists() over nested objects.
+- id: json/json_array_objects_has_nested
+  dialects: [spark]
+  reason: 'spark: got exists(from_json(product.items, ''ARRAY<STRING>''), i -> array_contains(json_object_keys(get_json_object(i, ''$.sku'')), ''code''))'
+- id: json/json_array_objects_has_nested_json_column
+  dialects: [spark]
+  reason: 'spark: got exists(from_json(product.parts, ''ARRAY<STRING>''), p -> array_contains(json_object_keys(get_json_object(p, ''$.sku'')), ''code''))'
+- id: json/json_dyn_list_objects_has_nested
+  dialects: [spark]
+  reason: 'spark: got exists(from_json(get_json_object(product.metadata, ''$.variants''), ''ARRAY<STRING>''), v -> array_contains(json_object_keys(get_json_object(v, ''$.sku'')), ''code''))'
+- id: json/json_dyn_list_objects_has_nested_json_column
+  dialects: [spark]
+  reason: 'spark: got exists(from_json(get_json_object(product.attributes, ''$.variants''), ''ARRAY<STRING>''), v -> array_contains(json_object_keys(get_json_object(v, ''$.sku'')), ''code'')...'
+- id: json/json_has_field
+  dialects: [postgresql]
+  reason: 'postgresql: got product.metadata ? ''brand'''
+- id: json/json_has_field_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery]
+  reason: 'postgresql: got NOT product.metadata ? ''brand'' | and wrong text on the others'
+- id: json/json_has_nested_field
+  dialects: [spark]
+  reason: 'spark: got array_contains(json_object_keys(get_json_object(product.metadata, ''$.specs'')), ''color'')'
+- id: json/key_reserved_word_has
+  dialects: [postgresql]
+  reason: 'postgresql: got product.metadata ? ''update'''
+- id: key_chains/after_index_equals_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(tree->''rows''->>0->''a''->''b'') = ''null'' THEN FALSE ELSE tree->''rows''->>0->''a''->>''b'' = ''r'' END) | and wrong text on the others'
+- id: key_chains/after_index_exists
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(tree->''rows''->>0->''a''->''labels'') AS l WHERE l = ''q'') | and wrong text on the others'
+- id: key_chains/after_index_field_field_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got tree->''rows''->>0->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/after_index_has
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got jsonb_extract_path(tree->''rows''->>0, ''a'', ''b'') IS NOT NULL | and wrong text on the others'
+- id: key_chains/after_index_has_json_column
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got product.tree_json->''rows''->>0.a.b IS NOT NULL | and wrong text on the others'
+- id: key_chains/after_index_in
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''q'' = ANY(tree->''rows''->>0->''a''->''labels'') | and wrong text on the others'
+- id: key_chains/after_index_index_index_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got tree->''rows''->>0->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/after_index_json_column_not_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got product.tree_json->''rows''->>0.a.b != ''r'' | and wrong text on the others'
+- id: key_chains/after_index_list_index
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got tree->''rows''->>0->''a''->''labels''->>0 = ''q'' | and wrong text on the others'
+- id: key_chains/after_index_mixed_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got tree->''rows''->>0->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/after_index_not_array_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got tree->''cells''->>0->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/after_index_not_array_has
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got jsonb_extract_path(tree->''cells''->>0, ''a'', ''b'') IS NOT NULL | and wrong text on the others'
+- id: key_chains/after_index_not_array_not_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(tree->''cells''->>0->''a''->''b'') = ''null'' THEN TRUE ELSE tree->''cells''->>0->''a''->>''b'' != ''r'' END | and wrong text on the others'
+- id: key_chains/after_index_not_array_not_has
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT jsonb_extract_path(tree->''cells''->>0, ''a'', ''b'') IS NOT NULL | and wrong text on the others'
+- id: key_chains/after_index_not_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(tree->''rows''->>0->''a''->''b'') = ''null'' THEN TRUE ELSE tree->''rows''->>0->''a''->>''b'' != ''r'' END | and wrong text on the others'
+- id: key_chains/after_index_not_has
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT jsonb_extract_path(tree->''rows''->>0, ''a'', ''b'') IS NOT NULL | and wrong text on the others'
+- id: key_chains/after_index_number
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got (tree->''rows''->>0->''a''->>''n'')::numeric > 4 | and wrong text on the others'
+- id: key_chains/after_index_out_of_range_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(tree->''rows''->>1->''a''->''b'') = ''null'' THEN FALSE ELSE tree->''rows''->>1->''a''->>''b'' = ''x'' END) | and wrong text on the others'
+- id: key_chains/after_index_out_of_range_not_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(tree->''rows''->>1->''a''->''b'') = ''null'' THEN TRUE ELSE tree->''rows''->>1->''a''->>''b'' != ''x'' END | and wrong text on the others'
+- id: key_chains/after_index_schema_json_column_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got product.attributes->''variants''->>0[''color'' + 1] = ''red'' | and wrong text on the others'
+- id: key_chains/after_index_schema_metadata_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got product.metadata->''variants''->>0.color = ''blue'' | and wrong text on the others'
+- id: key_chains/after_index_size
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got jsonb_array_length(tree->''rows''->>0->''a''->''labels'') = 0 | and wrong text on the others'
+- id: key_chains/after_index_starts_with
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got tree->''rows''->>0->''a''->>''b'' LIKE ''r%'' ESCAPE E''\\'' | and wrong text on the others'
+- id: key_chains/has_field_field
+  dialects: [spark]
+  reason: 'spark: got array_contains(json_object_keys(get_json_object(tree, ''$.a'')), ''b'')'
+- id: key_chains/has_field_index_field
+  dialects: [spark]
+  reason: 'spark: got array_contains(json_object_keys(get_json_object(tree, ''$.a.c'')), ''d'')'
+- id: key_chains/has_index_field
+  dialects: [spark]
+  reason: 'spark: got array_contains(json_object_keys(get_json_object(tree, ''$.a'')), ''b'')'
+- id: key_chains/has_one_key
+  dialects: [postgresql]
+  reason: 'postgresql: got tree ? ''a'''
+- id: key_chains/has_schema_index_field
+  dialects: [spark]
+  reason: 'spark: got array_contains(json_object_keys(get_json_object(product.tree, ''$.a'')), ''b'')'
+- id: key_chains/has_schema_json_column_index_field
+  dialects: [spark]
+  reason: 'spark: got array_contains(json_object_keys(get_json_object(product.tree_json, ''$.a'')), ''b'')'
+- id: key_chains/has_schema_json_column_index_index_field
+  dialects: [spark]
+  reason: 'spark: got array_contains(json_object_keys(get_json_object(product.tree_json, ''$.a.c'')), ''d'')'
+- id: key_chains/has_schema_metadata_index_field
+  dialects: [spark]
+  reason: 'spark: got array_contains(json_object_keys(get_json_object(product.metadata, ''$.specs'')), ''color'')'
+- id: key_chains/loop_all_index_number
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got CASE WHEN product.items IS NOT NULL THEN NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.items) AS i WHERE NOT (i[''qty'' + 1] < 10)) END | and wrong text on the others'
+- id: key_chains/loop_dyn_index_field_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.metadata->''variants'') AS v WHERE v[''sku'' + 1].code = ''A1'') | and wrong text on the others'
+- id: key_chains/loop_exists_one_index_number
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got (SELECT COUNT(*) FROM jsonb_array_elements_text(product.items) AS i WHERE i[''qty'' + 1] > 5) = 1 | and wrong text on the others'
+- id: key_chains/loop_filter_index_number
+  dialects: [spark]
+  reason: 'spark: got array_size(aggregate(from_json(product.items, ''ARRAY<STRING>''), CAST(array() AS ARRAY<STRING>), (__result__, i) -> CASE get(i, ''qty'') > 3 WHEN TRUE THEN concat(...'
+- id: key_chains/loop_has_dyn_index_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.metadata->''variants'') AS v WHERE v[''sku'' + 1].code IS NOT NULL) | and wrong text on the others'
+- id: key_chains/loop_has_index_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.items) AS i WHERE i[''sku'' + 1].code IS NOT NULL) | and wrong text on the others'
+- id: key_chains/loop_has_index_field_json_column
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM json_array_elements_text(product.parts) AS p WHERE p[''sku'' + 1].code IS NOT NULL) | and wrong text on the others'
+- id: key_chains/loop_index_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.metadata->''variants'') AS v WHERE v[''color'' + 1] = ''red'') | and wrong text on the others'
+- id: key_chains/loop_index_equals_json_column
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM json_array_elements_text(product.attributes->''variants'') AS v WHERE v[''color'' + 1] = ''red'') | and wrong text on the others'
+- id: key_chains/loop_index_exists_negated_json_column
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN product.attributes->''variants'' IS NOT NULL THEN EXISTS (SELECT 1 FROM json_array_elements_text(product.attributes->''variants'') AS v WHERE v[''colo... | and wrong text on the others'
+- id: key_chains/loop_index_index_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.items) AS i WHERE i[''sku'' + 1][''code''] = ''A1'') | and wrong text on the others'
+- id: key_chains/loop_index_not_equals_column
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM json_array_elements_text(product.attributes->''variants'') AS v WHERE v[''color'' + 1] != product.slug) | and wrong text on the others'
+- id: key_chains/loop_index_number
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.items) AS i WHERE i[''qty'' + 1] > 5) | and wrong text on the others'
+- id: key_chains/loop_not_has_index_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.items) AS i WHERE NOT i[''sku'' + 1].code IS NOT NULL) | and wrong text on the others'
+- id: key_chains/loop_starts_with_index
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.metadata->''variants'') AS v WHERE v[''color'' + 1] LIKE ''re%'' ESCAPE E''\\'') | and wrong text on the others'
+- id: key_chains/loop_tree_in_index_index
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(tree->''rows'') AS r WHERE ''q'' = ANY(r[''a'' + 1][''labels''])) | and wrong text on the others'
+- id: key_chains/loop_tree_index_index_equals
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(tree->''rows'') AS r WHERE r[''a'' + 1][''b''] = ''r'') | and wrong text on the others'
+- id: key_chains/loop_tree_size_index_index
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(tree->''rows'') AS r WHERE LENGTH(r[''a'' + 1][''labels'']) = 0) | and wrong text on the others'
+- id: key_chains/not_has_deep
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT jsonb_extract_path(tree, ''a'', ''c'', ''d'') IS NOT NULL | and wrong text on the others'
+- id: key_chains/not_has_field_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT jsonb_extract_path(tree, ''a'', ''b'') IS NOT NULL | and wrong text on the others'
+- id: key_chains/not_has_index_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT jsonb_extract_path(tree, ''a'', ''b'') IS NOT NULL | and wrong text on the others'
+- id: key_chains/not_has_one_key
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery]
+  reason: 'postgresql: got NOT tree ? ''a'' | and wrong text on the others'
+- id: key_chains/not_has_one_key_json_column
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery]
+  reason: 'postgresql: got NOT product.tree_json->''a'' IS NOT NULL | and wrong text on the others'
+- id: key_chains/not_has_schema_field_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT jsonb_extract_path(product.tree, ''a'', ''b'') IS NOT NULL | and wrong text on the others'
+- id: key_chains/not_has_schema_json_column_field_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT product.tree_json->''a''->''b'' IS NOT NULL | and wrong text on the others'
+- id: key_chains/paren_after_index
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got tree->''rows''->>0->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/paren_has
+  dialects: [spark]
+  reason: 'spark: got array_contains(json_object_keys(get_json_object(tree, ''$.a'')), ''b'')'
+- id: key_chains/paren_loop_element
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements_text(product.items) AS i WHERE i[''sku'' + 1].code = ''A1'') | and wrong text on the others'
+- id: key_chains/paren_not_has
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT jsonb_extract_path(tree, ''a'', ''b'') IS NOT NULL | and wrong text on the others'
+- id: limits/key_chain_after_index_at_depth_limit
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got tree->''rows''->>0->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a''->''a... | and wrong text on the others'
