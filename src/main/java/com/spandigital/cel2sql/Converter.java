@@ -964,10 +964,41 @@ class Converter {
         CelExpr base = expr;
         while (isJSONPathStep(base)) {
             path.add(0, jsonPathKey(base));
+            checkPathLength(path);
             base = jsonPathStepOperand(base);
         }
         CelExpr root = base;
-        writer.write(() -> visit(root), path);
+        // expr itself is counted by the visit that reached it; the steps below it are not.
+        withPathDepth(path.size() - 1, () -> writer.write(() -> visit(root), path));
+    }
+
+    /**
+     * Stops a path walk as soon as the path alone passes the depth limit, before the rest of a
+     * long chain is walked: each step is an AST level, so such a chain fails {@link #withPathDepth}.
+     */
+    private void checkPathLength(List<String> path) throws ConversionException {
+        if (path.size() > maxDepth) {
+            throw new ConversionException(ErrorMessages.CONVERSION_FAILED,
+                    "maximum recursion depth " + maxDepth + " exceeded");
+        }
+    }
+
+    /**
+     * Runs {@code writer}, which writes a JSON path whose steps are collected rather than
+     * visited, with {@code levels} more AST levels counted toward the depth limit, as
+     * {@link #visit} would count them: a chain of keys ({@code doc["a"]["a"]...} or
+     * {@code doc.a.a...}) meets the limit as any other nesting does, and the dialect's path
+     * writer, which recurses once per key, is bounded by it. The depth is restored after.
+     */
+    private void withPathDepth(int levels, SqlWriter writer) throws ConversionException {
+        int outer = depth;
+        depth += Math.max(0, levels);
+        try {
+            checkLimits();
+            writer.write();
+        } finally {
+            depth = outer;
+        }
     }
 
     /**
@@ -1862,20 +1893,24 @@ class Converter {
             base = value.call().args().get(0);
             while (isJSONPathStep(base)) {
                 path.add(0, jsonPathKey(base));
+                checkPathLength(path);
                 base = jsonPathStepOperand(base);
             }
             CelExpr root = base;
-            if (valueTest) {
-                dialect.writeJSONListElementNullValueTest(str, () -> visit(root), path, index, isJSONBValue(value));
-            } else {
-                dialect.writeJSONListElementNullTest(str, () -> visit(root), path, index, isJSONBValue(value));
-            }
+            withPathDepth(path.size() + 1, () -> {
+                if (valueTest) {
+                    dialect.writeJSONListElementNullValueTest(str, () -> visit(root), path, index, isJSONBValue(value));
+                } else {
+                    dialect.writeJSONListElementNullTest(str, () -> visit(root), path, index, isJSONBValue(value));
+                }
+            });
             return;
         }
         if (value.getKind() == Kind.SELECT || isJSONKeyIndexChain(value)) {
             base = value;
             while (isJSONPathStep(base)) {
                 path.add(0, jsonPathKey(base));
+                checkPathLength(path);
                 base = jsonPathStepOperand(base);
             }
         } else {
@@ -1883,11 +1918,13 @@ class Converter {
             path.add(value.call().args().get(1).constant().stringValue());
         }
         CelExpr root = base;
-        if (valueTest) {
-            dialect.writeJSONNullValueTest(str, () -> visit(root), path, isJSONBValue(value));
-        } else {
-            dialect.writeJSONNullTest(str, () -> visit(root), path, isJSONBValue(value));
-        }
+        withPathDepth(path.size(), () -> {
+            if (valueTest) {
+                dialect.writeJSONNullValueTest(str, () -> visit(root), path, isJSONBValue(value));
+            } else {
+                dialect.writeJSONNullTest(str, () -> visit(root), path, isJSONBValue(value));
+            }
+        });
     }
 
     /**
@@ -2855,10 +2892,11 @@ class Converter {
                 CelExpr base = operand;
                 while (isJSONPathStep(base)) {
                     path.add(0, jsonPathKey(base));
+                    checkPathLength(path);
                     base = jsonPathStepOperand(base);
                 }
                 CelExpr root = base;
-                dialect.writeJSONListIndex(str, () -> visit(root), path, idx);
+                withPathDepth(path.size(), () -> dialect.writeJSONListIndex(str, () -> visit(root), path, idx));
                 return;
             }
             if (hasTextElements(operand)) {
@@ -2904,10 +2942,11 @@ class Converter {
         CelExpr base = operand;
         while (isJSONPathStep(base)) {
             path.add(0, jsonPathKey(base));
+            checkPathLength(path);
             base = jsonPathStepOperand(base);
         }
         CelExpr root = base;
-        dialect.writeJSONListIndex(str, () -> visit(root), path, idx);
+        withPathDepth(path.size(), () -> dialect.writeJSONListIndex(str, () -> visit(root), path, idx));
         return true;
     }
 
@@ -6883,7 +6922,23 @@ class Converter {
         if (root != null && isJSONElementVar(root)) {
             return jsonElementVars.get(root);
         }
-        TableAndField tf = getTableAndFieldFromSelectChain(expr);
+        // A constant key read by index is a step of the path as a field is
+        // (product.attributes.a["b"]): the column is found below every such step.
+        CelExpr cur = expr;
+        while (cur.getKind() == Kind.CALL || cur.getKind() == Kind.SELECT) {
+            if (cur.getKind() == Kind.CALL) {
+                if (!INDEX.equals(cur.call().function()) || cur.call().args().size() != 2
+                        || !isStringLiteral(cur.call().args().get(1))) {
+                    break;
+                }
+                cur = cur.call().args().get(0);
+            } else if (cur.select().operand().getKind() == Kind.IDENT) {
+                break;
+            } else {
+                cur = cur.select().operand();
+            }
+        }
+        TableAndField tf = getTableAndFieldFromSelectChain(cur);
         if (tf != null) {
             FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
             if (fieldSchema != null) {

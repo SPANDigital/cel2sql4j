@@ -392,5 +392,22 @@ class Cel2SqlJsonColumnTest {
     void missingKeysAndJsonNull(String cel, Dialect dialect, String expected) throws Exception {
         assertThat(convert(cel, dialect)).isEqualTo(expected);
     }
+
+    /**
+     * The JSON-null test of a key chain names the function of its column's type, by index as by
+     * field: json_typeof on a json column, jsonb_typeof on a jsonb one. Before, an index step
+     * hid the column and jsonb_typeof was written on a json column, which PostgreSQL refuses.
+     */
+    @Test
+    void jsonNullTestOfAKeyChainFollowsTheColumnType() throws Exception {
+        for (String cel : List.of("product.attributes.a.b != \"x\"", "product.attributes.a[\"b\"] != \"x\"")) {
+            assertThat(convert(cel, PG)).as(cel).isEqualTo(
+                "CASE WHEN json_typeof(product.attributes->'a'->'b') = 'null' THEN TRUE ELSE product.attributes->'a'->>'b' != 'x' END");
+        }
+        for (String cel : List.of("product.metadata.a.b != \"x\"", "product.metadata.a[\"b\"] != \"x\"")) {
+            assertThat(convert(cel, PG)).as(cel).isEqualTo(
+                "CASE WHEN jsonb_typeof(product.metadata->'a'->'b') = 'null' THEN TRUE ELSE product.metadata->'a'->>'b' != 'x' END");
+        }
+    }
 }
 

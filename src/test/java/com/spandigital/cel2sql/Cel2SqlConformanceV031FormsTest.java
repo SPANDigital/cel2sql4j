@@ -143,4 +143,30 @@ class Cel2SqlConformanceV031FormsTest {
         assertThat(convert(col + " == 2", new DuckDbDialect())).isEqualTo(col + " = 2");
         assertThat(convert(col + " == 2", OPENSEARCH)).isEqualTo(col + " = 2");
     }
+
+    /**
+     * A chain of keys meets the depth limit (100) as any other nesting does, by index and by
+     * field alike, in a comparison, a JSON-null test and a list index: each key is an AST level.
+     * 98 keys below a comparison at the top convert; 99 and 200 fail.
+     */
+    @Test
+    void keyChainsMeetTheDepthLimit() throws Exception {
+        for (Dialect d : List.of(SQL_DIALECTS.get(0), SQL_DIALECTS.get(1), SQL_DIALECTS.get(4), OPENSEARCH)) {
+            for (String step : List.of("[\"a\"]", ".a")) {
+                for (String tail : List.of(" == \"x\"", " != \"x\"", "[0] == \"x\"")) {
+                    if (d == OPENSEARCH && !tail.equals(" == \"x\"")) {
+                        continue;
+                    }
+                    int under = tail.startsWith("[") ? 97 : 98;
+                    assertThat(convert("doc" + step.repeat(under) + tail, d)).as(d.name() + step + tail).isNotEmpty();
+                    for (int n : new int[] {under + 1, 200}) {
+                        String cel = "doc" + step.repeat(n) + tail;
+                        assertThatThrownBy(() -> convert(cel, d)).as(d.name() + " " + n + step + tail)
+                            .isInstanceOfSatisfying(ConversionException.class,
+                                e -> assertThat(e.getInternalDetails()).contains("maximum recursion depth"));
+                    }
+                }
+            }
+        }
+    }
 }
