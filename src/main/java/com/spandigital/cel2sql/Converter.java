@@ -27,6 +27,7 @@ import dev.cel.common.types.CelKind;
 import dev.cel.common.types.CelType;
 import dev.cel.common.types.ListType;
 import dev.cel.common.types.MapType;
+import dev.cel.common.types.SimpleType;
 import org.slf4j.Logger;
 
 import java.util.ArrayDeque;
@@ -209,8 +210,13 @@ class Converter {
     private final CelAbstractSyntaxTree ast;
     // The expression written: ast's, with each iteration variable that names, without regard to
     // case, a name read inside its comprehension renamed (renameCaseCollidingIterVars). Node ids,
-    // and so the types of ast, are kept.
-    private final CelExpr root;
+    // and so the types of ast, are kept. convert() then reads each constant string key of a JSON
+    // value by index as the field of that name (rewriteJSONKeyIndexes).
+    private CelExpr root;
+    // The types of the keys rewriteJSONKeyIndexes wrote as fields, by id: the type of the field
+    // form, a field of a dyn value dyn, where the checker typed the index by its overload
+    // (tree.a["b"] != "x" types the index string; tree.a.b is dyn).
+    private final Map<Long, CelType> jsonKeyTypes = new HashMap<>();
     private final StringBuilder str = new StringBuilder();
     private final Map<String, Schema> schemas;
     private final Logger logger;
@@ -332,6 +338,7 @@ class Converter {
      * Converts the AST to a SQL string.
      */
     String convert() throws ConversionException {
+        root = rewriteJSONKeyIndexes(root, 1, Set.of()).expr();
         wholeExpr = root;
         topExprs.add(root.id());
         visitPredicate(root);
@@ -562,6 +569,10 @@ class Converter {
      * Gets the type of an expression from the AST type map.
      */
     private CelType getType(CelExpr expr) {
+        CelType key = jsonKeyTypes.get(expr.id());
+        if (key != null) {
+            return key;
+        }
         return ast.getType(expr.id()).orElse(null);
     }
 
@@ -879,14 +890,31 @@ class Converter {
 
         // A path under the element of a comprehension whose elements are JSON values is tested
         // as on a JSON column, with the element in place of the column.
+        // So is a path under a JSON variable, which is jsonb: has(tree.a.b), however the chain is
+        // written (SPEC.md, "JSON key chains", "has() of a JSON null").
         String rootName = getRootIdentName(operand);
-        if (rootName != null && isJSONElementVar(rootName)) {
-            boolean isJSONB = jsonElementVars.get(rootName);
+        boolean jsonVariable = rootName != null && jsonVariables.contains(rootName) && !iterVars.contains(rootName);
+        if (rootName != null && (isJSONElementVar(rootName) || jsonVariable)) {
+            boolean isJSONB = jsonVariable || jsonElementVars.get(rootName);
             if (operand.getKind() == Kind.SELECT) {
+                // The keys are collected, not visited: each counts toward the depth limit, and a
+                // long chain stops as soon as it passes it.
                 List<String> path = new ArrayList<>();
                 path.add(field);
-                CelExpr root = buildJSONPathInternal(operand, path);
-                dialect.writeJSONExtractPath(str, isJSONB, path, () -> visit(root));
+                CelExpr base = operand;
+                while (true) {
+                    path.add(0, base.select().field());
+                    checkPathLength(path);
+                    CelExpr next = base.select().operand();
+                    if (!isNestedJSONAccess(next)) {
+                        base = next;
+                        break;
+                    }
+                    base = next;
+                }
+                CelExpr root = base;
+                withPathDepth(path.size() - 1,
+                        () -> dialect.writeJSONExtractPath(str, isJSONB, path, () -> visit(root)));
             } else {
                 dialect.writeJSONExistence(str, isJSONB, field, () -> visit(operand));
             }
@@ -3256,10 +3284,12 @@ class Converter {
                             () -> visitJSONSelect(collection, false), isJSONBValue(collection), typed));
                 } else if (isJSONValueElement(elem)) {
                     dialect.writeJSONValueInJSONArray(str, null, () -> visitInElement(in, elem),
-                            () -> visit(collection));
+                            () -> visitJSONArray(collection));
                 } else {
+                    // The list is read as JSON at every step, its last key too:
+                    // tree->'a'->'labels', not tree->'a'->>'labels' (SPEC.md, "JSON key chains").
                     dialect.writeNestedJSONArrayMembership(str, () -> visitInElement(in, elem),
-                            () -> visit(collection));
+                            () -> visitJSONArray(collection));
                 }
             });
             return;
@@ -6814,6 +6844,173 @@ class Converter {
             return fieldSchema != null && fieldSchema.isJSON();
         }
         return isSchemaJSONValue(operand);
+    }
+
+    /** An expression as {@link #rewriteJSONKeyIndexes} leaves it, and whether it is a JSON value. */
+    private record KeyRewrite(CelExpr expr, boolean json) { }
+
+    /**
+     * {@code e} with each constant string key of a JSON value read by index written as the field
+     * of that name: {@code tree["a"]["b"]}, {@code tree.a["b"]} and {@code tree["a"].b} become
+     * {@code tree.a.b}, and {@code product.metadata["specs"].color} becomes
+     * {@code product.metadata.specs.color} (cel2sql-conformance SPEC.md, "JSON key chains"). The two
+     * forms are one step, so every form of a chain is written by the field chain's path, in every
+     * context. Each key so read must be a plain name ({@link Dialect#validateJSONKey}). A JSON
+     * value is a JSON variable ({@link ConvertOptions#withJsonVariables}) not shadowed by an
+     * iteration variable ({@code bound}), a column the schema marks as JSON, or a field or key of
+     * one; a list element of one is not, so {@code t.rows[0]["a"]} is left as it is.
+     *
+     * <p>Node ids, and so the types of the AST, are kept; the tree is rebuilt only above a
+     * rewritten key. Each node is classified once, bottom up. The walk stops below
+     * {@code maxDepth + 1} levels ({@code level} is the depth of {@code e}): nothing deeper
+     * converts, and the visit that reaches it fails with the depth limit, so a long chain costs no
+     * more than the limit.</p>
+     */
+    private KeyRewrite rewriteJSONKeyIndexes(CelExpr e, int level, Set<String> bound)
+            throws ConversionException {
+        if (level > maxDepth + 1) {
+            return new KeyRewrite(e, false);
+        }
+        checkChainLength(e);
+        switch (e.getKind()) {
+            case IDENT -> {
+                String name = e.ident().name();
+                return new KeyRewrite(e, jsonVariables.contains(name) && !bound.contains(name));
+            }
+            case SELECT -> {
+                CelSelect sel = e.select();
+                KeyRewrite operand = rewriteJSONKeyIndexes(sel.operand(), level + 1, bound);
+                CelExpr out = operand.expr() == sel.operand() ? e
+                        : CelExpr.ofSelect(e.id(), operand.expr(), sel.field(), sel.testOnly());
+                if (sel.testOnly()) {
+                    return new KeyRewrite(out, false);
+                }
+                boolean json = operand.json();
+                if (!json && sel.operand().getKind() == Kind.IDENT && !bound.contains(sel.operand().ident().name())) {
+                    FieldSchema column = findFieldSchema(sel.operand().ident().name(), sel.field());
+                    json = column != null && column.isJSON();
+                }
+                return new KeyRewrite(out, json);
+            }
+            case CALL -> {
+                CelCall call = e.call();
+                boolean changed = false;
+                Optional<CelExpr> target = call.target();
+                if (target.isPresent()) {
+                    CelExpr t = rewriteJSONKeyIndexes(target.get(), level + 1, bound).expr();
+                    changed = t != target.get();
+                    target = Optional.of(t);
+                }
+                List<KeyRewrite> args = new ArrayList<>(call.args().size());
+                for (CelExpr arg : call.args()) {
+                    KeyRewrite r = rewriteJSONKeyIndexes(arg, level + 1, bound);
+                    changed |= r.expr() != arg;
+                    args.add(r);
+                }
+                if (INDEX.equals(call.function()) && args.size() == 2 && args.get(0).json()
+                        && isStringLiteral(call.args().get(1))) {
+                    String key = call.args().get(1).constant().stringValue();
+                    dialect.validateJSONKey(key);
+                    CelType operandType = getType(args.get(0).expr());
+                    if (operandType == null || operandType.kind() == CelKind.DYN) {
+                        jsonKeyTypes.put(e.id(), SimpleType.DYN);
+                    } else if (operandType instanceof MapType map) {
+                        jsonKeyTypes.put(e.id(), map.valueType());
+                    }
+                    return new KeyRewrite(CelExpr.ofSelect(e.id(), args.get(0).expr(), key, false), true);
+                }
+                if (!changed) {
+                    return new KeyRewrite(e, false);
+                }
+                ImmutableList.Builder<CelExpr> built = ImmutableList.builder();
+                args.forEach(r -> built.add(r.expr()));
+                return new KeyRewrite(CelExpr.ofCall(e.id(), target, call.function(), built.build()), false);
+            }
+            case LIST -> {
+                boolean changed = false;
+                ImmutableList.Builder<CelExpr> elements = ImmutableList.builder();
+                for (CelExpr element : e.list().elements()) {
+                    CelExpr r = rewriteJSONKeyIndexes(element, level + 1, bound).expr();
+                    changed |= r != element;
+                    elements.add(r);
+                }
+                return new KeyRewrite(changed ? CelExpr.ofList(e.id(), elements.build(), e.list().optionalIndices()) : e,
+                        false);
+            }
+            case MAP -> {
+                boolean changed = false;
+                ImmutableList.Builder<CelMap.Entry> entries = ImmutableList.builder();
+                for (CelMap.Entry en : e.map().entries()) {
+                    CelExpr k = rewriteJSONKeyIndexes(en.key(), level + 2, bound).expr();
+                    CelExpr v = rewriteJSONKeyIndexes(en.value(), level + 2, bound).expr();
+                    changed |= k != en.key() || v != en.value();
+                    entries.add(CelExpr.ofMapEntry(en.id(), k, v, en.optionalEntry()));
+                }
+                return new KeyRewrite(changed ? CelExpr.ofMap(e.id(), entries.build()) : e, false);
+            }
+            case STRUCT -> {
+                boolean changed = false;
+                ImmutableList.Builder<CelStruct.Entry> entries = ImmutableList.builder();
+                for (CelStruct.Entry en : e.struct().entries()) {
+                    CelExpr v = rewriteJSONKeyIndexes(en.value(), level + 2, bound).expr();
+                    changed |= v != en.value();
+                    entries.add(CelExpr.ofStructEntry(en.id(), en.fieldKey(), v, en.optionalEntry()));
+                }
+                return new KeyRewrite(changed ? CelExpr.ofStruct(e.id(), e.struct().messageName(), entries.build()) : e,
+                        false);
+            }
+            case COMPREHENSION -> {
+                CelComprehension c = e.comprehension();
+                CelExpr range = rewriteJSONKeyIndexes(c.iterRange(), level + 1, bound).expr();
+                Set<String> accu = new java.util.HashSet<>(bound);
+                accu.add(c.accuVar());
+                CelExpr init = rewriteJSONKeyIndexes(c.accuInit(), level + 1, bound).expr();
+                CelExpr result = rewriteJSONKeyIndexes(c.result(), level + 1, accu).expr();
+                Set<String> inner = new java.util.HashSet<>(accu);
+                inner.add(c.iterVar());
+                if (!c.iterVar2().isEmpty()) {
+                    inner.add(c.iterVar2());
+                }
+                CelExpr condition = rewriteJSONKeyIndexes(c.loopCondition(), level + 1, inner).expr();
+                CelExpr step = rewriteJSONKeyIndexes(c.loopStep(), level + 1, inner).expr();
+                if (range == c.iterRange() && init == c.accuInit() && result == c.result()
+                        && condition == c.loopCondition() && step == c.loopStep()) {
+                    return new KeyRewrite(e, false);
+                }
+                return new KeyRewrite(e.toBuilder().setComprehension(c.toBuilder().setIterRange(range)
+                        .setAccuInit(init).setLoopCondition(condition).setLoopStep(step).setResult(result)
+                        .build()).build(), false);
+            }
+            default -> {
+                return new KeyRewrite(e, false);
+            }
+        }
+    }
+
+    /**
+     * Fails with the depth limit if {@code e} starts a chain of more field and index steps than
+     * the limit: each step is a level (cel2sql-conformance SPEC.md, "Limits", "Steps of a chain"),
+     * so such a chain never converts, and it fails here, before any of it is written or
+     * classified. The walk stops as soon as the limit is passed, so a chain of 10,000 keys costs
+     * no more than one at the limit.
+     */
+    private void checkChainLength(CelExpr e) throws ConversionException {
+        int steps = 0;
+        CelExpr cur = e;
+        while (true) {
+            if (cur.getKind() == Kind.SELECT) {
+                cur = cur.select().operand();
+            } else if (cur.getKind() == Kind.CALL && INDEX.equals(cur.call().function())
+                    && cur.call().args().size() == 2) {
+                cur = cur.call().args().get(0);
+            } else {
+                return;
+            }
+            if (++steps > maxDepth) {
+                throw new ConversionException(ErrorMessages.CONVERSION_FAILED,
+                        "maximum recursion depth " + maxDepth + " exceeded");
+            }
+        }
     }
 
     /** Whether {@code name} is the element variable of a comprehension whose elements are JSON values. */
