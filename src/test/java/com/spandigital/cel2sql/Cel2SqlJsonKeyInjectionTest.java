@@ -104,7 +104,14 @@ class Cel2SqlJsonKeyInjectionTest {
     private static final List<String> FIELD_FORMS = List.of(
         "tree.F == \"x\"", "tree.a.F.b == \"x\"", "has(tree.F)", "has(tree.a.F)", "has(tree.rows[0].a.F)",
         "tree.rows[0].F == \"x\"", "tree.rows.exists(r, r.F == \"x\")", "product.metadata.F == \"x\"",
-        "product.attributes.a.F == \"x\"");
+        "product.attributes.a.F == \"x\"",
+        // Under a computed index, which is not a step of a JSON path: the value, the null test,
+        // has(), !has() and size() (Copilot on the fix/v0.33-review PR).
+        "tree.rows[0 + 0].F == \"x\"", "tree.rows[0 + 0].F == null", "tree.rows[0 + 0].F != null",
+        "has(tree.rows[0 + 0].F)", "!has(tree.rows[0 + 0].F)", "size(tree.rows[0 + 0].F) > 0",
+        "has(tree.rows[0 + 0].F.c)", "tree.rows[0 + 0].F.c == \"x\"", "int(tree.rows[0 + 0].F) > 1",
+        "tree.rows[0 + 0].F in [\"x\"]", "tree.rows[-1].F == \"x\"", "tree.rows[0 + 0][0].F == \"x\"",
+        "t[tree.k].F == \"x\"", "tree.rows.exists(r, r[0 + 0].F == \"x\")");
 
     private static String literal(String key) {
         return "\"" + key.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"";

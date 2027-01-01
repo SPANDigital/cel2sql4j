@@ -931,6 +931,7 @@ class Converter {
         }
 
         // Regular has(): field IS NOT NULL
+        dialect.validateFieldName(field);
         visit(operand);
         str.append('.');
         str.append(field);
@@ -6867,11 +6868,13 @@ class Converter {
                 KeyRewrite operand = rewriteJSONKeyIndexes(sel.operand(), level + 1, bound);
                 CelExpr out = operand.expr() == sel.operand() ? e
                         : CelExpr.ofSelect(e.id(), operand.expr(), sel.field(), sel.testOnly());
-                if (operand.json()) {
+                if (operand.json() || isMapOrDyn(ast.getType(sel.operand().id()).orElse(null))) {
                     // A key read as a field is a key like one read by index: CEL's backquoted
                     // identifiers (tree.`a.b`, tree.`0`) need not be plain names, and a key
                     // that is not fails (SPEC.md, "JSON key chains", "Keys that are not plain
-                    // names").
+                    // names"). That holds of a field of any map or dyn value, so of one under a
+                    // computed index (tree.rows[0 + 0].`a.b`), which this pass does not take
+                    // as a step of a JSON path.
                     dialect.validateJSONKey(sel.field());
                 }
                 if (sel.testOnly()) {
