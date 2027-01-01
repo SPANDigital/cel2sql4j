@@ -46,14 +46,12 @@ class Cel2SqlConformanceV031FormsTest {
             ConvertOptions.defaults().withDialect(dialect).withJsonVariables("doc"));
     }
 
-    /** A reserved word as a key by index, in a list index path, as a comparison and a concat operand. */
+    /** A reserved word as a key by index, under has(), as a list index path and a concat operand. */
     @Test
     void reservedKeysConvertOnSqlDialects() throws Exception {
         String[] exprs = {
             "doc[\"select\"] == \"yes\"",
             "doc[\"select\"] + \"x\" == \"yesx\"",
-            "doc.from.where == \"x\"",
-            "doc[\"from\"][\"where\"] == \"x\"",
             "doc.order[0] == \"x\"",
             "has(doc.update)",
             "doc[\"table\"] == \"yes\"",
@@ -63,6 +61,51 @@ class Cel2SqlConformanceV031FormsTest {
                 assertThat(convert(e, d)).as(d.getClass().getSimpleName() + ": " + e).isNotEmpty();
             }
         }
+    }
+
+    /**
+     * Keys read by index, by field or both, are one JSON path, the same SQL as the field form
+     * doc.from.where: every step but the last stays JSON. Before, doc["from"]["where"] read the
+     * first step as text and wrote a raw {@code ->} after it (doc->>'from'->'where' on
+     * PostgreSQL, which has no {@code ->} of text, and json_extract(doc, '$.from')->'where' on
+     * SQLite), as doc["a"]["b"] did for any keys.
+     */
+    @Test
+    void keyIndexesAreOneJSONPath() throws Exception {
+        java.util.Map<Dialect, String> want = new java.util.LinkedHashMap<>();
+        want.put(SQL_DIALECTS.get(0), "doc->'from'->>'where' = 'x'");
+        want.put(SQL_DIALECTS.get(1), "doc->>'$.from.where' = 'x'");
+        want.put(SQL_DIALECTS.get(2), "json_extract(doc, '$.from.where') = 'x'");
+        want.put(SQL_DIALECTS.get(3), "(doc->'from'->>'where') = 'x'");
+        want.put(SQL_DIALECTS.get(4), "JSON_VALUE(JSON_QUERY(doc, '$.from'), '$.where') = 'x'");
+        want.put(SQL_DIALECTS.get(5), "get_json_object(doc, '$.from.where') = 'x'");
+        String[] forms = {
+            "doc[\"from\"][\"where\"] == \"x\"",
+            "doc.from[\"where\"] == \"x\"",
+            "doc[\"from\"].where == \"x\"",
+            "doc.from.where == \"x\"",
+        };
+        for (var entry : want.entrySet()) {
+            for (String form : forms) {
+                assertThat(convert(form, entry.getKey())).as(entry.getKey().getClass().getSimpleName() + ": " + form)
+                    .isEqualTo(entry.getValue());
+            }
+        }
+        // OpenSearch writes the keys bare, doc.from.where, and from is on its list.
+        for (String form : forms) {
+            assertThatThrownBy(() -> convert(form, OPENSEARCH)).as(form)
+                .isInstanceOf(ConversionException.class).hasMessageContaining("Invalid field name");
+        }
+        assertThat(convert("doc[\"a\"][\"b\"] == \"x\"", OPENSEARCH)).isEqualTo("doc.a.b = 'x'");
+        assertThat(convert("doc[\"a\"][\"b\"] == \"x\"", SQL_DIALECTS.get(0))).isEqualTo("doc->'a'->>'b' = 'x'");
+        // Inside, as the field form: a JSON-null guard, a number, a list index, a comprehension range.
+        Dialect pg = SQL_DIALECTS.get(0);
+        assertThat(convert("doc[\"a\"][\"b\"] != \"x\"", pg)).isEqualTo(convert("doc.a.b != \"x\"", pg))
+            .isEqualTo("CASE WHEN jsonb_typeof(doc->'a'->'b') = 'null' THEN TRUE ELSE doc->'a'->>'b' != 'x' END");
+        assertThat(convert("doc[\"a\"][\"n\"] > 1", pg)).isEqualTo("(doc->'a'->>'n')::numeric > 1");
+        assertThat(convert("doc[\"a\"][\"labels\"][0] == \"x\"", pg)).isEqualTo("doc->'a'->'labels'->>0 = 'x'");
+        assertThat(convert("doc[\"a\"][\"l\"].exists(v, v == \"x\")", pg))
+            .isEqualTo("EXISTS (SELECT 1 FROM jsonb_array_elements_text(doc->'a'->'l') AS v WHERE v = 'x')");
     }
 
     /** A key past the column limit is not a column: it converts on PostgreSQL, whose limit is 63. */
