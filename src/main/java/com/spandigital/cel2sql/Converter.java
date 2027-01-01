@@ -2786,7 +2786,7 @@ class Converter {
                 List<String> path = new ArrayList<>();
                 CelExpr base = operand;
                 while (base.getKind() == Kind.SELECT && shouldUseJSONPath(base)) {
-                    dialect.validateFieldName(base.select().field());
+                    dialect.validateJSONKey(base.select().field());
                     path.add(0, base.select().field());
                     base = base.select().operand();
                 }
@@ -2836,7 +2836,7 @@ class Converter {
         List<String> path = new ArrayList<>();
         CelExpr base = operand;
         while (base.getKind() == Kind.SELECT && !base.select().testOnly() && shouldUseJSONPath(base)) {
-            dialect.validateFieldName(base.select().field());
+            dialect.validateJSONKey(base.select().field());
             path.add(0, base.select().field());
             base = base.select().operand();
         }
@@ -2886,7 +2886,7 @@ class Converter {
         // For map types, we treat map["key"] as a JSON field access if applicable
         if (isStringLiteral(index)) {
             String key = index.constant().stringValue();
-            dialect.validateFieldName(key);
+            dialect.validateJSONKey(key);
             // If operand is a JSON field, use JSON access syntax
             if (shouldUseJSONPath(operand)) {
                 boolean isFinal = isJSONTextExtraction(expr);
@@ -5046,7 +5046,7 @@ class Converter {
                 throw unsupportedComprehension("a negated exists() over a list of objects");
             }
             for (String key : comparison.keys()) {
-                dialect.validateFieldName(key);
+                dialect.validateJSONKey(key);
             }
             SqlWriter writePath = () -> {
                 visit(range);
@@ -7207,7 +7207,7 @@ class Converter {
         if (isSingleStepJSONIndex(operand)) {
             CelExpr base = operand.call().args().get(0);
             String key = operand.call().args().get(1).constant().stringValue();
-            dialect.validateFieldName(key);
+            dialect.validateJSONKey(key);
             dialect.writeJSONComparisonOperand(str, () -> visit(base), List.of(key),
                     isJSONTextExtraction(operand));
             return true;
@@ -7273,7 +7273,7 @@ class Converter {
         if (isSingleStepJSONIndex(operand)) {
             CelExpr base = operand.call().args().get(0);
             String key = operand.call().args().get(1).constant().stringValue();
-            dialect.validateFieldName(key);
+            dialect.validateJSONKey(key);
             dialect.writeJSONConcatOperand(str, () -> visit(base), List.of(key), isJSONTextExtraction(operand),
                     leftOperand);
             return;

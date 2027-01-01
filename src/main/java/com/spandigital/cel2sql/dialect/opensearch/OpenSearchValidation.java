@@ -12,8 +12,12 @@ import java.util.regex.Pattern;
  */
 final class OpenSearchValidation {
 
-    /** OpenSearch documents no identifier length limit, so none is enforced. */
-    static final int MAX_IDENTIFIER_LENGTH = 0;
+    /**
+     * The longest name of a field: {@code index.mapping.field_name_length.limit}, 50,000 by
+     * default on 3.5.0, counted for each segment of a path (cel2sql-conformance SPEC.md,
+     * "Limits", "Column names").
+     */
+    static final int MAX_IDENTIFIER_LENGTH = 50_000;
 
     /**
      * Valid OpenSearch SQL bare identifiers. Field names in an index mapping may contain other
@@ -33,8 +37,19 @@ final class OpenSearchValidation {
     private OpenSearchValidation() {}
 
     static void validateFieldName(String name) throws ConversionException {
+        validateFieldName(name, MAX_IDENTIFIER_LENGTH);
+    }
+
+    /** Validates a name held to {@code maxLength} characters, 0 for no limit. */
+    static void validateFieldName(String name, int maxLength) throws ConversionException {
         if (name == null || name.isEmpty()) {
             throw new ConversionException("Invalid field name", "field name cannot be empty");
+        }
+        if (maxLength > 0 && name.length() > maxLength) {
+            throw new ConversionException(
+                    "Invalid field name",
+                    String.format(java.util.Locale.ROOT, "field name length %d exceeds OpenSearch limit of %d",
+                            name.length(), maxLength));
         }
         if (!FIELD_NAME_PATTERN.matcher(name).matches()) {
             throw new ConversionException(

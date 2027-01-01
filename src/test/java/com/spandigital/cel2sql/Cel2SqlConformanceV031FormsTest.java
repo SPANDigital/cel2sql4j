@@ -1,0 +1,103 @@
+package com.spandigital.cel2sql;
+
+import com.spandigital.cel2sql.dialect.Dialect;
+import com.spandigital.cel2sql.dialect.bigquery.BigQueryDialect;
+import com.spandigital.cel2sql.dialect.duckdb.DuckDbDialect;
+import com.spandigital.cel2sql.dialect.mysql.MySqlDialect;
+import com.spandigital.cel2sql.dialect.opensearch.OpenSearchDialect;
+import com.spandigital.cel2sql.dialect.postgres.PostgresDialect;
+import com.spandigital.cel2sql.dialect.spark.SparkDialect;
+import com.spandigital.cel2sql.dialect.sqlite.SqliteDialect;
+import com.spandigital.cel2sql.error.ConversionException;
+import dev.cel.common.types.ListType;
+import dev.cel.common.types.MapType;
+import dev.cel.common.types.SimpleType;
+import dev.cel.compiler.CelCompiler;
+import dev.cel.compiler.CelCompilerFactory;
+import dev.cel.parser.CelStandardMacro;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Forms of the suite v0.31.0 rules that the suite's cases do not reach: a JSON key meets no
+ * reserved word and no column limit on the six SQL dialects, wherever it is read (SPEC.md,
+ * "Reserved words", "JSON keys"), and a column name meets its dialect's limit, none on Spark
+ * ("Limits", "Column names").
+ */
+class Cel2SqlConformanceV031FormsTest {
+
+    private static final List<Dialect> SQL_DIALECTS = List.of(new PostgresDialect(), new MySqlDialect(),
+        new SqliteDialect(), new DuckDbDialect(), new BigQueryDialect(), new SparkDialect());
+    private static final Dialect OPENSEARCH = new OpenSearchDialect();
+
+    private static final CelCompiler COMPILER = CelCompilerFactory.standardCelCompilerBuilder()
+        .setStandardMacros(CelStandardMacro.STANDARD_MACROS)
+        .addVar("doc", MapType.create(SimpleType.STRING, SimpleType.DYN))
+        .addVar("docs", ListType.create(MapType.create(SimpleType.STRING, SimpleType.DYN)))
+        .addVar("c".repeat(1000), SimpleType.INT)
+        .build();
+
+    private static String convert(String cel, Dialect dialect) throws Exception {
+        return Cel2Sql.convert(COMPILER.compile(cel).getAst(),
+            ConvertOptions.defaults().withDialect(dialect).withJsonVariables("doc"));
+    }
+
+    /** A reserved word as a key by index, in a list index path, as a comparison and a concat operand. */
+    @Test
+    void reservedKeysConvertOnSqlDialects() throws Exception {
+        String[] exprs = {
+            "doc[\"select\"] == \"yes\"",
+            "doc[\"select\"] + \"x\" == \"yesx\"",
+            "doc.from.where == \"x\"",
+            "doc[\"from\"][\"where\"] == \"x\"",
+            "doc.order[0] == \"x\"",
+            "has(doc.update)",
+            "doc[\"table\"] == \"yes\"",
+        };
+        for (Dialect d : SQL_DIALECTS) {
+            for (String e : exprs) {
+                assertThat(convert(e, d)).as(d.getClass().getSimpleName() + ": " + e).isNotEmpty();
+            }
+        }
+    }
+
+    /** A key past the column limit is not a column: it converts on PostgreSQL, whose limit is 63. */
+    @Test
+    void longKeyMeetsNoColumnLimit() throws Exception {
+        String key = "k".repeat(100);
+        assertThat(convert("doc." + key + " == \"x\"", new PostgresDialect())).contains(key);
+        assertThat(convert("doc[\"" + key + "\"] == \"x\"", new PostgresDialect())).contains(key);
+    }
+
+    /** A key that is not a plain name is still refused, as before: the suite does not yet say. */
+    @Test
+    void keyThatIsNotAPlainNameIsRefused() {
+        for (Dialect d : SQL_DIALECTS) {
+            assertThatThrownBy(() -> convert("doc[\"a'b\"] == \"x\"", d))
+                .isInstanceOf(ConversionException.class).hasMessageContaining("Invalid field name");
+        }
+    }
+
+    /** OpenSearch writes a key bare, so a key on its list fails there, by field and by index. */
+    @Test
+    void openSearchRefusesReservedKeys() {
+        assertThatThrownBy(() -> convert("doc.score == \"high\"", OPENSEARCH))
+            .isInstanceOf(ConversionException.class).hasMessageContaining("Invalid field name");
+        assertThatThrownBy(() -> convert("doc[\"select\"] == \"yes\"", OPENSEARCH))
+            .isInstanceOf(ConversionException.class).hasMessageContaining("Invalid field name");
+    }
+
+    /** Spark has no column limit: a column of 1,000 characters converts, as on SQLite and DuckDB. */
+    @Test
+    void sparkHasNoColumnLimit() throws Exception {
+        String col = "c".repeat(1000);
+        assertThat(convert(col + " == 2", new SparkDialect())).isEqualTo(col + " = 2");
+        assertThat(convert(col + " == 2", new SqliteDialect())).isEqualTo(col + " = 2");
+        assertThat(convert(col + " == 2", new DuckDbDialect())).isEqualTo(col + " = 2");
+        assertThat(convert(col + " == 2", OPENSEARCH)).isEqualTo(col + " = 2");
+    }
+}

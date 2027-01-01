@@ -12,8 +12,12 @@ import java.util.regex.Pattern;
  */
 final class SparkValidation {
 
-    /** Spark / Hive identifier limit. */
-    static final int MAX_IDENTIFIER_LENGTH = 128;
+    /**
+     * 0: Spark documents no limit on a column name, and 3.5.3 and 4.3.0 create and read one of
+     * 1,000 characters (cel2sql-conformance SPEC.md, "Limits", "Column names"). Before suite
+     * v0.31.0 this was 128, which Spark does not enforce.
+     */
+    static final int MAX_IDENTIFIER_LENGTH = 0;
 
     /** Pattern for valid Spark identifiers (unquoted form): letter or underscore start, alphanumeric or underscore body. */
     private static final Pattern FIELD_NAME_PATTERN = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]*$");
@@ -33,9 +37,8 @@ final class SparkValidation {
     }
 
     /**
-     * Validates a name held to {@code maxLength} characters, 0 for no limit: a loop variable is a
-     * lambda variable or an alias, which Spark does not limit (cel2sql-conformance SPEC.md,
-     * "Limits", "Identifier length").
+     * Validates a name held to {@code maxLength} characters, 0 for no limit. Spark limits neither
+     * a column name nor an alias (cel2sql-conformance SPEC.md, "Limits").
      */
     static void validateFieldName(String name, int maxLength) throws ConversionException {
         if (name == null || name.isEmpty()) {

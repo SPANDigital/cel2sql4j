@@ -1870,6 +1870,31 @@ public interface Dialect {
         validateFieldName(name);
     }
 
+    /**
+     * Validates a key of a JSON or map value ({@code page.update}, {@code page["select"]}, each
+     * key of a path, a key under {@code has()}, a key of an element a comprehension reaches). A
+     * key is not a field name: the six SQL dialects write it as data inside a quoted string (a
+     * step of {@code ->}/{@code ->>} or a JSON path, {@code '$.update'}), so it meets neither the
+     * dialect's reserved words nor its limit for a column name (cel2sql-conformance SPEC.md,
+     * "Reserved words", "JSON keys"; "Limits", "Column names"). The default requires a plain name
+     * (letters, digits and {@code _}, not starting with a digit), as before, since the suite does
+     * not yet say what a port does with any other key. OpenSearch, which writes a key bare as a
+     * segment of a dotted path, holds it to the rules of a field name.
+     */
+    default void validateJSONKey(String key) throws ConversionException {
+        if (key == null || key.isEmpty()) {
+            throw ConversionException.of("Invalid field name", "JSON key cannot be empty");
+        }
+        if (!PLAIN_NAME.matcher(key).matches()) {
+            throw ConversionException.of("Invalid field name", String.format(
+                    "JSON key \"%s\" must start with a letter or underscore and contain only "
+                            + "alphanumeric characters and underscores", key));
+        }
+    }
+
+    /** A plain name: a letter or {@code _}, then letters, digits and {@code _}. */
+    java.util.regex.Pattern PLAIN_NAME = java.util.regex.Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]*$");
+
     /** Returns the set of reserved SQL keywords for this dialect. */
     Set<String> reservedKeywords();
 

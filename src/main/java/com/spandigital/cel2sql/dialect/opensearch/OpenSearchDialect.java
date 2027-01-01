@@ -433,7 +433,7 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONFieldAccess(StringBuilder w, SqlWriter writeBase, String fieldName, boolean isFinal)
             throws ConversionException {
-        validateFieldName(fieldName);
+        validateJSONKey(fieldName);
         writeBase.write();
         w.append('.').append(fieldName);
     }
@@ -793,7 +793,10 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
 
     // --- Validation ---
 
-    /** Returns 0: OpenSearch documents no identifier length limit. */
+    /**
+     * Returns 50,000: {@code index.mapping.field_name_length.limit}, the longest name of a field
+     * of a mapping (cel2sql-conformance SPEC.md, "Limits", "Column names").
+     */
     @Override
     public int maxIdentifierLength() {
         return OpenSearchValidation.MAX_IDENTIFIER_LENGTH;
@@ -802,6 +805,26 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     @Override
     public void validateFieldName(String name) throws ConversionException {
         OpenSearchValidation.validateFieldName(name);
+    }
+
+    /**
+     * {@inheritDoc} A loop variable is never written in OpenSearch's SQL, and meets no length
+     * limit: the rules of a field name without the 50,000 of a field of a mapping.
+     */
+    @Override
+    public void validateLoopVariableName(String name) throws ConversionException {
+        OpenSearchValidation.validateFieldName(name, 0);
+    }
+
+    /**
+     * {@inheritDoc} OpenSearch writes a key bare, as a segment of a dotted path, which its
+     * grammar reads as an identifier, so a key meets the rules of a field name, its reserved
+     * words and the 50,000 characters of {@code index.mapping.field_name_length.limit}, counted
+     * for each segment.
+     */
+    @Override
+    public void validateJSONKey(String key) throws ConversionException {
+        OpenSearchValidation.validateFieldName(key);
     }
 
     @Override
