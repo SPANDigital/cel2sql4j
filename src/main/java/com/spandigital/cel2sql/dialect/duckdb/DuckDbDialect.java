@@ -331,6 +331,15 @@ public final class DuckDbDialect implements Dialect, IndexAdvisor {
         w.append("->").append(index).append(") = 'NULL'");
     }
 
+    /** {@code json_type(x->'a') = 'OBJECT'}, a path of two steps or more in parentheses. */
+    @Override
+    public void writeJSONObjectTest(StringBuilder w, SqlWriter writeBase, List<String> parentPath, boolean isJSONB)
+            throws ConversionException {
+        w.append("json_type(");
+        writeJSONValueAt(w, writeBase, parentPath);
+        w.append(") = 'OBJECT'");
+    }
+
     @Override
     public void writeJSONExtractPath(StringBuilder w, List<String> pathSegments, SqlWriter writeRoot) throws ConversionException {
         SqlEmitters.writeJsonPathProbe(w, "json_exists", writeRoot, pathSegments, "", DuckDbDialect::escapeJSONFieldName);

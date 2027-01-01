@@ -16,8 +16,9 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.32.0 on every
-# dialect. The gaps that the sync to v0.32.0 found (JSON key chains written with
-# a key by index on a schema JSON column, and chains in the null test, numeric
-# cast, has(), size(), in and exists()) are fixed.
+# There are no entries: cel2sql4j passes every case of suite v0.33.0 on every
+# dialect. The gaps that the sync to v0.33.0 found (chains on loop elements, a
+# chain after a list index, has() where CEL fails, Spark has() of a path,
+# PostgreSQL one-key has(), and OpenSearch string functions over nested
+# objects) are fixed.
 []

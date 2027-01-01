@@ -137,20 +137,20 @@ class Cel2SqlConformanceV032FormsTest {
      */
     @Test
     void hasOnJSONVariableTestsPresence() throws Exception {
-        assertThat(convert("has(tree.a)", DIALECTS.get(0))).isEqualTo("tree ? 'a'");
+        assertThat(convert("has(tree.a)", DIALECTS.get(0))).isEqualTo("tree->'a' IS NOT NULL");
         assertThat(convert("has(tree.a.b)", DIALECTS.get(0))).isEqualTo("jsonb_extract_path(tree, 'a', 'b') IS NOT NULL");
         assertThat(convert("has(tree.a.b)", DIALECTS.get(1))).isEqualTo("JSON_CONTAINS_PATH(tree, 'one', '$.a.b')");
         assertThat(convert("has(tree.a.b)", DIALECTS.get(2))).isEqualTo("json_type(tree, '$.a.b') IS NOT NULL");
     }
 
     /**
-     * An index after a list index is not a key of a JSON value, and keeps its form; an iteration
-     * variable that shadows a JSON variable is not one either.
+     * A key after a list index continues the one path (suite v0.33.0, "A chain after a list
+     * index"); an iteration variable that shadows a JSON variable is not a JSON value.
      */
     @Test
     void keysOutsideJSONValuesKeepTheirForm() throws Exception {
         assertThat(convert("t.rows[0][\"a\"][\"b\"] == \"x\"", DIALECTS.get(0)))
-            .isEqualTo("t->'rows'->>0->'a'->>'b' = 'x'");
+            .isEqualTo("t->'rows'->0->'a'->>'b' = 'x'");
         assertThat(convert("[1].exists(tree, tree == 1) && tree[\"a\"] == \"x\"", DIALECTS.get(0)))
             .isEqualTo("EXISTS (SELECT 1 FROM UNNEST(ARRAY[1]) AS tree WHERE (tree)::numeric = 1) AND tree->>'a' = 'x'");
     }

@@ -255,12 +255,12 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(field, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.items, '$[*]' COLUMNS(value JSON PATH '$')) AS i WHERE i.value->>'$.sku.code' = 'A1') > 0"),
             Arguments.of(field, SQLITE, "EXISTS (SELECT 1 FROM json_each(product.items) AS i WHERE json_extract(i.value, '$.sku.code') = 'A1')"),
             Arguments.of(field, DUCKDB, "EXISTS (SELECT 1 FROM UNNEST(CAST(product.items AS JSON[])) AS _t(i) WHERE (i->'sku'->>'code') = 'A1')"),
-            Arguments.of(hasOne, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i ? 'sku')"),
+            Arguments.of(hasOne, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i->'sku' IS NOT NULL)"),
             Arguments.of(hasOneJson, PG, "EXISTS (SELECT 1 FROM json_array_elements(product.parts) AS p WHERE p->'sku' IS NOT NULL)"),
             Arguments.of(hasOne, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.items, '$[*]' COLUMNS(value JSON PATH '$')) AS i WHERE JSON_CONTAINS_PATH(i.value, 'one', '$.sku')) > 0"),
-            Arguments.of(allNested, PG, "CASE WHEN product.parts IS NOT NULL THEN FALSE NOT IN (SELECT p->'sku'->'code' IS NOT NULL FROM json_array_elements(product.parts) AS p) END"),
-            Arguments.of(allNested, DUCKDB, "CASE WHEN product.parts IS NOT NULL THEN FALSE NOT IN (SELECT json_exists(p, '$.sku.code') FROM UNNEST(CAST(product.parts AS JSON[])) AS _t(p)) END"),
-            Arguments.of(shadowed, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i ? 'sku' AND EXISTS (SELECT 1 FROM UNNEST(ARRAY['a']) AS i WHERE i = 'a'))"),
+            Arguments.of(allNested, PG, "CASE WHEN product.parts IS NOT NULL THEN FALSE NOT IN (SELECT CASE WHEN json_typeof(p->'sku') = 'object' THEN p->'sku'->'code' IS NOT NULL END FROM json_array_elements(product.parts) AS p) END"),
+            Arguments.of(allNested, DUCKDB, "CASE WHEN product.parts IS NOT NULL THEN FALSE NOT IN (SELECT CASE WHEN json_type(p->'sku') = 'OBJECT' THEN json_exists(p, '$.sku.code') END FROM UNNEST(CAST(product.parts AS JSON[])) AS _t(p)) END"),
+            Arguments.of(shadowed, PG, "EXISTS (SELECT 1 FROM jsonb_array_elements(product.items) AS i WHERE i->'sku' IS NOT NULL AND EXISTS (SELECT 1 FROM UNNEST(ARRAY['a']) AS i WHERE i = 'a'))"),
             Arguments.of(dynNested, PG, "EXISTS (SELECT 1 FROM json_array_elements_text(product.attributes->'specs'->'finishes') AS f WHERE f = 'matte')"),
             Arguments.of(dynNested, MYSQL, "(SELECT COUNT(*) FROM JSON_TABLE(product.attributes->>'$.specs.finishes', '$[*]' COLUMNS(value TEXT PATH '$')) AS f WHERE f.value = 'matte') > 0"),
             Arguments.of(dynNested, DUCKDB, "EXISTS (SELECT 1 FROM UNNEST(CAST((product.attributes->'specs'->'finishes') AS VARCHAR[])) AS _t(f) WHERE f = 'matte')"),
@@ -275,9 +275,9 @@ class Cel2SqlJsonColumnTest {
             Arguments.of(hasOne, BQ, "EXISTS (SELECT 1 FROM UNNEST(JSON_QUERY_ARRAY(product.items)) AS i WHERE JSON_QUERY(i, '$.sku') IS NOT NULL)"),
             Arguments.of(hasOne, SPARK, "exists(from_json(product.items, 'ARRAY<STRING>'), i -> array_contains(json_object_keys(i), 'sku'))"),
             Arguments.of("has(product.metadata.a.b.c)", BQ, "JSON_QUERY(product.metadata, '$.a.b.c') IS NOT NULL"),
-            Arguments.of("has(product.metadata.a.b.c)", SPARK, "array_contains(json_object_keys(get_json_object(product.metadata, '$.a.b')), 'c')"),
-            Arguments.of(allNested, BQ, "CASE WHEN product.parts IS NOT NULL THEN FALSE NOT IN (SELECT JSON_QUERY(p, '$.sku.code') IS NOT NULL FROM UNNEST(JSON_QUERY_ARRAY(product.parts)) AS p) END"),
-            Arguments.of(allNested, SPARK, "forall(from_json(product.parts, 'ARRAY<STRING>'), p -> array_contains(json_object_keys(get_json_object(p, '$.sku')), 'code'))"));
+            Arguments.of("has(product.metadata.a.b.c)", SPARK, "map_contains_key(from_json(product.metadata, 'STRUCT<`a`: STRUCT<`b`: MAP<STRING, STRING>>>').`a`.`b`, 'c')"),
+            Arguments.of(allNested, BQ, "CASE WHEN product.parts IS NOT NULL THEN FALSE NOT IN (SELECT CASE WHEN JSON_TYPE(JSON_QUERY(p, '$.sku')) = 'object' THEN JSON_QUERY(p, '$.sku.code') IS NOT NULL END FROM UNNEST(JSON_QUERY_ARRAY(product.parts)) AS p) END"),
+            Arguments.of(allNested, SPARK, "forall(from_json(product.parts, 'ARRAY<STRING>'), p -> map_contains_key(from_json(p, 'STRUCT<`sku`: MAP<STRING, STRING>>').`sku`, 'code'))"));
     }
 
     @ParameterizedTest(name = "{0} [{1}]")

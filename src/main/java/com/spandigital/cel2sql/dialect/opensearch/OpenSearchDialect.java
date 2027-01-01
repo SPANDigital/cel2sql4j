@@ -433,6 +433,10 @@ public final class OpenSearchDialect implements Dialect, IndexAdvisor {
     @Override
     public void writeJSONFieldAccess(StringBuilder w, SqlWriter writeBase, String fieldName, boolean isFinal)
             throws ConversionException {
+        if (Dialect.isJSONListIndexStep(fieldName)) {
+            // A chain after a list index (SPEC.md, "JSON key chains"): OpenSearch has no list index.
+            throw unsupported("list index");
+        }
         validateJSONKey(fieldName);
         writeBase.write();
         w.append('.').append(fieldName);
