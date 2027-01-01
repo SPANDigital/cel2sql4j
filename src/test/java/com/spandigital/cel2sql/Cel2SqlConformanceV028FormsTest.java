@@ -37,7 +37,7 @@ class Cel2SqlConformanceV028FormsTest {
         .addVar("string_list", ListType.create(SimpleType.STRING))
         .addVar("doc", MapType.create(SimpleType.STRING, SimpleType.DYN))
         .addVar("c".repeat(65), SimpleType.STRING)
-        .addVar("c".repeat(129), SimpleType.STRING)
+        .addVar("c".repeat(301), SimpleType.STRING)
         .build();
 
     private static String convert(String cel, Dialect dialect) throws Exception {
@@ -86,14 +86,17 @@ class Cel2SqlConformanceV028FormsTest {
         assertThat(convert("string_list.exists(" + long1 + ", " + long1 + " == \"b\")", DUCKDB)).contains(long1);
     }
 
-    /** A column name keeps the column-name checks, MySQL 64 and Spark 128, inside a loop too. */
+    /**
+     * A column name keeps the column-name checks, MySQL 64 and BigQuery 300, inside a loop too;
+     * Spark has none (suite v0.31.0, SPEC.md "Limits", "Column names").
+     */
     @Test
     void columnNamesKeepTheColumnLimit() {
         String mysqlColumn = "c".repeat(65);
         assertThatThrownBy(() -> convert("string_list.exists(x, x == " + mysqlColumn + ")", MYSQL))
             .isInstanceOf(ConversionException.class).hasMessageContaining("Invalid field name");
-        String sparkColumn = "c".repeat(129);
-        assertThatThrownBy(() -> convert("string_list.exists(x, x == " + sparkColumn + ")", SPARK))
+        String bigqueryColumn = "c".repeat(301);
+        assertThatThrownBy(() -> convert("string_list.exists(x, x == " + bigqueryColumn + ")", BIGQUERY))
             .isInstanceOf(ConversionException.class).hasMessageContaining("Invalid field name");
     }
 }

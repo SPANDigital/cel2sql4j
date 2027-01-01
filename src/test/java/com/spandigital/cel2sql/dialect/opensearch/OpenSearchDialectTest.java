@@ -204,7 +204,7 @@ class OpenSearchDialectTest {
         assertThat(d.supportsJSONB()).isFalse();
         assertThat(d.supportsIndexAnalysis()).isFalse();
         assertThat(d.supportsSubqueryExpressions()).isFalse();
-        assertThat(d.maxIdentifierLength()).isZero();
+        assertThat(d.maxIdentifierLength()).isEqualTo(50_000);
     }
 
     @Test

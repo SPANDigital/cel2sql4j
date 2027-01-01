@@ -957,16 +957,104 @@ class Converter {
 
     /** Writes the JSON field access {@code expr} with {@code writer}. */
     private void visitJSONSelect(CelExpr expr, JSONAccessWriter writer) throws ConversionException {
-        // Collect the keys from the JSON value (column or variable) down to this field.
+        // Collect the keys from the JSON value (column or variable) down to this field, by
+        // field or by a constant string index alike (doc.a.b, doc["a"]["b"], doc.a["b"]).
         // Every step but the last yields JSON; only the last may be extracted as text.
         List<String> path = new ArrayList<>();
         CelExpr base = expr;
-        while (base.getKind() == Kind.SELECT && shouldUseJSONPath(base)) {
-            path.add(0, base.select().field());
-            base = base.select().operand();
+        while (isJSONPathStep(base)) {
+            path.add(0, jsonPathKey(base));
+            checkPathLength(path);
+            base = jsonPathStepOperand(base);
         }
         CelExpr root = base;
-        writer.write(() -> visit(root), path);
+        // expr itself is counted by the visit that reached it; the steps below it are not.
+        withPathDepth(path.size() - 1, () -> writer.write(() -> visit(root), path));
+    }
+
+    /**
+     * Stops a path walk as soon as the path alone passes the depth limit, before the rest of a
+     * long chain is walked: each step is an AST level, so such a chain fails {@link #withPathDepth}.
+     */
+    private void checkPathLength(List<String> path) throws ConversionException {
+        if (path.size() > maxDepth) {
+            throw new ConversionException(ErrorMessages.CONVERSION_FAILED,
+                    "maximum recursion depth " + maxDepth + " exceeded");
+        }
+    }
+
+    /**
+     * Runs {@code writer}, which writes a JSON path whose steps are collected rather than
+     * visited, with {@code levels} more AST levels counted toward the depth limit, as
+     * {@link #visit} would count them: a chain of keys ({@code doc["a"]["a"]...} or
+     * {@code doc.a.a...}) meets the limit as any other nesting does, and the dialect's path
+     * writer, which recurses once per key, is bounded by it. The depth is restored after.
+     */
+    private void withPathDepth(int levels, SqlWriter writer) throws ConversionException {
+        int outer = depth;
+        depth += Math.max(0, levels);
+        try {
+            checkLimits();
+            writer.write();
+        } finally {
+            depth = outer;
+        }
+    }
+
+    /**
+     * Whether {@code expr} is one step of a JSON path: a field of a JSON value
+     * ({@code doc.a}), or a constant string key of one read by index ({@code doc["a"]}).
+     */
+    private boolean isJSONPathStep(CelExpr expr) {
+        if (expr.getKind() == Kind.SELECT) {
+            return !expr.select().testOnly() && shouldUseJSONPath(expr);
+        }
+        return isJSONKeyIndex(expr);
+    }
+
+    /** Whether {@code expr} is {@code json["key"]}: a constant string key into a JSON value. */
+    private boolean isJSONKeyIndex(CelExpr expr) {
+        return expr.getKind() == Kind.CALL && INDEX.equals(expr.call().function())
+                && expr.call().args().size() == 2 && isStringLiteral(expr.call().args().get(1))
+                && shouldUseJSONPath(expr.call().args().get(0));
+    }
+
+    /**
+     * Whether {@code expr} is a key index whose operand is itself a step of a JSON path
+     * ({@code doc["a"]["b"]}, {@code doc.a["b"]}): written as one path, as {@code doc.a.b} is.
+     */
+    private boolean isJSONKeyIndexChain(CelExpr expr) {
+        return isJSONKeyIndex(expr) && isJSONPathStep(expr.call().args().get(0));
+    }
+
+    /**
+     * Whether {@code expr} is a JSON access of a path of one or more keys written by
+     * {@link #visitJSONSelect}: a field of a JSON value, or a key index into a JSON access
+     * ({@link #isJSONKeyIndexChain}). A single key index into a JSON value, {@code doc["a"]},
+     * is {@link #isSingleStepJSONIndex} instead.
+     */
+    private boolean isJSONFieldAccess(CelExpr expr) {
+        return (expr.getKind() == Kind.SELECT && !expr.select().testOnly() && shouldUseJSONPath(expr))
+                || isJSONKeyIndexChain(expr);
+    }
+
+    private static boolean isDynType(CelType type) {
+        return type != null && type.kind() == CelKind.DYN;
+    }
+
+    /** The key of the JSON path step {@code step}, checked by {@link Dialect#validateJSONKey} if an index. */
+    private String jsonPathKey(CelExpr step) throws ConversionException {
+        if (step.getKind() == Kind.SELECT) {
+            return step.select().field();
+        }
+        String key = step.call().args().get(1).constant().stringValue();
+        dialect.validateJSONKey(key);
+        return key;
+    }
+
+    /** The value the JSON path step {@code step} reads from. */
+    private static CelExpr jsonPathStepOperand(CelExpr step) {
+        return step.getKind() == Kind.SELECT ? step.select().operand() : step.call().args().get(0);
     }
 
     // ========================================================================
@@ -1714,12 +1802,17 @@ class Converter {
      * {@code map<K,V>} variable has the type {@code V} and is not one.
      */
     private boolean isDynJSONValue(CelExpr expr) {
+        if (isJSONKeyIndexChain(expr) && isDynType(getType(expr.call().args().get(0)))) {
+            // A key of a dyn JSON value is dyn whatever the checker narrowed it to beside its
+            // other operand (doc.a["b"] != "x" types it string), and may be JSON null, as
+            // doc.a.b may.
+            return true;
+        }
         CelType type = getType(expr);
         if (type == null || type.kind() != CelKind.DYN) {
             return false;
         }
-        return (expr.getKind() == Kind.SELECT && !expr.select().testOnly() && shouldUseJSONPath(expr))
-                || isSingleStepJSONIndex(expr) || isDynJSONListElement(expr);
+        return isJSONFieldAccess(expr) || isSingleStepJSONIndex(expr) || isDynJSONListElement(expr);
     }
 
     /**
@@ -1798,34 +1891,40 @@ class Converter {
             // An index is a step of the path, as a key is.
             long index = value.call().args().get(1).constant().int64Value();
             base = value.call().args().get(0);
-            while (base.getKind() == Kind.SELECT && !base.select().testOnly() && shouldUseJSONPath(base)) {
-                path.add(0, base.select().field());
-                base = base.select().operand();
+            while (isJSONPathStep(base)) {
+                path.add(0, jsonPathKey(base));
+                checkPathLength(path);
+                base = jsonPathStepOperand(base);
             }
             CelExpr root = base;
-            if (valueTest) {
-                dialect.writeJSONListElementNullValueTest(str, () -> visit(root), path, index, isJSONBValue(value));
-            } else {
-                dialect.writeJSONListElementNullTest(str, () -> visit(root), path, index, isJSONBValue(value));
-            }
+            withPathDepth(path.size() + 1, () -> {
+                if (valueTest) {
+                    dialect.writeJSONListElementNullValueTest(str, () -> visit(root), path, index, isJSONBValue(value));
+                } else {
+                    dialect.writeJSONListElementNullTest(str, () -> visit(root), path, index, isJSONBValue(value));
+                }
+            });
             return;
         }
-        if (value.getKind() == Kind.SELECT) {
+        if (value.getKind() == Kind.SELECT || isJSONKeyIndexChain(value)) {
             base = value;
-            while (base.getKind() == Kind.SELECT && shouldUseJSONPath(base)) {
-                path.add(0, base.select().field());
-                base = base.select().operand();
+            while (isJSONPathStep(base)) {
+                path.add(0, jsonPathKey(base));
+                checkPathLength(path);
+                base = jsonPathStepOperand(base);
             }
         } else {
             base = value.call().args().get(0);
             path.add(value.call().args().get(1).constant().stringValue());
         }
         CelExpr root = base;
-        if (valueTest) {
-            dialect.writeJSONNullValueTest(str, () -> visit(root), path, isJSONBValue(value));
-        } else {
-            dialect.writeJSONNullTest(str, () -> visit(root), path, isJSONBValue(value));
-        }
+        withPathDepth(path.size(), () -> {
+            if (valueTest) {
+                dialect.writeJSONNullValueTest(str, () -> visit(root), path, isJSONBValue(value));
+            } else {
+                dialect.writeJSONNullTest(str, () -> visit(root), path, isJSONBValue(value));
+            }
+        });
     }
 
     /**
@@ -2733,6 +2832,12 @@ class Converter {
         } else {
             // Check for JSON array access
             if (shouldUseJSONPath(operand)) {
+                // A constant key into a JSON access is one more step of its path:
+                // doc["a"]["b"] is written as doc.a.b is.
+                if (isJSONKeyIndexChain(expr)) {
+                    visitJSONSelect(expr, isJSONTextExtraction(expr));
+                    return;
+                }
                 if (writeJSONListElement(operand, index)) {
                     return;
                 }
@@ -2780,18 +2885,18 @@ class Converter {
                 throw new ConversionException(ErrorMessages.INVALID_ARGUMENTS,
                         "list index overflow: " + idx + " cannot be converted to a 1-based index");
             }
-            if (operand.getKind() == Kind.SELECT && !operand.select().testOnly() && shouldUseJSONPath(operand)) {
+            if (isJSONFieldAccess(operand)) {
                 // An index into a list held in JSON is a step of the path, read as text:
                 // doc->'labels'->>0 (cel2sql-conformance SPEC.md, "JSON lists").
                 List<String> path = new ArrayList<>();
                 CelExpr base = operand;
-                while (base.getKind() == Kind.SELECT && shouldUseJSONPath(base)) {
-                    dialect.validateFieldName(base.select().field());
-                    path.add(0, base.select().field());
-                    base = base.select().operand();
+                while (isJSONPathStep(base)) {
+                    path.add(0, jsonPathKey(base));
+                    checkPathLength(path);
+                    base = jsonPathStepOperand(base);
                 }
                 CelExpr root = base;
-                dialect.writeJSONListIndex(str, () -> visit(root), path, idx);
+                withPathDepth(path.size(), () -> dialect.writeJSONListIndex(str, () -> visit(root), path, idx));
                 return;
             }
             if (hasTextElements(operand)) {
@@ -2835,13 +2940,13 @@ class Converter {
         long idx = index.constant().int64Value();
         List<String> path = new ArrayList<>();
         CelExpr base = operand;
-        while (base.getKind() == Kind.SELECT && !base.select().testOnly() && shouldUseJSONPath(base)) {
-            dialect.validateFieldName(base.select().field());
-            path.add(0, base.select().field());
-            base = base.select().operand();
+        while (isJSONPathStep(base)) {
+            path.add(0, jsonPathKey(base));
+            checkPathLength(path);
+            base = jsonPathStepOperand(base);
         }
         CelExpr root = base;
-        dialect.writeJSONListIndex(str, () -> visit(root), path, idx);
+        withPathDepth(path.size(), () -> dialect.writeJSONListIndex(str, () -> visit(root), path, idx));
         return true;
     }
 
@@ -2886,7 +2991,13 @@ class Converter {
         // For map types, we treat map["key"] as a JSON field access if applicable
         if (isStringLiteral(index)) {
             String key = index.constant().stringValue();
-            dialect.validateFieldName(key);
+            dialect.validateJSONKey(key);
+            // A key into a JSON access is one more step of its path: doc["a"]["b"] and
+            // doc.a["b"] are written as doc.a.b is.
+            if (isJSONKeyIndexChain(expr)) {
+                visitJSONSelect(expr, isJSONTextExtraction(expr));
+                return;
+            }
             // If operand is a JSON field, use JSON access syntax
             if (shouldUseJSONPath(operand)) {
                 boolean isFinal = isJSONTextExtraction(expr);
@@ -3190,8 +3301,7 @@ class Converter {
      * missing; not a JSON column itself ({@code product.tags}).
      */
     private boolean isJSONKeyList(CelExpr expr) {
-        return (expr.getKind() == Kind.SELECT && !expr.select().testOnly() && shouldUseJSONPath(expr))
-                || isDynJSONVariable(expr);
+        return isJSONFieldAccess(expr) || isDynJSONVariable(expr);
     }
 
     /**
@@ -3202,7 +3312,8 @@ class Converter {
     private boolean isUntypedJSONList(CelExpr expr) {
         CelType type = getType(expr);
         if (type == null || type.kind() != CelKind.DYN) return false;
-        return isDynJSONVariable(expr) || (expr.getKind() == Kind.SELECT && shouldUseJSONPath(expr));
+        return isDynJSONVariable(expr) || (expr.getKind() == Kind.SELECT && shouldUseJSONPath(expr))
+                || isJSONKeyIndexChain(expr);
     }
 
     /**
@@ -5046,7 +5157,7 @@ class Converter {
                 throw unsupportedComprehension("a negated exists() over a list of objects");
             }
             for (String key : comparison.keys()) {
-                dialect.validateFieldName(key);
+                dialect.validateJSONKey(key);
             }
             SqlWriter writePath = () -> {
                 visit(range);
@@ -5346,7 +5457,8 @@ class Converter {
         }
         CelType type = getType(range);
         return type != null && type.kind() == CelKind.DYN
-                && ((range.getKind() == Kind.SELECT && shouldUseJSONPath(range)) || isDynJSONVariable(range));
+                && ((range.getKind() == Kind.SELECT && shouldUseJSONPath(range)) || isJSONKeyIndexChain(range)
+                        || isDynJSONVariable(range));
     }
 
     /** Whether {@code expr} selects a field of the variable {@code name}, {@code name.f}, anywhere in it. */
@@ -5921,7 +6033,7 @@ class Converter {
     private void writeHigherOrderFunctionList(CelExpr range) throws ConversionException {
         if (isJSONArrayRange(range)) {
             dialect.writeJSONArrayValue(str, () -> {
-                if (range.getKind() == Kind.SELECT && shouldUseJSONPath(range)) {
+                if ((range.getKind() == Kind.SELECT && shouldUseJSONPath(range)) || isJSONKeyIndexChain(range)) {
                     visitJSONSelect(range, dialect.readsJSONArrayComprehensionRangeAsText());
                 } else {
                     visit(range);
@@ -6235,7 +6347,8 @@ class Converter {
         if (isJSONArrayRange(iterRange)) {
             // The array is read as JSON, and its elements as text unless they are JSON values.
             SqlWriter writeArray = () -> {
-                if (iterRange.getKind() == Kind.SELECT && shouldUseJSONPath(iterRange)) {
+                if ((iterRange.getKind() == Kind.SELECT && shouldUseJSONPath(iterRange))
+                        || isJSONKeyIndexChain(iterRange)) {
                     visitJSONSelect(iterRange, dialect.readsJSONArrayComprehensionRangeAsText());
                 } else {
                     visit(iterRange);
@@ -6793,7 +6906,7 @@ class Converter {
 
     /** Writes a list held in JSON as JSON, not as text: {@code doc->'labels'}. */
     private void visitJSONArray(CelExpr expr) throws ConversionException {
-        if (expr.getKind() == Kind.SELECT && shouldUseJSONPath(expr)) {
+        if ((expr.getKind() == Kind.SELECT && shouldUseJSONPath(expr)) || isJSONKeyIndexChain(expr)) {
             visitJSONSelect(expr, false);
         } else {
             visit(expr);
@@ -6809,7 +6922,23 @@ class Converter {
         if (root != null && isJSONElementVar(root)) {
             return jsonElementVars.get(root);
         }
-        TableAndField tf = getTableAndFieldFromSelectChain(expr);
+        // A constant key read by index is a step of the path as a field is
+        // (product.attributes.a["b"]): the column is found below every such step.
+        CelExpr cur = expr;
+        while (cur.getKind() == Kind.CALL || cur.getKind() == Kind.SELECT) {
+            if (cur.getKind() == Kind.CALL) {
+                if (!INDEX.equals(cur.call().function()) || cur.call().args().size() != 2
+                        || !isStringLiteral(cur.call().args().get(1))) {
+                    break;
+                }
+                cur = cur.call().args().get(0);
+            } else if (cur.select().operand().getKind() == Kind.IDENT) {
+                break;
+            } else {
+                cur = cur.select().operand();
+            }
+        }
+        TableAndField tf = getTableAndFieldFromSelectChain(cur);
         if (tf != null) {
             FieldSchema fieldSchema = findFieldSchema(tf.table, tf.field);
             if (fieldSchema != null) {
@@ -7200,14 +7329,14 @@ class Converter {
         if (first && comparison == wholeExpr) {
             return false;
         }
-        if (operand.getKind() == Kind.SELECT && !operand.select().testOnly() && shouldUseJSONPath(operand)) {
+        if (isJSONFieldAccess(operand)) {
             visitJSONSelect(operand, isJSONTextExtraction(operand), true);
             return true;
         }
         if (isSingleStepJSONIndex(operand)) {
             CelExpr base = operand.call().args().get(0);
             String key = operand.call().args().get(1).constant().stringValue();
-            dialect.validateFieldName(key);
+            dialect.validateJSONKey(key);
             dialect.writeJSONComparisonOperand(str, () -> visit(base), List.of(key),
                     isJSONTextExtraction(operand));
             return true;
@@ -7264,7 +7393,7 @@ class Converter {
      */
     private void visitConcatOperand(CelExpr concat, CelExpr operand, boolean leftOperand)
             throws ConversionException {
-        if (operand.getKind() == Kind.SELECT && !operand.select().testOnly() && shouldUseJSONPath(operand)) {
+        if (isJSONFieldAccess(operand)) {
             boolean isFinal = isJSONTextExtraction(operand);
             visitJSONSelect(operand, (writeBase, path) ->
                     dialect.writeJSONConcatOperand(str, writeBase, path, isFinal, leftOperand));
@@ -7273,7 +7402,7 @@ class Converter {
         if (isSingleStepJSONIndex(operand)) {
             CelExpr base = operand.call().args().get(0);
             String key = operand.call().args().get(1).constant().stringValue();
-            dialect.validateFieldName(key);
+            dialect.validateJSONKey(key);
             dialect.writeJSONConcatOperand(str, () -> visit(base), List.of(key), isJSONTextExtraction(operand),
                     leftOperand);
             return;
@@ -7296,8 +7425,7 @@ class Converter {
         CelExpr list = expr.call().args().get(0);
         CelExpr index = expr.call().args().get(1);
         return index.getKind() == Kind.CONSTANT && index.constant().getKind() == CelConstant.Kind.INT64_VALUE
-                && list.getKind() == Kind.SELECT && !list.select().testOnly() && shouldUseJSONPath(list)
-                && isListType(getType(list));
+                && isJSONFieldAccess(list) && isListType(getType(list));
     }
 
     /**
