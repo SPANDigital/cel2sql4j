@@ -290,6 +290,7 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONFieldAccess(StringBuilder w, SqlWriter writeBase, String fieldName, boolean isFinal) throws ConversionException {
+        validateJSONKey(fieldName); // a step of a $ path has room only for a plain name
         String escapedField = escapeJSONFieldName(fieldName);
         w.append("json_extract(");
         writeBase.write();
@@ -315,15 +316,16 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
     }
 
     /** {@code $.a.b}: the keys of {@code path}, escaped. */
-    private static void writeJSONPath(StringBuilder w, List<String> path) {
+    private static void writeJSONPath(StringBuilder w, List<String> path) throws ConversionException {
         w.append('$');
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
     }
 
     @Override
     public void writeJSONExistence(StringBuilder w, boolean isJSONB, String fieldName, SqlWriter writeBase) throws ConversionException {
+        validateJSONKey(fieldName); // a step of a $ path has room only for a plain name
         String escapedField = escapeJSONFieldName(fieldName);
         w.append("json_type(");
         writeBase.write();
@@ -366,8 +368,8 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append("json_type(");
         writeBase.write();
         w.append(", '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append('[').append(index).append("]') = 'null'");
     }
@@ -380,8 +382,8 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         writeBase.write();
         if (!parentPath.isEmpty()) {
             w.append(", '$");
-            for (String key : parentPath) {
-                w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+            for (int i = 0; i < parentPath.size(); i++) {
+                w.append(Dialect.jsonPathStep(parentPath, i, escapeJSONFieldName(parentPath.get(i))));
             }
             w.append('\'');
         }
@@ -899,8 +901,8 @@ public final class SqliteDialect implements Dialect, IndexAdvisor {
         w.append("json_extract(");
         writeBase.write();
         w.append(", '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append('[').append(index).append("]')");
     }

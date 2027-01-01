@@ -233,6 +233,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
 
     @Override
     public void writeJSONFieldAccess(StringBuilder w, SqlWriter writeBase, String fieldName, boolean isFinal) throws ConversionException {
+        validateJSONKey(fieldName); // a step of a $ path has room only for a plain name
         // Spark's get_json_object always returns a string; the same function is used
         // for both intermediate and final access (Spark has no JSON_QUERY equivalent).
         w.append("get_json_object(");
@@ -254,8 +255,8 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("get_json_object(");
         writeBase.write();
         w.append(", '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append("')");
     }
@@ -308,8 +309,8 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("is_variant_null(variant_get(parse_json(");
         writeBase.write();
         w.append("), '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append("'))");
     }
@@ -321,8 +322,8 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("is_variant_null(variant_get(parse_json(");
         writeBase.write();
         w.append("), '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append('[').append(index).append("]'))");
     }
@@ -338,8 +339,8 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("schema_of_variant(variant_get(parse_json(");
         writeBase.write();
         w.append("), '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append("')) = 'VOID'");
     }
@@ -351,8 +352,8 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("schema_of_variant(variant_get(parse_json(");
         writeBase.write();
         w.append("), '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append('[').append(index).append("]')) = 'VOID'");
     }
@@ -404,7 +405,7 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         String key = pathSegments.get(pathSegments.size() - 1);
         int lastIndex = -1;
         for (int i = 0; i < parent.size(); i++) {
-            if (Dialect.isJSONListIndexStep(parent.get(i))) {
+            if (Dialect.isJSONListIndexStep(parent, i)) {
                 lastIndex = i;
             }
         }
@@ -437,8 +438,14 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
      * {@code map_contains_key(from_json(x, 'STRUCT<`a`: MAP<STRING, STRING>>').`a`, 'b')}: each of
      * {@code keys} a struct field, the last of them the parent, a map.
      */
-    private static void writeMapContainsKey(StringBuilder w, SqlWriter writeRoot, List<String> keys, String key)
+    private void writeMapContainsKey(StringBuilder w, SqlWriter writeRoot, List<String> keys, String key)
             throws ConversionException {
+        // The keys stand bare in backquotes inside the schema's string literal and the accessor,
+        // so each must be a plain name, as the converter checks every key already.
+        for (String k : keys) {
+            validateJSONKey(k);
+        }
+        validateJSONKey(key);
         String schema = "MAP<STRING, STRING>";
         for (int i = keys.size() - 1; i >= 0; i--) {
             schema = "STRUCT<`" + keys.get(i) + "`: " + schema + ">";
@@ -869,8 +876,8 @@ public final class SparkDialect implements Dialect, IndexAdvisor {
         w.append("get_json_object(");
         writeBase.write();
         w.append(", '$");
-        for (String key : path) {
-            w.append(Dialect.jsonPathStep(key, escapeJSONFieldName(key)));
+        for (int i = 0; i < path.size(); i++) {
+            w.append(Dialect.jsonPathStep(path, i, escapeJSONFieldName(path.get(i))));
         }
         w.append('[').append(index).append("]')");
     }

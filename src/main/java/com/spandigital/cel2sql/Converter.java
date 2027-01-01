@@ -2,6 +2,7 @@ package com.spandigital.cel2sql;
 
 import com.google.common.collect.ImmutableList;
 import com.spandigital.cel2sql.dialect.Dialect;
+import com.spandigital.cel2sql.dialect.JSONPath;
 import com.spandigital.cel2sql.dialect.IndexAdvisor;
 import com.spandigital.cel2sql.dialect.IndexPattern;
 import com.spandigital.cel2sql.dialect.IndexRecommendation;
@@ -893,10 +894,10 @@ class Converter {
         // the chain is written (SPEC.md, "JSON key chains", "has() of a JSON null"). The keys of
         // a path are collected, not visited: each counts toward the depth limit, and a long
         // chain stops as soon as it passes it.
-        List<String> path = new ArrayList<>();
+        JSONPath path = new JSONPath();
         CelExpr base = operand;
         while (isJSONPathStep(base)) {
-            path.add(0, jsonPathKey(base));
+            prependPathStep(path, base);
             checkPathLength(path);
             base = jsonPathStepOperand(base);
         }
@@ -905,8 +906,7 @@ class Converter {
         if (!shadowed && (!path.isEmpty() || isJSONRootValue(operand))) {
             CelExpr root = base;
             boolean isJSONB = isJSONBValue(operand);
-            List<String> keys = new ArrayList<>(path);
-            keys.add(field);
+            JSONPath keys = path.copy().addKey(field);
             boolean top = topExprs.contains(expr.id()) || !dialect.guardsJSONPresence();
             // A form that is a CASE expression is in parentheses under NOT.
             int start = str.length();
@@ -977,10 +977,10 @@ class Converter {
         // Collect the keys from the JSON value (column or variable) down to this field, by
         // field or by a constant string index alike (doc.a.b, doc["a"]["b"], doc.a["b"]).
         // Every step but the last yields JSON; only the last may be extracted as text.
-        List<String> path = new ArrayList<>();
+        JSONPath path = new JSONPath();
         CelExpr base = expr;
         while (isJSONPathStep(base)) {
-            path.add(0, jsonPathKey(base));
+            prependPathStep(path, base);
             checkPathLength(path);
             base = jsonPathStepOperand(base);
         }
@@ -1032,8 +1032,8 @@ class Converter {
     /**
      * Whether {@code expr} is {@code json[0]}, an element of a list held in JSON at a literal
      * index that is not negative, as a step of a JSON path (SPEC.md, "JSON key chains", "A chain
-     * after a list index"). A path step is written as its key; this one as the index's digits
-     * ({@link Dialect#isJSONListIndexStep}). The walks take it as a step only below another step,
+     * after a list index"). A path step is written as its key; this one as an index step of the
+     * {@link JSONPath} ({@link #prependPathStep}), by type. The walks take it as a step only below another step,
      * so an element that ends a path keeps the forms of {@link #writeJSONListElement}.
      */
     private boolean isJSONListIndexStep(CelExpr expr) {
@@ -1066,12 +1066,16 @@ class Converter {
         return expr.getKind() == Kind.SELECT && !expr.select().testOnly() && shouldUseJSONPath(expr);
     }
 
-    /** The step of the JSON path {@code step}: a field's key, or a list index's digits. */
-    private String jsonPathKey(CelExpr step) throws ConversionException {
+    /**
+     * Adds the JSON path step {@code step} at the start of {@code path}: a field as a key, a literal
+     * list index as an index, told apart by the node, never by the text of the key.
+     */
+    private static void prependPathStep(JSONPath path, CelExpr step) {
         if (step.getKind() == Kind.SELECT) {
-            return step.select().field();
+            path.prependKey(step.select().field());
+        } else {
+            path.prependIndex(step.call().args().get(1).constant().int64Value());
         }
-        return Long.toString(step.call().args().get(1).constant().int64Value());
     }
 
     /** The value the JSON path step {@code step} reads from. */
@@ -1901,14 +1905,14 @@ class Converter {
      * null, NULL for a missing key on every dialect ({@link Dialect#writeJSONNullValueTest}).
      */
     private void writeDynNullTest(CelExpr value, boolean valueTest) throws ConversionException {
-        List<String> path = new ArrayList<>();
+        JSONPath path = new JSONPath();
         CelExpr base;
         if (isDynJSONListElement(value)) {
             // An index is a step of the path, as a key is.
             long index = value.call().args().get(1).constant().int64Value();
             base = value.call().args().get(0);
             while (isJSONPathStep(base)) {
-                path.add(0, jsonPathKey(base));
+                prependPathStep(path, base);
                 checkPathLength(path);
                 base = jsonPathStepOperand(base);
             }
@@ -1924,7 +1928,7 @@ class Converter {
         }
         base = value;
         while (isJSONPathStep(base)) {
-            path.add(0, jsonPathKey(base));
+            prependPathStep(path, base);
             checkPathLength(path);
             base = jsonPathStepOperand(base);
         }
@@ -2893,10 +2897,10 @@ class Converter {
             if (isJSONFieldAccess(operand)) {
                 // An index into a list held in JSON is a step of the path, read as text:
                 // doc->'labels'->>0 (cel2sql-conformance SPEC.md, "JSON lists").
-                List<String> path = new ArrayList<>();
+                JSONPath path = new JSONPath();
                 CelExpr base = operand;
                 while (isJSONPathStep(base)) {
-                    path.add(0, jsonPathKey(base));
+                    prependPathStep(path, base);
                     checkPathLength(path);
                     base = jsonPathStepOperand(base);
                 }
@@ -2943,10 +2947,10 @@ class Converter {
             return false;
         }
         long idx = index.constant().int64Value();
-        List<String> path = new ArrayList<>();
+        JSONPath path = new JSONPath();
         CelExpr base = operand;
         while (isJSONPathStep(base)) {
-            path.add(0, jsonPathKey(base));
+            prependPathStep(path, base);
             checkPathLength(path);
             base = jsonPathStepOperand(base);
         }
@@ -6863,6 +6867,13 @@ class Converter {
                 KeyRewrite operand = rewriteJSONKeyIndexes(sel.operand(), level + 1, bound);
                 CelExpr out = operand.expr() == sel.operand() ? e
                         : CelExpr.ofSelect(e.id(), operand.expr(), sel.field(), sel.testOnly());
+                if (operand.json()) {
+                    // A key read as a field is a key like one read by index: CEL's backquoted
+                    // identifiers (tree.`a.b`, tree.`0`) need not be plain names, and a key
+                    // that is not fails (SPEC.md, "JSON key chains", "Keys that are not plain
+                    // names").
+                    dialect.validateJSONKey(sel.field());
+                }
                 if (sel.testOnly()) {
                     return new KeyRewrite(out, false);
                 }
