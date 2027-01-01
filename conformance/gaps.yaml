@@ -16,9 +16,16 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.30.0 on every
-# dialect. The gaps that the sync to v0.30.0 found (comprehensions over an empty
-# literal list folded before their loop variable's name was checked, size() of
-# map()/filter() of [] not written as 0, and reserved-word lists that differed
-# from SPEC.md's appendix "Reserved words") are fixed.
-[]
+# The sync to suite v0.31.0 found these: a JSON key read by index is checked
+# against the dialect's reserved words on the six SQL dialects, and Spark refuses
+# a column name past 128 characters, where SPEC.md ("Limits", "Column names")
+# sets no limit.
+- id: json/key_reserved_word_select_index
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: sql: conversion failed: Invalid field name (field name "select" is a reserved SQL keyword and cannot be used without quoting) | the same on the others'
+- id: limits/column_name_300_characters
+  dialects: [spark]
+  reason: 'spark: sql: conversion failed: Invalid field name (field name length 300 exceeds Spark limit of 128)'
+- id: limits/column_name_301_characters
+  dialects: [spark]
+  reason: 'spark: sql: conversion failed: Invalid field name (field name length 301 exceeds Spark limit of 128)'
