@@ -16,9 +16,291 @@
 # and 8.4, SQLite, DuckDB 1.4.5, 1.5.6 and 2.0.0, OpenSearch 3.5.0); BigQuery and
 # Spark output is compared as text only, against their documentation.
 #
-# There are no entries: cel2sql4j passes every case of suite v0.33.0 on every
-# dialect. The gaps that the sync to v0.33.0 found (chains on loop elements, a
-# chain after a list index, has() where CEL fails, Spark has() of a path,
-# PostgreSQL one-key has(), and OpenSearch string functions over nested
-# objects) are fixed.
-[]
+# The sync to suite v0.34.0 found these: has() inside expressions, `in` over a
+# dyn JSON value, a trailing list index, negative and computed indexes, has() of
+# a key of a list element, has() on a loop element and Spark _corrupt_record.
+- id: comprehensions/exists_not_equals_json_list_index
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM UNNEST(string_list) AS x WHERE x != doc->''labels''->>0) | and wrong text on the others'
+- id: json/json_array_objects_has_nested
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(product.items) AS i WHERE json_type(i.value, ''$.sku.code'') IS NOT NULL) | and wrong text on the others'
+- id: json/json_array_objects_has_nested_json_column
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(product.parts) AS p WHERE json_type(p.value, ''$.sku.code'') IS NOT NULL) | and wrong text on the others'
+- id: json/json_dyn_column_key_membership
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''brand'' = ANY(product.metadata) | and wrong text on the others'
+- id: json/json_dyn_column_key_membership_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (''brand'' = ANY(product.metadata)) | and wrong text on the others'
+- id: json/json_dyn_list_membership
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''new'' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->''labels''))) | and wrong text on the others'
+- id: json/json_dyn_list_membership_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN product.metadata->''labels'' IS NOT NULL THEN COALESCE(''new'' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->''labels''))), FALSE) END) | and wrong text on the others'
+- id: json/json_dyn_list_membership_null_element_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN product.metadata->''labels'' IS NOT NULL THEN COALESCE(''old'' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->''labels''))), FALSE) END) | and wrong text on the others'
+- id: json/json_dyn_list_objects_has_nested
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(json_extract(product.metadata, ''$.variants'')) AS v WHERE json_type(v.value, ''$.sku.code'') IS NOT NULL) | and wrong text on the others'
+- id: json/json_dyn_list_objects_has_nested_json_column
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(json_extract(product.attributes, ''$.variants'')) AS v WHERE json_type(v.value, ''$.sku.code'') IS NOT NULL) | and wrong text on the others'
+- id: json/json_dyn_list_size_or_membership
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got jsonb_array_length(product.metadata->''labels'') = 0 OR ''new'' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->''labels''))) | and wrong text on the others'
+- id: json/json_dyn_nested_list_membership
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''matte'' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->''specs''->''finishes''))) | and wrong text on the others'
+- id: json/json_dyn_nested_list_membership_json_column
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''matte'' = ANY(ARRAY(SELECT json_array_elements_text(product.attributes->''specs''->''finishes''))) | and wrong text on the others'
+- id: json/json_dyn_nested_list_membership_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN product.metadata->''specs''->''finishes'' IS NOT NULL THEN COALESCE(''matte'' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->''specs''->''finishes''))), FALSE) END) | and wrong text on the others'
+- id: json/json_dyn_variable_list_index_equals_number
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got (ranks->>0)::numeric = 5 | and wrong text on the others'
+- id: json/json_dyn_variable_list_index_equals_string
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got labels->>0 = ''x'' | and wrong text on the others'
+- id: json/json_dyn_variable_list_index_greater
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got (ranks->>0)::numeric > 2 | and wrong text on the others'
+- id: json/json_dyn_variable_list_index_null_element_equals_negated
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(slots->0) = ''null'' THEN FALSE ELSE slots->>0 = ''x'' END) | and wrong text on the others'
+- id: json/json_dyn_variable_list_index_null_element_not_equals
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(slots->0) = ''null'' THEN TRUE ELSE slots->>0 != ''x'' END | and wrong text on the others'
+- id: json/json_dyn_variable_list_index_null_element_out_of_range
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(slots->1) = ''null'' THEN TRUE ELSE slots->>1 != ''x'' END | and wrong text on the others'
+- id: json/json_dyn_variable_membership
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''z'' = ANY(ARRAY(SELECT jsonb_array_elements_text(labels))) | and wrong text on the others'
+- id: json/json_dyn_variable_membership_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN labels IS NOT NULL THEN COALESCE(''z'' = ANY(ARRAY(SELECT jsonb_array_elements_text(labels))), FALSE) END) | and wrong text on the others'
+- id: json/json_int_map_key_membership
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''two'' = ANY(string_int_map) | and wrong text on the others'
+- id: json/json_list_index
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got doc->''labels''->>0 = ''x'' | and wrong text on the others'
+- id: json/json_list_index_concat_column
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got name || (doc->''labels''->>0) = ''Alicex'' | and wrong text on the others'
+- id: json/json_map_key_membership
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''title'' = ANY(page) | and wrong text on the others'
+- id: json/json_map_key_membership_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (''title'' = ANY(page)) | and wrong text on the others'
+- id: json/json_null_value_computed_index_not_equals
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(slots->0) = ''null'' AND tags[CARDINALITY(string_list) + 1] IS NOT NULL THEN TRUE ELSE slots->>0 != tags[CARDINALITY(string_list) + 1] END | and wrong text on the others'
+- id: json/json_null_value_missing_key_equals_negated
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(slots->0) = ''null'' AND page->>''title'' IS NOT NULL THEN FALSE ELSE slots->>0 = page->>''title'' END) | and wrong text on the others'
+- id: json/json_null_value_missing_key_not_equals
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(slots->0) = ''null'' AND page->>''title'' IS NOT NULL THEN TRUE ELSE slots->>0 != page->>''title'' END | and wrong text on the others'
+- id: json/json_typed_int_list_index
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got (nums_doc->''nums''->>0)::numeric = 1 | and wrong text on the others'
+- id: json/json_typed_int_list_index_divided
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got CAST(nums_doc->''nums''->>0 AS BIGINT) / 2 = 2 | and wrong text on the others'
+- id: json/json_untyped_list_index_equals_string
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got product.keywords->>0 = ''new'' | and wrong text on the others'
+- id: key_chains/after_index_in
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''q'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''rows''->0->''a''->''labels''))) | and wrong text on the others'
+- id: key_chains/after_index_list_index
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got tree->''rows''->0->''a''->''labels''->>0 = ''q'' | and wrong text on the others'
+- id: key_chains/has_corrupt_record_key
+  dialects: [spark]
+  reason: 'spark: got map_contains_key(from_json(tree, ''STRUCT<`_corrupt_record`: MAP<STRING, STRING>>'').`_corrupt_record`, ''x'')'
+- id: key_chains/has_equals_false_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(tree->''a'') = ''object'' THEN jsonb_extract_path(tree, ''a'', ''b'') IS NOT NULL END IS FALSE) | and wrong text on the others'
+- id: key_chains/has_not_equals_false
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(tree->''a'') = ''object'' THEN jsonb_extract_path(tree, ''a'', ''b'') IS NOT NULL END IS NOT FALSE | and wrong text on the others'
+- id: key_chains/has_not_equals_true
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(tree->''a'') = ''object'' THEN jsonb_extract_path(tree, ''a'', ''b'') IS NOT NULL END IS NOT TRUE | and wrong text on the others'
+- id: key_chains/in_dyn_list_or_map
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''x'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''labels''))) | and wrong text on the others'
+- id: key_chains/in_dyn_list_or_map_key
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''0'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''labels''))) | and wrong text on the others'
+- id: key_chains/in_dyn_list_or_map_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN tree->''labels'' IS NOT NULL THEN COALESCE(''x'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''labels''))), FALSE) END) | and wrong text on the others'
+- id: key_chains/in_field_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''q'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''a''->''labels''))) | and wrong text on the others'
+- id: key_chains/in_index_field_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN tree->''a''->''labels'' IS NOT NULL THEN COALESCE(''q'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''a''->''labels''))), FALSE) END) | and wrong text on the others'
+- id: key_chains/in_index_index
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''q'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''a''->''labels''))) | and wrong text on the others'
+- id: key_chains/in_map_key
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''b'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''a''))) | and wrong text on the others'
+- id: key_chains/in_map_key_bracket_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN tree->''labels'' IS NOT NULL THEN COALESCE(''[0]'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''labels''))), FALSE) END) | and wrong text on the others'
+- id: key_chains/in_map_key_dot
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''a.b'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''labels''))) | and wrong text on the others'
+- id: key_chains/in_map_key_double_quote
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''a"b'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''labels''))) | and wrong text on the others'
+- id: key_chains/in_map_key_json_column
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''b'' = ANY(ARRAY(SELECT json_array_elements_text(product.tree_json->''a''))) | and wrong text on the others'
+- id: key_chains/in_map_key_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN tree->''a'' IS NOT NULL THEN COALESCE(''b'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''a''))), FALSE) END) | and wrong text on the others'
+- id: key_chains/in_map_key_not_plain
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN tree->''a'' IS NOT NULL THEN COALESCE(''[0]'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''a''))), FALSE) END) | and wrong text on the others'
+- id: key_chains/in_map_key_single_quote
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''a''''b'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''labels''))) | and wrong text on the others'
+- id: key_chains/in_schema_index_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''gloss'' = ANY(ARRAY(SELECT jsonb_array_elements_text(product.metadata->''specs''->''finishes''))) | and wrong text on the others'
+- id: key_chains/in_schema_json_column_field_index
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''q'' = ANY(ARRAY(SELECT json_array_elements_text(product.tree_json->''a''->''labels''))) | and wrong text on the others'
+- id: key_chains/index_computed_int
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got tree->>''labels''->age - 29 = ''y'' | and wrong text on the others'
+- id: key_chains/index_computed_int_negative_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got NOT (tree->>''labels''->age - 31 = ''x'') | and wrong text on the others'
+- id: key_chains/index_computed_json
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got tree->>''rows''->tree->>''n''->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/index_computed_json_not_has
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(tree->>''rows''->tree->>''n''->''a'') = ''object'' THEN jsonb_extract_path(tree->>''rows''->tree->>''n'', ''a'', ''b'') IS NOT NULL END) | and wrong text on the others'
+- id: key_chains/index_computed_json_number
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got (tree->>''rows''->tree->>''n''->''a''->>''n'')::numeric = 1 | and wrong text on the others'
+- id: key_chains/index_computed_json_trailing
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got tree->>''labels''->tree->>''n'' = ''y'' | and wrong text on the others'
+- id: key_chains/index_computed_json_trailing_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got NOT (tree->>''labels''->tree->>''n'' = ''y'') | and wrong text on the others'
+- id: key_chains/index_double_literal
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got tree->>''rows''->1.0->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/index_fractional_literal_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(tree->>''rows''->1.5->''a''->''b'') = ''null'' THEN FALSE ELSE tree->>''rows''->1.5->''a''->>''b'' = ''r'' END) | and wrong text on the others'
+- id: key_chains/index_in
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery]
+  reason: 'postgresql: got ''c'' = ANY(tree->''grid''->>1) | and wrong text on the others'
+- id: key_chains/index_index_equals_two_lists
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got tree->''grid''->0->>1 = ''b'' | and wrong text on the others'
+- id: key_chains/index_index_not_equals_two_lists
+  dialects: [postgresql, mysql, duckdb]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(tree->''grid''->0->0) = ''null'' THEN TRUE ELSE tree->''grid''->0->>0 != ''a'' END | and wrong text on the others'
+- id: key_chains/index_largest_int64_literal_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(tree->''rows''->9223372036854775807->''a''->''b'') = ''null'' THEN FALSE ELSE tree->''rows''->9223372036854775807->''a''->>''b'' = ''r'' END) | and wrong text on the others'
+- id: key_chains/index_negative_literal
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got tree->>''rows''->-1->''a''->>''b'' = ''s'' | and wrong text on the others'
+- id: key_chains/index_negative_literal_negated
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(tree->>''rows''->-1->''a''->''b'') = ''null'' THEN FALSE ELSE tree->>''rows''->-1->''a''->>''b'' = ''s'' END) | and wrong text on the others'
+- id: key_chains/index_past_int32_literal
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got tree->''rows''->2147483648->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/index_past_int64_uint_literal
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got tree->>''rows''->18446744073709551615->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/index_size
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got LENGTH(tree->''grid''->>0) = 2 | and wrong text on the others'
+- id: key_chains/index_uint_literal
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark, opensearch]
+  reason: 'postgresql: got tree->>''rows''->1->''a''->>''b'' = ''r'' | and wrong text on the others'
+- id: key_chains/list_index_index_index
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got tree->''a''->''labels''->>0 = ''p'' | and wrong text on the others'
+- id: key_chains/list_index_schema_index_field
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got product.metadata->''specs''->''finishes''->>0 = ''matte'' | and wrong text on the others'
+- id: key_chains/loop_has_dyn_index_field
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(json_extract(product.metadata, ''$.variants'')) AS v WHERE json_type(v.value, ''$.sku.code'') IS NOT NULL) | and wrong text on the others'
+- id: key_chains/loop_has_index_field
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(product.items) AS i WHERE json_type(i.value, ''$.sku.code'') IS NOT NULL) | and wrong text on the others'
+- id: key_chains/loop_has_index_field_json_column
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(product.parts) AS p WHERE json_type(p.value, ''$.sku.code'') IS NOT NULL) | and wrong text on the others'
+- id: key_chains/loop_not_has_index_field
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(product.items) AS i WHERE NOT (CASE WHEN json_type(i.value, ''$.sku'') = ''object'' THEN json_type(i.value, ''$.sku.code'') IS NOT NULL END)) | and wrong text on the others'
+- id: key_chains/loop_tree_all_has
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got CASE WHEN json_extract(tree, ''$.rows'') IS NOT NULL THEN FALSE NOT IN (SELECT CASE WHEN json_type(r.value, ''$.a'') = ''object'' THEN json_type(r.value, ''$.a.b'') IS NOT NULL END FROM json_each(json_extract... | and wrong text on the others'
+- id: key_chains/loop_tree_exists_has
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(json_extract(tree, ''$.rows'')) AS r WHERE json_type(r.value, ''$.a.b'') IS NOT NULL) | and wrong text on the others'
+- id: key_chains/loop_tree_exists_has_negated
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got NOT (CASE WHEN json_extract(tree, ''$.rows'') IS NOT NULL THEN TRUE IN (SELECT CASE WHEN json_type(r.value, ''$.a'') = ''object'' THEN json_type(r.value, ''$.a.b'') IS NOT NULL END FROM json_each(json_extract... | and wrong text on the others'
+- id: key_chains/loop_tree_exists_has_one_key
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(json_extract(tree, ''$.rows'')) AS r WHERE json_type(r.value, ''$.a'') IS NOT NULL) | and wrong text on the others'
+- id: key_chains/loop_tree_exists_not_has
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(json_extract(tree, ''$.rows'')) AS r WHERE NOT (CASE WHEN json_type(r.value, ''$.a'') = ''object'' THEN json_type(r.value, ''$.a.b'') IS NOT NULL END)) | and wrong text on the others'
+- id: key_chains/loop_tree_exists_not_has_one_key
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got EXISTS (SELECT 1 FROM json_each(json_extract(tree, ''$.rows'')) AS r WHERE NOT (CASE WHEN json_type(r.value) = ''object'' THEN json_type(r.value, ''$.a'') IS NOT NULL END)) | and wrong text on the others'
+- id: key_chains/loop_tree_exists_one_has
+  dialects: [sqlite, spark]
+  reason: 'sqlite: got (SELECT CASE WHEN COUNT(*) = COUNT(CASE WHEN json_type(r.value, ''$.a'') = ''object'' THEN json_type(r.value, ''$.a.b'') IS NOT NULL END) THEN COUNT(CASE WHEN CASE WHEN json_type(r.value, ''$.a'') = ''object'' ... | and wrong text on the others'
+- id: key_chains/loop_tree_filter_has
+  dialects: [spark]
+  reason: 'spark: got array_size(aggregate(from_json(get_json_object(tree, ''$.rows''), ''ARRAY<STRING>''), slice(from_json(get_json_object(tree, ''$.rows''), ''ARRAY<STRING>''), 1, 0), (__result__, r) -> CASE map_contains_key(fro...'
+- id: key_chains/loop_tree_in_field_field
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements(tree->''rows'') AS r WHERE ''q'' = ANY(ARRAY(SELECT jsonb_array_elements_text(r->''a''->''labels'')))) | and wrong text on the others'
+- id: key_chains/loop_tree_in_index_index
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got EXISTS (SELECT 1 FROM jsonb_array_elements(tree->''rows'') AS r WHERE ''q'' = ANY(ARRAY(SELECT jsonb_array_elements_text(r->''a''->''labels'')))) | and wrong text on the others'
+- id: key_chains/not_has_corrupt_record_key
+  dialects: [spark]
+  reason: 'spark: got NOT map_contains_key(from_json(tree, ''STRUCT<`_corrupt_record`: MAP<STRING, STRING>>'').`_corrupt_record`, ''x'')'
+- id: key_chains/paren_in
+  dialects: [postgresql, mysql, sqlite, duckdb, bigquery, spark]
+  reason: 'postgresql: got ''q'' = ANY(ARRAY(SELECT jsonb_array_elements_text(tree->''a''->''labels''))) | and wrong text on the others'
+- id: key_chains/trailing_index_equals
+  dialects: [postgresql, mysql]
+  reason: 'postgresql: got tree->''labels''->>0 = ''x'' | and wrong text on the others'
+- id: key_chains/trailing_index_equals_negated
+  dialects: [postgresql, mysql, duckdb]
+  reason: 'postgresql: got NOT (CASE WHEN jsonb_typeof(tree->''labels''->0) = ''null'' THEN FALSE ELSE tree->''labels''->>0 = ''x'' END) | and wrong text on the others'
+- id: key_chains/trailing_index_not_equals
+  dialects: [postgresql, mysql, duckdb]
+  reason: 'postgresql: got CASE WHEN jsonb_typeof(tree->''labels''->0) = ''null'' THEN TRUE ELSE tree->''labels''->>0 != ''y'' END | and wrong text on the others'
